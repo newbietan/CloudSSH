@@ -6,6 +6,7 @@ import { createSecureContext, TLSSocket } from 'node:tls';
 import { gunzipSync } from 'node:zlib';
 import { RDP_CONNECT_KEY_HEADER } from '../../src/rdp-schema';
 import { testRdpGrant } from '../fixtures/rdp-connect';
+import { referenceBindingPeer } from '../fixtures/rdp-credssp-reference';
 import { expect, test, type Page } from './fixtures';
 
 // Actual pthreads/WASM require cross-origin isolation. The mobile WebKit suite uses the
@@ -141,6 +142,25 @@ for (const { end, host } of nativeCases) {
   test(`the real WASM reports its NLA substate on ${end}`, ({ page }) => exerciseNlaEnd(page, end, host));
 }
 
+const cert = readFileSync(`${__dirname}/../fixtures/rdp-nla-test-cert.pem`);
+const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '').toLowerCase();
+const x224Hybrid = Buffer.from('030000130ed000000000000200080002000000', 'hex');
+
+async function mockTlsLogin(page: Page, host: string, password = 'synthetic') {
+  await page.route(`**${api}`, r => r.request().method() === 'GET' ? r.fulfill({ json: {
+    id, name: 'TLS fixture', route: 'direct', host, port: 53389, revision: 1, hasLogin: true, fingerprint,
+  } }) : r.fallback());
+  let attempts = 0;
+  await page.route(`**${api}/connect`, async r => {
+    if (r.request().method() !== 'POST') return r.fallback();
+    attempts++;
+    return r.fulfill({ json: await testRdpGrant(r.request().headers()[RDP_CONNECT_KEY_HEADER.toLowerCase()], {
+      origin: new URL(r.request().url()).origin, profile: id, revision: 1, transport: 'relay', ticket: '2'.repeat(64),
+    }, { username: 'tester', domain: '', password }) });
+  });
+  return () => attempts;
+}
+
 async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end'], host: string) {
   // Only an in-memory TLS peer and the hard-coded synthetic login below. For binding cases,
   // replay FreeRDP 3.33.1 TestSspiNTLM.c's public TEST_NTLM_CHALLENGE in a v6 TSRequest.
@@ -150,20 +170,9 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
   await page.addInitScript(lang => localStorage.setItem('cloudssh_locale', lang), locale);
   const publicStep = Buffer.from(readFileSync(`${__dirname}/../fixtures/rdp-nla-server-nego.hex`, 'utf8').replace(/\s/g, ''), 'hex');
   const statusReply = Buffer.from('300da003020106a4060204c000006d', 'hex'); // STATUS_LOGON_FAILURE.
-  const cert = readFileSync(`${__dirname}/../fixtures/rdp-nla-test-cert.pem`);
   const secureContext = createSecureContext({ cert, key: readFileSync(`${__dirname}/../ssh/fixtures/id_rsa_2048_pkcs1.pem`) });
-  const fingerprint = new X509Certificate(cert).fingerprint256.replaceAll(':', '').toLowerCase();
-  await page.route(`**${api}`, r => r.request().method() === 'GET' ? r.fulfill({ json: {
-    id, name: 'TLS fixture', route: 'direct', host, port: 53389, revision: 1, hasLogin: true, fingerprint,
-  } }) : r.fallback());
-  let attempts = 0, sawToken = false, sawBinding = false, sawSni = false, matchingSni = false;
-  await page.route(`**${api}/connect`, async r => {
-    if (r.request().method() !== 'POST') return r.fallback();
-    attempts++;
-    return r.fulfill({ json: await testRdpGrant(r.request().headers()[RDP_CONNECT_KEY_HEADER.toLowerCase()], {
-      origin: new URL(r.request().url()).origin, profile: id, revision: 1, transport: 'relay', ticket: '2'.repeat(64),
-    }, { username: 'tester', domain: '', password: 'synthetic' }) });
-  });
+  const attempts = await mockTlsLogin(page, host);
+  let sawToken = false, sawBinding = false, sawSni = false, matchingSni = false, bindingSize = 0;
   const client = readFileSync(`${__dirname}/../../src/worker/rdp-client/desktop.rdp-text`, 'utf8');
   // Shorten just the deadline under test, leaving the *other* clock alone.
   const nativeDeadline = end.startsWith('binding silence') || ['activation timeout', 'binding partial reply'].includes(end);
@@ -183,7 +192,10 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
     tls.once('data', () => {
       sawToken = true;
       if (binding) {
-        tls.once('data', () => { sawBinding = true; }); // Observe delivery only; discard the bytes.
+        tls.on('data', bytes => {
+          sawBinding = true;
+          if (end === 'binding silence') bindingSize += bytes.length; // Count the stream, not its chunk boundaries.
+        });
         tls.write(publicStep);
       }
     });
@@ -205,7 +217,7 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
       if (negotiated) wire.push(message);
       else {
         negotiated = true;
-        ws.send(Buffer.from('030000130ed000000000000200080002000000', 'hex')); // PROTOCOL_HYBRID
+        ws.send(x224Hybrid); // PROTOCOL_HYBRID
       }
       written += message.byteLength;
       if (binding && end !== 'binding unacknowledged close') ws.send(JSON.stringify({ type: 'ack', bytes: written }));
@@ -232,8 +244,12 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
       : locale === 'zh-TW' ? '繫結請求：中繼 TCP 寫入確認：已觀測；送出後有新傳入位元組：已觀測；FreeRDP 已解析完整 CredSSP 回覆：未觀測。'
       : `Binding request — relay TCP write ACK: ${write}; new inbound bytes after send: ${rx}; FreeRDP decoded a complete CredSSP reply: ${decoded}.`;
     await expect(status).toContainText(line, { timeout: 16_000 });
-    if (end === 'binding silence') await expect(status).toContainText('中继回程（绑定标记后 2 秒采样）：未读到新的 TCP 字节。');
-    else if (end === 'binding silence on old relay') await expect(status).toContainText('Relay return path: no matching relay sample.');
+    if (end === 'binding silence') {
+      // This fixed public challenge/profile used to produce 497 bytes (8 surplus padding bytes).
+      // Length alone is not authentication; the optional independent peer below verifies the proof.
+      expect(bindingSize).toBe(489);
+      await expect(status).toContainText('中继回程（绑定标记后 2 秒采样）：未读到新的 TCP 字节。');
+    } else if (end === 'binding silence on old relay') await expect(status).toContainText('Relay return path: no matching relay sample.');
     else await expect(status).not.toContainText(/Relay return path|中繼回程/);
     if (nativeDeadline) {
       await expect(status).toContainText('ERRCONNECT_ACTIVATION_TIMEOUT');
@@ -255,5 +271,42 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
   expect(sawSni).toBe(!isIP(host));
   expect(matchingSni).toBe(!isIP(host));
   expect(sawToken).toBe(true);
-  expect(attempts).toBe(1);
+  expect(attempts()).toBe(1);
 }
+
+// Optional external oracle; normal CI/build needs no Python package. See tests/README.md.
+const python = process.env.CLOUDSSH_TEST_CREDSSP_PYTHON;
+if (python) test.use({ trace: 'off', video: 'off', screenshot: 'off' });
+if (python) test.describe('independent CredSSP binding', () => {
+  for (const [version, valid] of [['1.2', true], ['1.3', true], ['1.3', false]] as const) {
+    test(`TLS ${version}, ${valid ? 'verified' : 'wrong synthetic password refused'}`, async ({ page }) => {
+      const attempts = await mockTlsLogin(page, 'fixture.invalid', valid ? 'synthetic' : 'fixture-negative');
+      let peer: ReturnType<typeof referenceBindingPeer> | undefined;
+      await page.routeWebSocket('**/api/rdp/session', ws => {
+        let tcp = false, written = 0;
+        peer = referenceBindingPeer(python, version, chunk => ws.send(chunk));
+        ws.onClose(() => peer?.stop());
+        ws.onMessage(message => {
+          if (typeof message === 'string') {
+            if (JSON.parse(message).type === 'ticket') ws.send(JSON.stringify({ type: 'ready', lease: id }));
+            return;
+          }
+          written += message.length;
+          ws.send(JSON.stringify({ type: 'ack', bytes: written }));
+          if (tcp) peer?.write(message);
+          else { tcp = true; ws.send(x224Hybrid); }
+        });
+      });
+      try {
+        await page.goto(path);
+        await expect.poll(() => peer?.state ?? 'pending', { timeout: 12_000 }).not.toBe('pending');
+        expect(peer?.state).toBe(valid ? 'bound' : 'rejected');
+        // The independent acceptor stops after checking NTLM and the client binding. Only a
+        // verified server binding moves the real native client on to MCS_CREATE_RESPONSE.
+        if (valid) await expect.poll(() => page.frameLocator('iframe').locator('#canvas').evaluate(
+          () => Reflect.get(window, 'Module')?._cloudssh_read_rdp_state?.()), { timeout: 5000 }).toBe(0x0500);
+        expect(attempts()).toBe(1);
+      } finally { peer?.stop(); }
+    });
+  }
+});

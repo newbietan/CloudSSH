@@ -303,6 +303,30 @@ patch('nla.c', '\tnla->state = state;\n\treturn TRUE;', '''\tnla->state = state;
 \treturn TRUE;''')
 PY
 
+# MS-NLMP §3.3.2: the last two fields of temp are ServerName (the AV list, including
+# MsvAvEOL) and Z(4). WinPR reserves extra working space for that list; never use
+# its allocation capacity as the signed/transmitted length. Do not alter the verifier.
+python3 - "$source_dir/winpr/libwinpr/sspi/NTLM/ntlm_av_pairs.c" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]); text = p.read_text()
+anchor = '\t\tZeroMemory(AvEOL, sizeof(struct NTLM_AV_PAIR_IMPL));'
+replacement = anchor + '''
+#ifdef __EMSCRIPTEN__
+        if (!context->server)
+        {
+            const ULONG used = ntlm_av_pair_list_length(AuthenticateTargetInfo, cbAuthenticateTargetInfo);
+            if (!used || used > cbAuthenticateTargetInfo || cbAuthenticateTargetInfo - used < 4)
+                goto fail;
+            ZeroMemory((BYTE*)AuthenticateTargetInfo + used, cbAuthenticateTargetInfo - used);
+            context->AuthenticateTargetInfo.cbBuffer = used + 4;
+        }
+#endif'''
+if replacement not in text:
+    if text.count(anchor) != 1: sys.exit('FreeRDP NTLMv2 client AV list patch mismatch')
+    p.write_text(text.replace(anchor, replacement))
+PY
+
 # Bracket just the client's pubKeyAuth write and decoded reply. Cross the pthread boundary
 # with fixed integers only; observe the existing write result, never flush/retry it ourselves.
 python3 - "$source_dir/libfreerdp/core/nla.c" <<'PY'

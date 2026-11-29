@@ -79,6 +79,8 @@ WebRTC 和中继只改变 RDP 字节的运输方式。之后都是同一份 Free
 
 对照时记录 `winver` 的完整内部版本（含累积更新）、浏览器及其版本，并在同一台主机、同一账号上用原生 `mstsc` 验证能否进入桌面。若原生也失败，先查 Windows 侧；若仅网页失败，对照另一个当前版本的浏览器以及同条件下的 2022 结果。原生客户端可能使用 Kerberos 或不同图形能力，它的成功也不能单独确定根因。早期 Server 2025 / Windows 11 24H2 有[登录画面冻结的 FreeRDP 上游报告](https://github.com/FreeRDP/FreeRDP/issues/10864)，部分主机应用累积更新后恢复；不要将历史问题等同于本机诊断。反馈仅需上述版本、页面的固定提示、相关事件 ID/状态码及原生客户端结果，不要发送密码、票据、HAR 或完整日志。
 
+**NTLMv2 客户端兼容性**：随包 FreeRDP 3.33.1 的 WinPR 客户端只把实际写入的 AV 列表（含结束项）和末尾四个零字节用于计算及发送 NTLMv2 响应，遵循 [MS-NLMP §3.3.2](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/5e550938-91d4-459f-b67d-75d70009e3f3)，不再把工作缓冲区的多余空间也算进去。没有改服务器验证器、MIC、公钥绑定、证书核验或 TLS 协商策略。固定合成账号下，独立 pyspnego 参考端原先在 TLS 1.2/1.3 均拒绝客户端响应；修正后双方均通过公钥绑定，真实 WASM 进入 `MCS_CREATE_RESPONSE`，错密码仍被拒绝。这是互操作修正，**不能据此把某台 Windows 的无回包归因为填充长度**，也不等于 Windows 登录或首帧验收。可重复对照见 [测试说明](../tests/README.md#rdp-credssp-独立对照)。
+
 ## 维护与真机验收
 
 - `bash scripts/build-freerdp.sh` 用于显式重建随仓库分发的客户端。常规构建不运行 Docker 或下载 FreeRDP。更新时审核依赖、许可证与 JS/C++ 钩子，用 `tests/build/rdp-assets.test.ts` 验证模块、摘要和大小；不要手改压缩产物。
