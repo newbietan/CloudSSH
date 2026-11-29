@@ -40,53 +40,30 @@ try { [BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-', ':'
 
 若 Edge 显示「已阻止该站点」或「恐吓软件」，这是浏览器的 [Scareware blocker](https://support.microsoft.com/en-us/edge/prevent-online-scams-with-the-scareware-blocker-in-microsoft-edge)，不是 RDP 证书弹窗。先核实站点、部署、配置的 Windows 设备和证书；不可仅凭截图认定误报。确认正常后可向 Microsoft 提交不含凭据及桌面隐私的反馈，不建议关闭保护或绕过拦截。
 
-## Server 2025 / Windows 11：两条线路都没有桌面首帧
+## 协议兼容性与连接诊断
 
-WebRTC 和中继只改变 RDP 字节的运输方式。之后都是同一份 FreeRDP 3.33.1 WASM 完成 TLS、CredSSP/NLA、会话激活和图形解码；只有 SDL 真正绘制了非空更新区域才算首帧。旧版的「未收到桌面画面」也用于 30 秒超时，不代表 Windows 已接受凭据，更不能单凭它判定 WebRTC 或 H.264 有问题。
+WebRTC 和中继只改变 RDP 字节的运输方式；之后均由同一份随包 FreeRDP 3.33.1 WASM 完成 TLS、CredSSP/NLA、会话激活和图形解码，只有 SDL 真正绘制了非空更新区域才算首帧。
 
-**公网直连（TCP）实际走 Worker 中继时**，FreeRDP 用保存的规范主机（IPv4、裸 IPv6 或域名，不含端口）作为 `/server-name`，由 CredSSP 构造 `TERMSRV/<主机>`。此前这个名称误用了 WASM 的拨号占位 `127.0.0.1`。域名也用于 TLS SNI，随包客户端对 IP 字面量不发 SNI。Windows 是否接受这个名称由其策略决定；这不能证明先前断开就是服务名不匹配。真实 TCP 目标与端口仍由 Worker 校验，仍须核验实际叶证书再进行 NLA。已选 WebRTC、连接器和 Tunnel 不从公网配置、隧道入口、证书或反向 DNS 推断 Windows 名称。
+- **TLS 1.3 `psk_key_exchange_modes` 兼容性**：随包 FreeRDP 链接的 LibreSSL 4.3.3 原生客户端默认不在 `ClientHello` 发送扩展 `45`（`psk_key_exchange_modes`），会导致部分 Windows Server 2025（如 `26100.33650` / `KB5126646`）Schannel 跳过 `NewSessionTicket` 并在 `NLA / PUB_KEY_AUTH` 阶段静默挂起或中止。`scripts/build-freerdp.sh` 构建时已为 TLS 1.3 客户端补齐 `psk_dhe_ke` 通告（仍保持不启用 PSK 恢复，也不强制降级 TLS 1.2）。
+- **NTLMv2 客户端响应**：WinPR 客户端按 [MS-NLMP §3.3.2](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/5e550938-91d4-459f-b67d-75d70009e3f3) 使用 AV 列表实际写入长度（含 `MsvAvEOL`）加 `Z(4)` 计算与发送响应，不再把缓冲预留空间计入协议载荷。可重复对照见 [测试说明](../tests/README.md#rdp-credssp-独立对照)。
+- **服务端名称与激活预算**：公网直连（TCP）走 Worker 中继时，以保存的规范主机（不含端口）作为 `/server-name`（构造 `TERMSRV/<主机>` 与域名 SNI；IP 字面量不发 SNI）；WebRTC、连接器和 Tunnel 不从公网配置或反向 DNS 推断名称。两条线路均传 `/timeout:45000`（设置 FreeRDP 激活总期限 `TcpAckTimeout` 与虚拟 `TcpConnectTimeout`）及 `-multitransport`（随包构建为 `WITH_RDPEUDP=OFF`，不宣告无法使用的 RDP-UDP 通道）。传输就绪后浏览器另设 30 秒等证书、85 秒人工确认、60 秒首帧预算，均不随流量续期，激活超时也不自动重试登录。
 
-`ERRCONNECT_ACTIVATION_TIMEOUT` 与网页「无首帧」不同：[FreeRDP 的激活循环](https://github.com/FreeRDP/FreeRDP/blob/65bcca1913a28cbdd7eb913599f692bd2b707991/libfreerdp/core/connection.c#L240-L298) 在安全协商启动后，用 `TcpAckTimeout` 作为**进入 ACTIVE 的总期限**，并非每收到一包重新计时。旧配置默认只有 9 秒；CredSSP、通道加入、能力协商或激活收尾都可能耗尽它，错误码本身不能区分哪一步最慢。
+### 首帧前失败诊断
 
-- 两条线路现均传 `/timeout:45000`：该版本的原生参数同时设置激活所用的 `TcpAckTimeout` 和虚拟 TCP 的 `TcpConnectTimeout`，不改变 Worker 拨号或 WebRTC 预检的独立上限。浏览器在传输就绪后仍限 30 秒等 TLS 证书，人工确认另限 85 秒；已保存指纹匹配或确认写入成功后重新给首帧 **60 秒**，不因流量或重复回调续期。运行时退出或连接关闭时不必等满 60 秒；激活超时也不自动重试登录。
-- 随包构建为 `WITH_RDPEUDP=OFF`。`-multitransport` 将 RDP UDP 能力标志置零，不再向 Windows 宣告无法使用的额外通道；FreeRDP 相应宣告重定向协议 v5 而非 v6。这不关闭 WebRTC 的 UDP、改变中继路线或降低图形能力。以上改动消除了短时限和能力声明这两个已知差异，不证明目标机一定因其中之一超时。
-
-| 当前提示或证据 | 下一步（在同一次连接的时间点核对） |
+| 当前提示或证据 | 排查方向 |
 | --- | --- |
-| 尚未验证 Windows 证书、TLS/安全协商失败 | 确认两条线路确实指向预期的 RDP 监听器；查看 Windows **System → Schannel**。证书变化先按上文核对，不要用换信处理密码或图形错误。 |
-| 证书已验证、无首帧，但没有原生激活超时 | 反馈提示末尾的**结束来源和「最后观测的 FreeRDP 状态」**。网页等待首帧到期、桌面客户端退出和传输通道关闭并非同一件事。`NLA / …` 表示最后观测到认证阶段；若为 `ACTIVE`，则客户端已进入活动状态，应转查显示更新到 SDL 首帧，而不是再查密码。`不可用` 表示没有可展示的状态，不能反推哪一端断开。 |
-| 激活超时或传输关闭，停在 `NLA / PUB_KEY_AUTH` | 客户端把公钥绑定请求交给了自己的传输层，不代表 Windows 收到或接受了请求。若公网 TCP 中继返回了明确结果，网页会区分读到 EOF、读取失败和写入失败；EOF 不说明哪一端先关闭。若同次 **NTLM/Operational** 没有新增 `4022/4023`，就没有可关联的 NTLM 结果，不要借用原生客户端的 `STATUS_SUCCESS`，也不用为此修改密码或策略。 |
-| 明确拒绝登录/阻止 NTLM | 查看 **Security** 的失败登录（启用审核时如 4625）与 **TerminalServices-RemoteConnectionManager/Operational**。证书核验早于 CredSSP；不能据此断言密码对错。随包构建未启用 Kerberos；若目标只允许 Kerberos，应使用符合策略的客户端，不要放宽域策略或关闭 NLA。 |
-| `ERRCONNECT_ACTIVATION_TIMEOUT` | 反馈页面的 **「超时时的 FreeRDP 状态」** 即可。这个状态直接来自原生等待循环退出时的快照：`NLA / …` 表示正在进行 CredSSP；`MCS_…` 表示连接／通道建立；`LICENSING` 是 RDP 许可阶段；`CAPABILITIES_EXCHANGE_…` 和 `FINALIZATION_…` 是能力交换和进入活动状态前的收尾。它反映的是客户端停留的位置，不代表 Windows 拒绝了请求或某个包在网络上丢失。旧客户端或未知状态不显示。若只观测到原生循环的截止回调，呈现「FreeRDP 的激活等待已到期」而不虚构错误码。核验证书后有无新数据是独立的传输观察，不解释数据内容。 |
-| 已协商显示控制（DISP）但无首帧、或明确的图形错误 | 查看 **TerminalServices-LocalSessionManager/Operational** 的会话/桌面启动记录，以及 **RemoteDesktopServices-RdpCoreTS/Operational** 的图形、连接或断开事件。随包构建的 H.264 使用浏览器 WebCodecs，不是 FFmpeg/OpenH264；能协商 DISP 不表示已绘制，也不能证明是编解码器故障。 |
+| 尚未验证 Windows 证书、TLS/安全协商失败 | 确认目标地址/隧道指向预期 RDP 监听器；查看 Windows **System → Schannel**。证书变化应先在管理控制台核对指纹，不要用换信处理密码或图形错误。 |
+| 证书已验证、无首帧（非激活超时） | 查看末尾的**结束来源与「最后观测的 FreeRDP 状态」**。`NLA / …` 表示停在认证协商；若已到 `ACTIVE`，说明认证已完成，应转查会话/图形绘制而不是密码。 |
+| `ERRCONNECT_ACTIVATION_TIMEOUT` 或停在 `NLA / PUB_KEY_AUTH` | 查看「超时时的 FreeRDP 状态」。若公网直连走中继且停在 `PUB_KEY_AUTH`，可同时对照页面显示的 **「绑定请求」**（中继写 ACK、发送后新入站、原生完整 `TSRequest` 回复）与 **「中继回程」**（`no_read` / 窗口等待 / `forwarded`）。若写 ACK 已观测但中继长期 `no_read`，优先排查中间链路/端口转发或检查 Windows **NTLM/Operational** 与 **RemoteConnectionManager/Operational**。 |
+| 明确拒绝登录 / 阻止 NTLM | 查看 **Security** 的失败登录（如 `4625`）与 **RemoteConnectionManager/Operational**。随包客户端未启用 Kerberos；若目标策略强制禁用 NTLM，请使用支持 Kerberos 的原生客户端，不要放宽域策略或关闭 NLA。 |
+| 已协商显示控制（DISP）但无首帧、或图形报错 | 查看 **TerminalServices-LocalSessionManager/Operational** 与 **RdpCoreTS/Operational**。随包 H.264 使用浏览器 WebCodecs。早期 Server 2025 / Windows 11 24H2 曾有[登录画面冻结的 FreeRDP 上游报告](https://github.com/FreeRDP/FreeRDP/issues/10864)，部分主机安装最新累积更新后恢复。 |
 
-公网 TCP 中继若停在这个阶段，请反馈 **「绑定请求」** 一行；若出现 **「中继回程」**，一并反馈即可，无需导出日志。绑定行的三个值对应同一次请求：
-
-- **中继 TCP 写入确认**：浏览器收到的累计 ACK 已覆盖请求最后一个加密分片；Worker 在出站 TCP 写入完成后才发 ACK。这不是 Windows 收包或登录成功的证明，未观测到也可能是 ACK 没有传回来。
-- **发送后有新入站字节**：只统计最后一个绑定分片发出后到达浏览器的二进制载荷，早先的 NTLM 协商、控制消息和 ACK 不算。新字节可能只是部分消息或 TLS 流量。
-- **FreeRDP 已解析完整 CredSSP 回复**：原生客户端在此绑定状态下完整解码了一份 `TSRequest`，也可能是服务器返回的错误；不等于公钥校验通过。无法确定发送边界（例如写入不完整）时，前两项显示「未知」，不从旧字节数猜测。
-
-若结果为**写入已确认、无新入站字节、无完整回复**，问题尚不能归给 Windows 或 FreeRDP。此时的「中继回程」显示浏览器在截止前收到的**最近一次中继采样**：
-
-- **未读到新的 TCP 字节**：截至这次采样，Worker 的 TCP `read()` 没有返回新字节。不能由此判断 Windows 是否收到了绑定请求、是否发过回复，或采样后发生了什么。
-- **等待浏览器确认读取**：回程的 1 MiB 窗口暂时没有额度。文案区分阻塞的是绑定前已读的旧数据，还是绑定后读到、尚未转发的新字节。
-- **已读／已交给 WebSocket**：区分读到新字节与 `ws.send` 成功返回；后者是本地提交，不是另一端收到或 CredSSP 校验通过。
-- **没有覆盖这次绑定写入的中继采样**：旧版中继、续租采样尚未到达或连接先结束等都可能导致缺样，不能把它当作“未读到”。
-
-中继在调用最后一片的 TCP `write` 前标定读取边界，包含写入完成前已经到达的快速回复；旧数据延后转发不算新读。浏览器只把本连接已有的分片结束位置发回同一中继；中继仅在已有的成功续租时返回白名单状态（约每 15 秒，最多四次），秒数从中继收到绑定标记算起，不是另一个超时。原生截止时固定显示，迟到样本不改写结果。不向 Windows 发探针，不记录内容、不上报诊断，不延长等待或改动认证。WebRTC 与 Tunnel 不启用。
-
-如果已查同次 **RdpCoreTS/Operational**，`144` 仅表示 TCP 正常关闭；可以同时有信息级 `103`（`ReasonCode`），也可以没有。只有 `144`、没有 `103`、`1149` 或 `4625` 时，不能据此确认认证成功、失败或谁先关闭，更不能挪用稍后 `mstsc` 登录的事件来解释网页这次尝试。无需为此注销、重置证书或再次导出整份日志。原生状态只留在本次运行帧内，不打开 DEBUG、不记录原始 PDU、不上报。
-
-对照时记录 `winver` 的完整内部版本（含累积更新）、浏览器及其版本，并在同一台主机、同一账号上用原生 `mstsc` 验证能否进入桌面。若原生也失败，先查 Windows 侧；若仅网页失败，对照另一个当前版本的浏览器以及同条件下的 2022 结果。原生客户端可能使用 Kerberos 或不同图形能力，它的成功也不能单独确定根因。早期 Server 2025 / Windows 11 24H2 有[登录画面冻结的 FreeRDP 上游报告](https://github.com/FreeRDP/FreeRDP/issues/10864)，部分主机应用累积更新后恢复；不要将历史问题等同于本机诊断。反馈仅需上述版本、页面的固定提示、相关事件 ID/状态码及原生客户端结果，不要发送密码、票据、HAR 或完整日志。
-
-**NTLMv2 客户端兼容性**：随包 FreeRDP 3.33.1 的 WinPR 客户端只把实际写入的 AV 列表（含结束项）和末尾四个零字节用于计算及发送 NTLMv2 响应，遵循 [MS-NLMP §3.3.2](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/5e550938-91d4-459f-b67d-75d70009e3f3)，不再把工作缓冲区的多余空间也算进去。没有改服务器验证器、MIC、公钥绑定、证书核验或 TLS 协商策略。固定合成账号下，独立 pyspnego 参考端原先在 TLS 1.2/1.3 均拒绝客户端响应；修正后双方均通过公钥绑定，真实 WASM 进入 `MCS_CREATE_RESPONSE`，错密码仍被拒绝。这是互操作修正，**不能据此把某台 Windows 的无回包归因为填充长度**，也不等于 Windows 登录或首帧验收。可重复对照见 [测试说明](../tests/README.md#rdp-credssp-独立对照)。
-
-**TLS 1.3 `psk_key_exchange_modes` 客户端兼容性**：随包 FreeRDP 3.33.1 链接的 LibreSSL 4.3.3 在 `tlsext_psk_kex_modes_client_needs()` 中误依赖服务端解析才置位的标记，导致支持 TLS 1.3 的 ClientHello 缺失扩展 `45`（`psk_key_exchange_modes`）。在部分 Windows Server 2025（如 `26100.33650` / `KB5126646`）Schannel 下，这会导致服务器跳过 `NewSessionTicket` 或拒绝/挂起 TLS 1.3 CredSSP（实机表现为停在 `NLA / PUB_KEY_AUTH` 且无回包直至激活超时）。`scripts/build-freerdp.sh` 构建时为 TLS 1.3 客户端通告 `psk_dhe_ke`（保持 `tlsext_psk_client_needs` 为 0、不启用 PSK 恢复，也不强制降级 TLS 1.2），允许正常完成 TLS 1.3 与 CredSSP 握手。
+> 说明：`RdpCoreTS/Operational` 事件 `144` 仅代表 TCP 正常关闭，不单独证明认证成败或哪一端主动断开。反馈问题时请仅提供系统版本、浏览器版本、页面固定提示与相关事件 ID，切勿附带密码、票据、HAR 或完整日志。
 
 ## 维护与真机验收
 
 - `bash scripts/build-freerdp.sh` 用于显式重建随仓库分发的客户端。常规构建不运行 Docker 或下载 FreeRDP。更新时审核依赖、许可证与 JS/C++ 钩子，用 `tests/build/rdp-assets.test.ts` 验证模块、摘要和大小；不要手改压缩产物。
-- `rdp-devices.spec.ts` 覆盖画布焦点、工具栏、鼠标侧键与首次证书确认（模拟中继和 FreeRDP，使用真实浏览器适配器）；`rdp-native-input.spec.ts` 在 Chromium 中加载随包的真实 WASM，验证 FreeRDP 从内存文件系统读取禁用本地快捷键的配置，以及实际启动参数可发出携带 NLA 的 X.224 协商请求；另用固定测试证书、仅内存的 TLS 对端（不回应 CredSSP），分别让原生激活等待到期、网页先停止等待、传输先关闭，检验三条路径均能保留 `NLA / NEGO_TOKEN`，但不把后两种冒充原生超时。另以同一随包 WASM 和上游公开测试向量进入 `PUB_KEY_AUTH`，验证绑定后无回复、部分回复、完整错误回复和没有写 ACK 时关闭的三项诊断；只使用内存对端，不读取客户端认证内容。同一 TLS 夹具检查保存的 DNS 名是否出现在 SNI、IPv4/IPv6 是否省略 SNI；启动回归还检查公网中继回退和连接器路径实际传入的参数。使用合成凭据，不接触 Windows，不验证真实登录或首帧。`rdp-relay-rtt.test.ts` 覆盖证书等待期间读写中断的顺序、租约失效与超时。自动化不能代替真实 Windows 首帧和键鼠验收。
+- `rdp-devices.spec.ts` 覆盖画布焦点、工具栏、鼠标侧键与首次证书确认（模拟中继和 FreeRDP，使用真实浏览器适配器）；`rdp-native-input.spec.ts` 在 Chromium 中加载随包的真实 WASM，验证 FreeRDP 读取禁用本地快捷键配置、发出携带 NLA 的 X.224 协商请求、TLS 1.3 `ClientHello` 通告 `psk_key_exchange_modes`、不同结束路径保留状态、SNI 规则、以及 `PUB_KEY_AUTH` 诊断行（可选启用 `pyspnego` 验过 TLS 1.2/1.3 双向绑定）。`rdp-relay-rtt.test.ts` 与 `rdp-relay-binding-return.test.ts` 覆盖租约失效、证书等待和绑定回程采样。自动化不能代替真实 Windows 首帧和键鼠验收。
 - 用授权的 Windows 主机和已部署的 Cloudflare 测试 Worker 验证，而不是用本地 mock 代替。分别以公网 IPv4、IPv6 字面量、仅 A 域名、仅 AAAA 域名及双栈域名确认 NLA 与桌面首帧，覆盖自定义端口及一条 TCP 路径不可达；DDNS 改址后验证同证书可用、不同证书在登录前被阻止。记录所用地区、线路、证书和首帧结果，不记录密码或未脱敏的地址。
 - 另测 Tunnel（包括 Access Service Auth）的 NLA、证书信任与换证、错误密码、桌面首帧和键鼠，并回归断线、1080p 持续操作及弱网；分开记录连通、认证、首帧和延迟。在支持和不支持 DISP 的 Windows 上分别验证默认全屏、适配与固定分辨率（以 Windows 内部显示设置为准）、Esc 返回和画面四角的键鼠定位。
 

@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users connect to SSH servers through a browser-based terminal UI with integrated SFTP file management and AI Agent assistant.
 
-当前版本：`2.13.1`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.13.2`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 ## Architecture
 
@@ -520,7 +520,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 
 - RDP 激活与首帧：两条线路共用同一 FreeRDP 3.33.1 WASM。`/timeout:45000` 同时设置原生连接与激活期限（后者原为 9s）；`-multitransport` 不宣告未编入的 RDP UDP 能力，不改外层 WebRTC。传输就绪后等 TLS 证书 30s、人工确认 85s、指纹匹配或明确保存后等首帧 60s，重复回调不续期。区分原生激活期限和网页无首帧：前者由原生超时分支快照，只有匹配的错误才显示 `ERRCONNECT_ACTIVATION_TIMEOUT`。后者在证书核验后区分网页等待到期、客户端退出/异常与传输关闭/错误，按需读本实例最后的非 INITIAL 状态（仅 NLA 可附子状态）；只在状态迁移时更新单个原子整数，断开清理不能擦除，不保留 RDP/NLA 对象指针、不轮询。只展示白名单，缺失/未知不猜测，不覆盖明确认证、证书、租约或图形错误。`ACTIVE` 仍不等于 SDL 已绘制首帧。核验证书后的收包增量只是独立传输观察，不存内容；禁止逐 PDU DEBUG、推断服务器结果或自动重试。证书、DISP 和收包均不是登录或首帧证明。保持 NLA、TOFU、无自动改线/重试；2025/2022 对照与事件核查见 `docs/rdp.md`。公网 TCP 绑定诊断只在核验证书后、最终 direct 档案走 relay 时采样：在原生 `pubKeyAuth` 写之前/之后标定浏览器最后一个实际发出的加密分片，以相应累积 ACK 和其后的入站字节衡量传输；未观测到完整写边界返回未知，决不能拿协商前的 ACK 当作绑定写确认。第三项只由 `PUB_KEY_AUTH` 中完整解码 `TSRequest` 后置位（错误回复也算，不证明绑定获准）。原生超时时冻结、首帧或结束时清理，只用现有 ACK 与固定状态，不记录报文、改时限或主动重试。写已确认但浏览器无回包时，协商了 `bindingReturn` 的公网 TCP 中继可在同一 WS 登记一次精确发送偏移；只在已有的成功续租时报告回程，最多四次，不进 TCP、不刷新空闲。以实际 TCP `write` 开始前的出站偏移标记每次非空读，保留到首个对应 `ws.send` 成功，不能将旧数据等待窗口后才转发误报为新读。只显示截至原生截止已收到的最近中继采样及标记后秒数，不当作超时时刻的 TCP 快照，未采样不可推断无回复；旧两端、WebRTC/Tunnel 不发新控制。
 
-- RDP 的 WinPR 浏览器客户端按 MS-NLMP §3.3.2 签发 NTLMv2 响应：沿有界 AV 列表到 `MsvAvEOL`（含结束项）再加 `Z(4)`，不能把缓冲区容量或固定截去若干字节当作实际长度。修正在 `scripts/build-freerdp.sh` 生成客户端输入，不改接收端验证、MIC、TLS、TOFU 或 NLA 策略。固定公开挑战的默认 WASM 回归只计长度；显式 `CLOUDSSH_TEST_CREDSSP_PYTHON` 可启用 `tests/fixtures/rdp-credssp-reference.py` 独立正反对照，TLS 1.2/1.3 均须验过双向绑定，到 MCS 即止，禁止记录令牌、读取委托凭据或联网访问 Windows。参考端通过不等于目标机首帧。
+- RDP 的 WinPR 浏览器客户端按 MS-NLMP §3.3.2 签发 NTLMv2 响应：沿有界 AV 列表到 `MsvAvEOL`（含结束项）再加 `Z(4)`，不能把缓冲区容量或固定截去若干字节当作实际长度。同时随包 LibreSSL 4.3.3 在 `ssl/ssl_tlsext.c` 为非 DTLS 的 TLS 1.3 客户端通告 `psk_key_exchange_modes`（`psk_dhe_ke`，保持 `tlsext_psk_client_needs` 为 0 不启用 PSK 恢复，不强制降级 TLS 1.2），避免 Server 2025 Schannel 在 TLS 1.3 CredSSP 阶段跳过票据或静默超时。两项修正在 `scripts/build-freerdp.sh` 应用；`rdp-native-input.spec.ts` 校验 ClientHello 扩展 `45` 与 `pyspnego` 双向绑定（显式 `CLOUDSSH_TEST_CREDSSP_PYTHON` 启用 TLS 1.2/1.3 到 MCS 即止，禁止记录令牌、读取委托凭据或联网访问 Windows；参考端通过不等于目标机首帧）。
 
 - RDP 端口（#208）：直连用与 SSH 相同的主机／端口布局；Tunnel 禁用隐藏端口并由 cloudflared 配置。旧设备的 `rdp_profile_options` 幂等补列，默认为 3389；编辑省略端口保留原直连端口，不能静默切回 3389。改端口重置凭据继承、TOFU 和最近连接，撤销旧票据/租约。仅以 UserDB claim 的权威端口出站；旧中继不领取非默认端口租约，WASM 的 `/v:127.0.0.1:3389` 只是适配器占位。仅保存的 `direct` 设备且最终出票走 `relay` 时，以同源、同修订档案的规范主机（无端口、裸 IPv6）设置 FreeRDP `/server-name`，构造 CredSSP `TERMSRV/<host>`；DNS 名也用于 TLS SNI，IP 字面量不发 SNI。不把 Tunnel 入口或连接器标签当作 Windows 身份，不探测 PTR 或从证书猜名；保留实际 TLS 指纹与 NLA 门控。已核验证书后首帧前的公网 TCP 中继 EOF/读失败/写失败仅映射为固定本地提示，不回显原始关闭原因、不据此归因。
 - RDP 双栈直连与 DDNS：`parseRdpDirectHost` 共享规范域名/字面量，保存稳定主机名，不保存 DNS 结果。不复用 SSH 的宽松查验：`rdp-direct-dns.ts` 在每次拨号并行读取固定 DoH 源的 A/AAAA，预算 2.5s、每响应 ≤12KiB / 64 条；解析失败、截断、无地址或任何非公网记录则拒绝。仅传已验证字面量给 `connect`，至多 3 个、IPv4 与 IPv6 交错尝试，所有失败或取消的 socket 及时清理。仅 TCP 建连前可回退；DNS 改址不改已存目标或 TOFU，任何证书不匹配仍在 CredSSP 前拒绝。私网目标仍走 Tunnel，不能放宽 Worker 直连；真实 IPv6/AAAA-only/双栈首帧须用部署后的 Worker 与授权 Windows 验收。
