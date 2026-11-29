@@ -45,7 +45,21 @@ tests/
 └── README.md
 ```
 
-`tests/ssh/fixtures/` 中的私钥只用于公开的协议测试，不得用于生产服务器或真实账号。
+`tests/ssh/fixtures/` 中的私钥只用于公开的协议测试，不得用于生产服务器或真实账号。RDP 的 `tests/fixtures/rdp-nla-server-nego.hex` 是[固定 FreeRDP 版本的公开 `TEST_NTLM_CHALLENGE`](https://github.com/FreeRDP/FreeRDP/blob/65bcca1913a28cbdd7eb913599f692bd2b707991/winpr/libwinpr/sspi/test/TestSspiNTLM.c) 封装的测试消息，不是 Windows 抓包。`rdp-native-input.spec.ts` 的默认测试仅在内存 TLS 对端使用它与合成登录，固定公开挑战的绑定请求只计字节数（旧产物 497、修正后 489），不解析认证令牌。字节数不能替代独立认证验证。
+
+### RDP CredSSP 独立对照
+
+维护者可在 macOS/Linux 的单独 Python 虚拟环境中，显式启用 [`pyspnego`](https://github.com/jborean93/pyspnego/tree/v0.12.4) 作为独立 CredSSP v6 接收端。默认构建、部署、测试不装 Python 包。已安装 Chromium 的项目中运行：
+
+```sh
+ref_dir=$(mktemp -d)
+python3.11 -m venv "$ref_dir/venv"
+"$ref_dir/venv/bin/python" -m pip install --only-binary=:all: 'pyspnego==0.12.4'
+CLOUDSSH_TEST_CREDSSP_PYTHON="$ref_dir/venv/bin/python" pnpm exec playwright test \
+  --project=chromium --grep 'independent CredSSP binding' tests/e2e/rdp-native-input.spec.ts
+```
+
+`tests/fixtures/rdp-credssp-reference.py` 只经有界进程管道和 TLS MemoryBIO 接受固定假账号；RDP 不监听 TCP，不连接 Windows，不收集令牌或回显异常。测试仍用随包 WASM 和已保存的测试证书指纹。TLS 1.2/1.3 由测试接收端选择，互验后客户端须到达 `MCS_CREATE_RESPONSE`；另测错密码被拒绝。参考端在给出绑定回复／拒绝后即退出，不读取或解密随后的委托凭据。这里不验证 Windows 会话/桌面或真实中继，结束后可删除上述临时环境。
 Go 工作区（`go.work` / `go.work.sum`）与网关模块统一位于 `tests/interop/`，用途与运行方式见 [互操作测试说明](./interop/README.md)。
 
 ## 运行命令

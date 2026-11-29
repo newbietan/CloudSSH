@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.13.2] - 2026-11-29
+
+### Added
+
+- **Windows 远程桌面证书原地换信**：设备证书指纹变更时，支持在核对新旧 SHA-256 指纹后原地点击「更新指纹并连接」，不删除设备或断开已有连接器绑定，并关联设备修订推进与受控重连。
+- **Windows 桌面首帧前协议与回程诊断**：在发生激活超时或首帧前断开时保留结束来源和最后观测的 FreeRDP 原生状态；公网直连中继停在 `NLA / PUB_KEY_AUTH` 时展示 CredSSP 绑定写入确认、绑定后入站及原生回复解析状态，并支持在已有租约刷新期间采样中继 TCP 读取与转发进度。关联 Issue：[#201](https://github.com/newbietan/CloudSSH/issues/201)。
+
+### Fixed
+
+- **Windows Server 2025 TLS 1.3 兼容性**：为随包 LibreSSL 4.3.3 的 TLS 1.3 `ClientHello` 补齐 `psk_key_exchange_modes`（`psk_dhe_ke`）扩展，解决部分 Windows Server 2025 在 TLS 1.3 CredSSP `PUB_KEY_AUTH` 阶段静默挂起直至激活超时的问题，仍保持 TLS 1.3 与 NLA 不降级。
+- **Windows 桌面 NTLMv2 客户端响应**：按 MS-NLMP §3.3.2 使用 AV 列表实际写入长度（含结束项 `MsvAvEOL`）加 `Z(4)` 签发 WinPR 客户端 NTLMv2 响应，修复部分主机或参考验证端在 TLS 1.2/1.3 下的 CredSSP 认证兼容性。
+- **公网 TCP 中继服务名与激活时限**：公网直连走 Worker 中继时向 FreeRDP 传入规范主机作为 `/server-name`（正确构造 `TERMSRV/<主机>` 与域名 SNI）；将原生激活与连接预算延长至 `/timeout:45000` 并关闭未编入的 RDP-UDP 多传输宣告（`-multitransport`）。
+
+### Changed
+
+- **文档精简与结构重组**：精简 [README.md](README.md) / [README_en.md](README_en.md) 功能清单与部署说明，将 Windows 远程桌面、Cloudflare 隧道、SSH 跳板、一次性分享、Cloudflare SSH CA 与 AI 助手独立归入「使用指南」，更新架构图与目录树；精简 [RDP 文档](docs/rdp.md) 兼容与诊断说明，并在 [连接器指南](docs/rdp-peer.md) 补充代理 TUN/对称 NAT、云安全组入站 UDP 及站点信令连通性排查指引。
+
 ## [2.13.1] - 2026-11-27
 
 ### Added

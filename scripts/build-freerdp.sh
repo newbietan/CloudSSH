@@ -38,7 +38,7 @@ run_sdk() {
 }
 
 # Independently verify the actual leaf certificate after TLS and before CredSSP.
-# The browser either checks a saved pin or asks for confirmed first-use trust.
+# The browser checks the saved pin or waits for explicit first-use / replacement trust.
 python3 - "$source_dir/libfreerdp/crypto/tls.c" <<'PY'
 from pathlib import Path
 import sys
@@ -216,6 +216,171 @@ patch('sdl_disp.cpp', '#include "sdl_disp.hpp"', '#include "sdl_disp.hpp"\n#ifde
 patch('sdl_disp.cpp', '\t_activated = true;', '\t_activated = true;\n#ifdef __EMSCRIPTEN__\n\tMAIN_THREAD_EM_ASM({ Module["onWindowsDisplayControl"]?.(); });\n#endif')
 PY
 
+# Snapshot the local state machine only on its actual activation timeout, before the
+# existing error/teardown. No per-PDU logging, protocol change or timeout extension.
+python3 - "$source_dir/libfreerdp/core/connection.c" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]); text = p.read_text()
+include = '#include <freerdp/config.h>\n'
+headers = '#ifdef __EMSCRIPTEN__\n#include <emscripten.h>\n#endif\n'
+anchor = '\tWLog_ERR(TAG, "Timeout waiting for activation");\n\tfreerdp_set_last_error_if_not(rdp->context, FREERDP_ERROR_CONNECT_ACTIVATION_TIMEOUT);'
+snapshot = '''#ifdef __EMSCRIPTEN__
+	const char* nlaState = nullptr;
+	if ((rdp_get_state(rdp) == CONNECTION_STATE_NLA) && rdp->nla)
+		nlaState = nla_get_state_str(nla_get_state(rdp->nla));
+	MAIN_THREAD_EM_ASM({
+		Module["onWindowsActivationTimeout"]?.(UTF8ToString($0), $1 ? UTF8ToString($1) : null);
+	}, rdp_get_state_string(rdp), nlaState);
+#endif
+'''
+if include + headers not in text or snapshot + anchor not in text:
+    if text.count(include) != 1 or text.count(anchor) != 1 or headers in text or snapshot in text:
+        sys.exit('FreeRDP activation timeout hook mismatch')
+    p.write_text(text.replace(include, include + headers).replace(anchor, snapshot + anchor))
+PY
+
+# One atomic word per WASM instance, updated only on local state transitions. The UI
+# can read it at a browser deadline or close, even after native disconnect freed rdp/nla.
+python3 - "$source_dir/libfreerdp/core" "$here/../src/worker/rdp-client/desktop.rdp-text" <<'PY'
+from pathlib import Path
+import re, sys
+root = Path(sys.argv[1]); ui = Path(sys.argv[2]).read_text()
+# Fail the manual build on reordered or explicitly renumbered native enums. A shifted
+# ordinal must never turn an authentication wait into a misleading graphics diagnosis.
+for header, enum, table in ((root.parents[1] / 'include/freerdp/types.h', 'CONNECTION_STATE', 'connectionById'),
+                            (root / 'nla.h', 'NLA_STATE', 'nlaById')):
+    fields = re.search(r'typedef enum\s*\{([^{}]*)\}\s*' + enum + r'\s*;', header.read_text())
+    labels = re.search(r'const ' + table + r' = `([^`]+)`\.split', ui)
+    if not fields or not labels or [s.strip() for s in fields[1].split(',') if s.strip()] != [
+            enum + '_' + name for name in labels[1].split()]:
+        sys.exit('FreeRDP diagnostic state table mismatch: ' + enum)
+def patch(file, before, after):
+    p = root / file; text = p.read_text()
+    if after in text: return
+    if text.count(before) != 1: sys.exit('FreeRDP startup state patch mismatch: ' + file)
+    p.write_text(text.replace(before, after))
+patch('connection.h', 'enum CLIENT_CONNECTION_STATE', '''#ifdef __EMSCRIPTEN__
+FREERDP_LOCAL void cloudssh_remember_rdp_state(const rdpRdp* rdp);
+#endif
+
+enum CLIENT_CONNECTION_STATE''')
+entry = 'BOOL rdp_client_transition_to_state(rdpRdp* rdp, CONNECTION_STATE state)\n{'
+patch('connection.c', entry, '''#ifdef __EMSCRIPTEN__
+#include <winpr/interlocked.h>
+static volatile LONG cloudssh_last_state = 0;
+EMSCRIPTEN_KEEPALIVE int cloudssh_read_rdp_state(void)
+{
+    return InterlockedCompareExchange(&cloudssh_last_state, 0, 0);
+}
+void cloudssh_remember_rdp_state(const rdpRdp* rdp)
+{
+    const CONNECTION_STATE state = rdp_get_state(rdp);
+    // INITIAL is also the disconnect/reset transition; it must not erase the diagnosis.
+    if ((state <= CONNECTION_STATE_INITIAL) || (state > CONNECTION_STATE_ACTIVE))
+        return;
+    LONG progress = (LONG)state << 8;
+    if ((state == CONNECTION_STATE_NLA) && rdp->nla)
+    {
+        const NLA_STATE sub = nla_get_state(rdp->nla);
+        if ((sub >= NLA_STATE_INITIAL) && (sub <= NLA_STATE_FINAL))
+            progress |= (LONG)sub + 1;
+    }
+    (void)InterlockedExchange(&cloudssh_last_state, progress);
+}
+#endif
+
+''' + entry)
+transition = '\tif (!rdp_set_state(rdp, state))\n\t\treturn FALSE;\n\n\tswitch (state)'
+patch('connection.c', transition, transition.replace('\n\n\tswitch', '\n#ifdef __EMSCRIPTEN__\n\tcloudssh_remember_rdp_state(rdp);\n#endif\n\n\tswitch'))
+patch('nla.c', '#include "credssp_auth.h"', '#include "credssp_auth.h"\n#ifdef __EMSCRIPTEN__\n#include "connection.h"\n#endif')
+patch('nla.c', '\tnla->state = state;\n\treturn TRUE;', '''\tnla->state = state;
+#ifdef __EMSCRIPTEN__
+    rdpRdp* rdp = nla->rdpcontext ? nla->rdpcontext->rdp : nullptr;
+    if (rdp && (rdp->nla == nla) && (rdp_get_state(rdp) == CONNECTION_STATE_NLA))
+        cloudssh_remember_rdp_state(rdp);
+#endif
+\treturn TRUE;''')
+PY
+
+# MS-NLMP §3.3.2: the last two fields of temp are ServerName (the AV list, including
+# MsvAvEOL) and Z(4). WinPR reserves extra working space for that list; never use
+# its allocation capacity as the signed/transmitted length. Do not alter the verifier.
+python3 - "$source_dir/winpr/libwinpr/sspi/NTLM/ntlm_av_pairs.c" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]); text = p.read_text()
+anchor = '\t\tZeroMemory(AvEOL, sizeof(struct NTLM_AV_PAIR_IMPL));'
+replacement = anchor + '''
+#ifdef __EMSCRIPTEN__
+        if (!context->server)
+        {
+            const ULONG used = ntlm_av_pair_list_length(AuthenticateTargetInfo, cbAuthenticateTargetInfo);
+            if (!used || used > cbAuthenticateTargetInfo || cbAuthenticateTargetInfo - used < 4)
+                goto fail;
+            ZeroMemory((BYTE*)AuthenticateTargetInfo + used, cbAuthenticateTargetInfo - used);
+            context->AuthenticateTargetInfo.cbBuffer = used + 4;
+        }
+#endif'''
+if replacement not in text:
+    if text.count(anchor) != 1: sys.exit('FreeRDP NTLMv2 client AV list patch mismatch')
+    p.write_text(text.replace(anchor, replacement))
+PY
+
+# Bracket just the client's pubKeyAuth write and decoded reply. Cross the pthread boundary
+# with fixed integers only; observe the existing write result, never flush/retry it ourselves.
+python3 - "$source_dir/libfreerdp/core/nla.c" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]); text = p.read_text()
+def patch(before, after):
+    global text
+    if after in text: return
+    if text.count(before) != 1: sys.exit('FreeRDP binding observation hook mismatch')
+    text = text.replace(before, after)
+patch('#include <freerdp/config.h>', '#include <freerdp/config.h>\n#ifdef __EMSCRIPTEN__\n#include <emscripten.h>\n#endif')
+patch('struct rdp_nla\n{', '''struct rdp_nla
+{
+#ifdef __EMSCRIPTEN__
+    BOOL cloudsshObserveBinding;
+#endif''')
+entry = 'BOOL nla_send(rdpNla* nla)\n{'
+patch(entry, entry + '''
+#ifdef __EMSCRIPTEN__
+    /* pubKeyAuth is freed by the encoder. Identify the request before encoding. */
+    const BOOL binding = nla && !nla->server && nla_get_state(nla) == NLA_STATE_NEGO_TOKEN &&
+                         nla->pubKeyAuth.cbBuffer > 0;
+#endif''')
+write = '\tWLog_DBG(TAG, "[%" PRIuz " bytes]", length);\n'
+patch(write + '\tif (transport_write(nla->transport, s) < 0)', write + '''#ifdef __EMSCRIPTEN__
+    if (binding)
+        nla->cloudsshObserveBinding = MAIN_THREAD_EM_ASM_INT({
+            return Module["onWindowsBindingStep"]?.(0) === true ? 1 : 0;
+        });
+#endif
+    const int written = transport_write(nla->transport, s);
+#ifdef __EMSCRIPTEN__
+    if (binding && nla->cloudsshObserveBinding)
+    {
+        const BOOL complete = written > 0 && Stream_GetPosition(s) == length &&
+                              !transport_is_write_blocked(nla->transport);
+        MAIN_THREAD_EM_ASM({ Module["onWindowsBindingStep"]?.($0); }, complete ? 1 : 2);
+    }
+#endif
+    if (written < 0)''')
+decoded = '\t\tif (nla_decode_ts_request(nla, s) < 1)\n\t\t\treturn -1;'
+patch(decoded, decoded + '''
+#ifdef __EMSCRIPTEN__
+        if (nla->cloudsshObserveBinding && nla_get_state(nla) == NLA_STATE_PUB_KEY_AUTH)
+        {
+            /* A complete TSRequest, including a server error, not proof of acceptance. */
+            nla->cloudsshObserveBinding = FALSE;
+            MAIN_THREAD_EM_ASM({ Module["onWindowsBindingStep"]?.(3); });
+        }
+#endif''')
+p.write_text(text)
+PY
+
 # Optional, server-measured end-to-end RTT (MS-RDPBCGR Network Characteristics Result).
 # Keep just one sample across pthreads; receiving these PDUs never schedules UI work.
 python3 - "$source_dir/libfreerdp/core/autodetect.c" <<'PY'
@@ -264,6 +429,32 @@ SDL_ttf/external/plutosvg 2983eb6919feea272d793bc386384e3f5b97b03c
 SDL_ttf/external/plutovg 3e6f922f453da1c9e7d1d7f66cac1d9724a18b47
 COMMITS
 
+# LibreSSL 4.3.3 omits psk_key_exchange_modes in TLS 1.3 ClientHello because
+# tlsext_psk_kex_modes_client_needs() checks use_psk_dhe_ke, which is only set
+# on the server side. Windows Server 2025 Schannel stalls/aborts TLS 1.3 CredSSP
+# without it. Advertise psk_dhe_ke for TLS 1.3 clients; tlsext_psk_client_needs
+# remains 0 (LibreSSL parses NewSessionTicket without attempting PSK resumption).
+python3 - "$source_dir/build-emscripten/src/libressl/ssl/ssl_tlsext.c" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]); text = p.read_text()
+old = '''static int
+tlsext_psk_kex_modes_client_needs(SSL *s, uint16_t msg_type)
+{
+\treturn (s->s3->hs.tls13.use_psk_dhe_ke &&
+\t    s->s3->hs.our_max_tls_version >= TLS1_3_VERSION);
+}'''
+new = '''static int
+tlsext_psk_kex_modes_client_needs(SSL *s, uint16_t msg_type)
+{
+\treturn (!SSL_is_dtls(s) &&
+\t    s->s3->hs.our_max_tls_version >= TLS1_3_VERSION);
+}'''
+if new not in text:
+    if text.count(old) != 1: sys.exit('LibreSSL psk_key_exchange_modes patch mismatch')
+    p.write_text(text.replace(old, new))
+PY
+
 # Avoid managing an unpinned Linux package repository inside the build container.
 case $(docker info --format '{{.Architecture}}') in
   aarch64|arm64)
@@ -289,15 +480,16 @@ with zipfile.ZipFile(archive) as zip:
 bin.chmod(0o700)
 PY
 
-build_args=()
+# Include the bash -c $0 below so even a fresh build has a nonempty array on macOS Bash 3.2 (-u).
+sdk_args=(build)
 if [[ $fresh == 0 ]]; then
-  build_args+=(--no-deps)
+  sdk_args+=(--no-deps)
   rm -f -- "$source_dir/build-emscripten/build/freerdp/CMakeCache.txt"
 fi
 run_sdk bash -euc '
   export PATH="/src/.cloudssh-build-tools:$PATH"
   bash -e scripts/emscripten.sh --no-clone "$@"
-' build "${build_args[@]}"
+' "${sdk_args[@]}"
 
 package_dir=$(mktemp -d "${TMPDIR:-/tmp}/cloudssh-freerdp-package.XXXXXXXX")
 trap 'rm -rf -- "$package_dir"; if [[ $fresh == 1 ]]; then cleanup; fi' EXIT
