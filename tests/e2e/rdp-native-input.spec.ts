@@ -82,6 +82,53 @@ test('the bundled FreeRDP accepts the activation policy and emits an NLA negotia
   await expect(page.frameLocator('iframe').locator('html')).toHaveAttribute('data-nla-request', 'yes', { timeout: 12_000 });
 });
 
+test('the bundled LibreSSL TLS 1.3 ClientHello advertises psk_key_exchange_modes', async ({ page }) => {
+  await mockTlsLogin(page, 'rdp.example.net');
+  let pskKexModes: number[] | undefined;
+  let offersTls13 = false;
+  await page.routeWebSocket('**/api/rdp/session', ws => {
+    let negotiated = false;
+    ws.onMessage(message => {
+      if (typeof message === 'string') {
+        if (JSON.parse(message).type === 'ticket') ws.send(JSON.stringify({ type: 'ready', lease: id }));
+        return;
+      }
+      const buf = Buffer.from(message);
+      if (!negotiated) {
+        negotiated = true;
+        ws.send(x224Hybrid);
+        return;
+      }
+      if (buf.length > 44 && buf[0] === 0x16 && buf[5] === 0x01) {
+        let pos = 5 + 4 + 2 + 32;
+        pos += 1 + buf[pos];
+        pos += 2 + buf.readUInt16BE(pos);
+        pos += 1 + buf[pos];
+        const end = pos + 2 + buf.readUInt16BE(pos);
+        pos += 2;
+        while (pos + 4 <= end) {
+          const extType = buf.readUInt16BE(pos);
+          const extLen = buf.readUInt16BE(pos + 2);
+          const data = buf.subarray(pos + 4, pos + 4 + extLen);
+          if (extType === 43 && data.length >= 3) {
+            for (let i = 1; i + 1 < data.length; i += 2) {
+              if (data.readUInt16BE(i) === 0x0304) offersTls13 = true;
+            }
+          }
+          if (extType === 45 && data.length >= 2) {
+            pskKexModes = Array.from(data.subarray(1, 1 + data[0]));
+          }
+          pos += 4 + extLen;
+        }
+        void ws.close({ code: 1000 });
+      }
+    });
+  });
+  await page.goto(path);
+  await expect.poll(() => offersTls13, { timeout: 12_000 }).toBe(true);
+  expect(pskKexModes).toContain(1);
+});
+
 for (const fallback of [true, false]) {
   test(fallback ? 'a failed peer preflight uses the saved IPv6 name on the TCP relay'
     : 'a connector-only session never supplies a public authentication name', async ({ page }) => {

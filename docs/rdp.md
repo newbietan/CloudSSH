@@ -81,6 +81,8 @@ WebRTC 和中继只改变 RDP 字节的运输方式。之后都是同一份 Free
 
 **NTLMv2 客户端兼容性**：随包 FreeRDP 3.33.1 的 WinPR 客户端只把实际写入的 AV 列表（含结束项）和末尾四个零字节用于计算及发送 NTLMv2 响应，遵循 [MS-NLMP §3.3.2](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/5e550938-91d4-459f-b67d-75d70009e3f3)，不再把工作缓冲区的多余空间也算进去。没有改服务器验证器、MIC、公钥绑定、证书核验或 TLS 协商策略。固定合成账号下，独立 pyspnego 参考端原先在 TLS 1.2/1.3 均拒绝客户端响应；修正后双方均通过公钥绑定，真实 WASM 进入 `MCS_CREATE_RESPONSE`，错密码仍被拒绝。这是互操作修正，**不能据此把某台 Windows 的无回包归因为填充长度**，也不等于 Windows 登录或首帧验收。可重复对照见 [测试说明](../tests/README.md#rdp-credssp-独立对照)。
 
+**TLS 1.3 `psk_key_exchange_modes` 客户端兼容性**：随包 FreeRDP 3.33.1 链接的 LibreSSL 4.3.3 在 `tlsext_psk_kex_modes_client_needs()` 中误依赖服务端解析才置位的标记，导致支持 TLS 1.3 的 ClientHello 缺失扩展 `45`（`psk_key_exchange_modes`）。在部分 Windows Server 2025（如 `26100.33650` / `KB5126646`）Schannel 下，这会导致服务器跳过 `NewSessionTicket` 或拒绝/挂起 TLS 1.3 CredSSP（实机表现为停在 `NLA / PUB_KEY_AUTH` 且无回包直至激活超时）。`scripts/build-freerdp.sh` 构建时为 TLS 1.3 客户端通告 `psk_dhe_ke`（保持 `tlsext_psk_client_needs` 为 0、不启用 PSK 恢复，也不强制降级 TLS 1.2），允许正常完成 TLS 1.3 与 CredSSP 握手。
+
 ## 维护与真机验收
 
 - `bash scripts/build-freerdp.sh` 用于显式重建随仓库分发的客户端。常规构建不运行 Docker 或下载 FreeRDP。更新时审核依赖、许可证与 JS/C++ 钩子，用 `tests/build/rdp-assets.test.ts` 验证模块、摘要和大小；不要手改压缩产物。

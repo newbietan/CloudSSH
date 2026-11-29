@@ -429,6 +429,32 @@ SDL_ttf/external/plutosvg 2983eb6919feea272d793bc386384e3f5b97b03c
 SDL_ttf/external/plutovg 3e6f922f453da1c9e7d1d7f66cac1d9724a18b47
 COMMITS
 
+# LibreSSL 4.3.3 omits psk_key_exchange_modes in TLS 1.3 ClientHello because
+# tlsext_psk_kex_modes_client_needs() checks use_psk_dhe_ke, which is only set
+# on the server side. Windows Server 2025 Schannel stalls/aborts TLS 1.3 CredSSP
+# without it. Advertise psk_dhe_ke for TLS 1.3 clients; tlsext_psk_client_needs
+# remains 0 (LibreSSL parses NewSessionTicket without attempting PSK resumption).
+python3 - "$source_dir/build-emscripten/src/libressl/ssl/ssl_tlsext.c" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]); text = p.read_text()
+old = '''static int
+tlsext_psk_kex_modes_client_needs(SSL *s, uint16_t msg_type)
+{
+\treturn (s->s3->hs.tls13.use_psk_dhe_ke &&
+\t    s->s3->hs.our_max_tls_version >= TLS1_3_VERSION);
+}'''
+new = '''static int
+tlsext_psk_kex_modes_client_needs(SSL *s, uint16_t msg_type)
+{
+\treturn (!SSL_is_dtls(s) &&
+\t    s->s3->hs.our_max_tls_version >= TLS1_3_VERSION);
+}'''
+if new not in text:
+    if text.count(old) != 1: sys.exit('LibreSSL psk_key_exchange_modes patch mismatch')
+    p.write_text(text.replace(old, new))
+PY
+
 # Avoid managing an unpinned Linux package repository inside the build container.
 case $(docker info --format '{{.Architecture}}') in
   aarch64|arm64)
