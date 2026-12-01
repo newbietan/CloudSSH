@@ -7,6 +7,8 @@ import { RdpPeerRooms } from './rdp-peer-rooms';
 import { RdpDevices } from './rdp-devices';
 import { deviceLabel, isDeviceKey, isDeviceSignature } from './rdp-device-auth';
 import { importRdpConnectKey, sealRdpLogin, type RdpLoginEnvelope } from './rdp-connect-crypto';
+import { decodeMobileBase64, isMobileOrigin } from './mobile-auth-proof';
+import { sealMobileEnvelope } from './mobile-envelope';
 
 const portColumn = `port INTEGER NOT NULL DEFAULT ${RDP_DEFAULT_PORT} CHECK(typeof(port)='integer' AND port BETWEEN 1 AND 65535)`;
 const withOptions = `SELECT p.*, o.tags, o.login, COALESCE(o.port, ${RDP_DEFAULT_PORT}) AS port, m.username_enc, m.identity_revision,
@@ -193,6 +195,13 @@ export class RdpStore {
       return digestPattern(digest) && Number.isSafeInteger(idleMs) && idleMs >= 0
         ? this.peers.browser(userId, digest, idleMs, origin) : error(400, 'invalid_request');
     }
+    if (route === 'mobile-login' && request.method === 'POST' && isMobileOrigin(origin)) {
+      return this.mobileLogin(userId, origin, await readRdpJson(request));
+    }
+    if (route === 'mobile-directory' && request.method === 'GET') {
+      const rows = this.sql.exec(`${withOptions} WHERE p.user_id=? ORDER BY p.name,p.id LIMIT ?`, userId, RDP_MAX_PROFILES).toArray() as unknown as Row[];
+      return rdpJson({ profiles: rows.map(profile) });
+    }
     if (route === 'profiles') {
       if (request.method === 'GET') return this.cards(userId, origin);
       if (request.method === 'POST') return this.save(userId, null, await readRdpJson(request));
@@ -360,6 +369,34 @@ export class RdpStore {
       userId, id, usernameEnc, revision, existing ? null : now, now, sameTarget ? 1 : 0);
       return rdpJson(profile(this.row(userId, id)!), existing ? 200 : 201);
     });
+  }
+
+  /** Native direct connection only; no relay ticket, browser renewal or host trust mutation. */
+  private async mobileLogin(userId: number, origin: string, input: unknown) {
+    if (!input || typeof input !== 'object') return error(400, 'invalid_request');
+    const { profile: id, revision, accountId, deviceId, recipientKey, nonce, expiresAtMS } = input as Record<string, unknown>;
+    if (!isRdpId(id) || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1 ||
+        typeof accountId !== 'string' || !decodeMobileBase64(accountId, 16) || typeof deviceId !== 'string' ||
+        !decodeMobileBase64(deviceId, 16) || typeof recipientKey !== 'string' || !decodeMobileBase64(recipientKey, 65) ||
+        typeof nonce !== 'string' || !decodeMobileBase64(nonce, 32) || typeof expiresAtMS !== 'number' ||
+        !Number.isSafeInteger(expiresAtMS) || expiresAtMS <= Date.now() || expiresAtMS - Date.now() > 45_000) {
+      return error(400, 'invalid_request');
+    }
+    const row = this.row(userId, id);
+    if (!row) return error(404, 'not_found');
+    if (row.revision !== revision) return error(409, 'server_changed');
+    if (row.route !== 'direct' || !row.login) return error(409, 'unsupported');
+    if (!digestPattern(row.fingerprint)) return error(409, 'host_unverified');
+    const login = await this.readLogin(userId, id, revision);
+    if (login instanceof Response) return login;
+    const box = await sealMobileEnvelope(recipientKey, nonce, [
+      'cloudssh-mobile-rdp-v1', origin, accountId, deviceId, id, String(revision), nonce, String(expiresAtMS),
+    ], { host: row.host, port: row.port, expectedFingerprint: row.fingerprint, login }, 8 * 1024);
+    const latest = this.row(userId, id);
+    if (!latest || latest.revision !== revision || latest.fingerprint !== row.fingerprint || expiresAtMS <= Date.now()) {
+      return error(409, 'server_changed');
+    }
+    return rdpJson(box);
   }
 
   private async readLogin(userId: number, id: string, revision: number) {

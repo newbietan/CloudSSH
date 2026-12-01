@@ -1,5 +1,5 @@
 import { expect, type Page, test } from './fixtures';
-import { blockOptionalThirdPartyAssets } from './helpers';
+import { blockOptionalThirdPartyAssets, mockSocketURL } from './helpers';
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
@@ -228,7 +228,7 @@ test('手机回到前台后淘汰僵尸连接并为保存服务器刷新令牌',
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        wsUrl: `ws://127.0.0.1:4173/api/ssh?token=42:test-${connectRequests}`,
+        wsUrl: mockSocketURL(`/api/ssh?token=42:test-${connectRequests}`, route.request().url()),
       }),
     });
   });
@@ -278,7 +278,7 @@ test('主机指纹变更必须明确确认后更新精确路由并刷新保存�
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        wsUrl: `ws://127.0.0.1:4173/api/ssh?token=42:host-key-${connectRequests}`,
+        wsUrl: mockSocketURL(`/api/ssh?token=42:host-key-${connectRequests}`, route.request().url()),
       }),
     });
   });

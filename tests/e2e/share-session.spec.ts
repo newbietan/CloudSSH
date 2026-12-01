@@ -16,7 +16,7 @@ test('分享凭证立即离开地址栏，并且只在接收者明确确认后�
 
   await page.goto(`/#/share/${token}`);
 
-  await expect(page).toHaveURL('http://127.0.0.1:4173/');
+  await expect(page).toHaveURL('/');
   await expect(page.locator('#share-claim-btn')).toBeVisible();
   expect(claimCount).toBe(0);
 

@@ -31,6 +31,7 @@ import { requestCloudflareSshCertificate } from './cf-ssh-ca';
 import { notify } from './ui-feedback';
 import { initVersionNotice } from './version-notice';
 import { McpManager } from './mcp-manager';
+import { MobileDevicesManager } from './mobile-devices';
 import { rdpEntryId, RdpWorkspace } from './rdp-workspace';
 import { serverOwnerKey } from './server-removal';
 import { mountAssistantIcons } from './assistant-icons';
@@ -56,6 +57,7 @@ const snippetManager = new SnippetManager({
   onStateChange: () => syncDrawerSegmentedControl(),
 });
 
+const mobileDevicesManager = new MobileDevicesManager();
 const mcpManager = new McpManager(() => {
   if (!isLoggedIn || sharedSessionMode) return null;
   const tab = tabManager?.getActiveTab();
@@ -290,6 +292,7 @@ function deactivateTerminalView(): void {
 
 function showAuthSection(): boolean {
   mcpManager.setIdentity(null);
+  mobileDevicesManager.setIdentity(null);
   if (!appConfig) return false;
   if (window.crossOriginIsolated && appConfig.rdpEnabled && location.search !== '?signin') {
     // A signed-out page needs the ordinary non-isolated document for OAuth/Turnstile.
@@ -323,6 +326,7 @@ function showAuthSection(): boolean {
 function showUserSpace(user: InitialUser, config: AppConfig): void {
   deactivateTerminalView();
   mcpManager.setIdentity(serverOwnerKey(user), config.authMode);
+  mobileDevicesManager.setIdentity(config.mobilePairingEnabled === true ? `${serverOwnerKey(user)}:${user.id}` : null);
   const previousGithubId = currentGithubId;
   isLoggedIn = true;
   currentGithubId = user.github_id;
@@ -1104,6 +1108,7 @@ async function init(): Promise<void> {
   if (drawerBar) {
     initTerminalDrawerControl();
   mcpManager.init();
+  mobileDevicesManager.init();
   }
   initMobileDrawerButtons();
 

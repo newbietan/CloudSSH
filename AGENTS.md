@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users connect to SSH servers through a browser-based terminal UI with integrated SFTP file management and AI Agent assistant.
 
-当前版本：`2.13.2`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.14.0`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 ## Architecture
 
@@ -29,6 +29,9 @@ CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users con
 src/
 ├── worker/           # Cloudflare Worker entry and Durable Objects
 │   ├── index.ts      # Main worker entry (request routing, bounded in-memory SSH rate limiting)
+│   ├── mobile-discovery.ts / mobile-api.ts / mobile-data.ts # HTTPS 网页设备管理、原生签名路由与本人数据白名单
+│   ├── mobile-authority.ts / mobile-auth-proof.ts # MobileAuthDO、一次性配对、设备密钥、逐请求防重放和撤销
+│   ├── mobile-direct-ssh.ts / mobile-envelope.ts # 在所属 UserDB 内封装选中目标的连接凭据，不新增中继
 │   ├── html-cache.ts # HTML ETag 计算与 304 协商缓存响应构造
 │   ├── version-check.ts # 官方 main 版本检查、有界读取与缓存
 │   ├── durable-object.ts  # SSHSessionDO - manages SSH sessions
@@ -133,6 +136,7 @@ frontend/
 │   ├── auth-challenge-dialog.ts # RFC 4256 multi-round authentication prompt UI
 │   ├── mobile-terminal.ts # Mobile viewport, shortcut toolbar, clipboard and landscape controller
 │   ├── mobile-shortcuts-manager.ts # 移动端快捷键管理器与可视化配置弹窗（云端同步 + 本地镜像双写）
+│   ├── mobile-devices.ts # 网页一次性绑定二维码、六位确认、逐设备管理；本地 qrcode-generator@2.0.4，无第三方二维码服务
 │   ├── mobile-input.ts    # Pure iOS IME diff and one-shot modifier helpers
 │   ├── known-hosts.ts     # 已验证主机指纹消息校验、本地/云端 TOFU 持久化
 │   ├── device-identity.ts # 分享会话秒级恢复设备非可导出 ECDSA P-256 身份密钥生成与持久化校验
@@ -257,7 +261,7 @@ The frontend is **NOT** served separately in production. The build process:
 
 ## Durable Objects
 
-Five Durable Objects handle state:
+Six Durable Objects handle state:
 
 1. **SSHSessionDO** (`src/worker/durable-object.ts`)
    - Manages WebSocket ↔ TCP socket connections
@@ -281,6 +285,10 @@ Five Durable Objects handle state:
    - Owns the deployment-local RDP device-envelope signing root; generated once on demand, never exported or configured as a Secret
    - Bound via `RDP_AUTHORITY` in both environments; append-only SQLite migration `v4`; UserDBDO owns verified device registrations and hibernatable presence
 
+6. **MobileAuthDO** (`src/worker/mobile-authority.ts`)
+   - Owns bounded, three-minute QR invitations (only hashes), pairing approval, public device keys and replay windows. No bearer tokens or accounts’ SSH/RDP secrets.
+   - Bound via `MOBILE_AUTH` in both environments; append-only SQLite migration `v5`. Same-origin Web owner signs off with phone-displayed code; a paired device only signs native routes, never Web login, and an old browser-login prototype cannot elevate into a binding. Revocation removes that device and all its scopes, including pending SSH credentials.
+
 ## Environment Variables
 
 Required for optional features (configured in `wrangler.toml` or Cloudflare Dashboard):
@@ -291,6 +299,7 @@ Required for optional features (configured in `wrangler.toml` or Cloudflare Dash
 - `TURNSTILE_SECRET` / `TURNSTILE_SITEKEY` - Bot verification（默认不部署，用户自行选择加入；经 Git/CLI 部署的实例建议 SECRET 用 Dashboard Secret 类型——Secret 不受 wrangler 部署覆盖）
 - `BASE_URL` - OAuth callback URL
 - `DEBUG_MODE` - Optional; `true` appends debug info to API responses（wrangler.toml `[vars]` 已声明 `DEBUG_MODE`）
+- `MOBILE_API_ENABLED` - Optional off switch. No new variables required: pairing is default for HTTPS GitHub/administrator password deployments with `MOBILE_AUTH`. `false` pauses only mobile routes. Anonymous and site Access modes are not supported; never bypass Access. See [mobile device pairing](docs/mobile-demo.md).
 - `IDLE_TIMEOUT` - Optional; user inactivity idle timeout duration (e.g. `30m`, `1h`, `1800`; defaults to `30m`; `0` disables idle timeout)。wrangler.toml `[vars]` 默认下发 `"30m"`，自定义请改配置文件
 - `ADMIN_PASSWORD_HASH` - Optional; 单管理员密码登录（`pbkdf2$sha256$<iterations>$<salt>$<verifier>`）。生成方式：部署后站点页脚「管理员密码登录设置」浏览器内生成（主路径，无需本地工具）或 `pnpm run hash-password`。非空即启用密码模式：与 GitHub OAuth 互斥且优先级更高，全实例仅本地管理员一个账号；置空/删除即刻退回 GitHub 模式
 
@@ -331,6 +340,11 @@ Required for optional features (configured in `wrangler.toml` or Cloudflare Dash
 | `/api/health` | GET | No | Health check |
 | `/api/version` | GET | No | 官方 main 最新稳定版本（缓存元数据，失败返回 latestVersion: null） |
 | `/api/config` | GET | No | Feature flags (turnstile, GitHub auth enabled) |
+| `/api/mobile/v1/capabilities` | GET HTTPS | No login | Reports pairing support without identity; unsupported modes/unknown routes are JSON 404. |
+| `/api/mobile/v1/owner/pairings[/:id][/approve]`, `/owner/devices[/:id]` | GET/POST/DELETE HTTPS | Existing Web account, strict same-origin writes | Create QR, verify the six digits shown on the phone, list/revoke each paired installation. |
+| `/api/mobile/v1/pair/claim`, `/pair/status`, `/device` | POST/GET/DELETE HTTPS | One-time QR/key proof or signed request | Pending claim can only check status or cancel. No extra mobile sign-in or cookies. |
+| `/api/mobile/v1/me`, `/servers`, `/data/*` | GET HTTPS | Signed device | Own account only, whitelisted data and no list secrets. `PUT /servers/:id` only changes name/tags with revision compare-and-swap. |
+| `/api/mobile/v1/grants/{challenge,redeem}`, `/rdp/:id/connection` | POST HTTPS | Signed device | Automatic on-demand credential envelope for one pinned direct target. No RDP browser ticket or extra user consent. |
 | `/api/cf-ssh-ca/sign` | POST | Same-Origin | Cloudflare Zero Trust 原生 SSH CA 证书签发代理 |
 | `/mcp` | POST | Personal Bearer Token | 无状态 Streamable HTTP：server_list / ssh_exec / sftp_list / sftp_read / sftp_write / session_output；GET/DELETE 返回 405 |
 | `/api/mcp/config` | GET/POST/PUT | Yes | 唯一配置元数据、首次幂等生成或修改逐服务器权限；无到期/撤销 |
@@ -355,7 +369,7 @@ pnpm run verify      # typecheck + test + build:frontend + test:e2e 完整门禁
 - E2E 首次运行需安装浏览器：`pnpm exec playwright install chromium webkit`。
 - Playwright CI 默认 2 个 worker 和完整 Chromium / 移动 WebKit；仅 `test` push 可通过 `bash scripts/push-test.sh --e2e=chromium` 或 `--e2e=skip` 显式缩小当次 E2E 范围，不影响 PR、手动验证或 `main`。所选项目保留全部用例、最多 2 次重试、首次重试 trace 与失败截图。HTML 报告位于 `playwright-report/`，JSON 位于 `test-results/results.json`；E2E 实际执行成功或失败时在部署密钥注入前上传两目录，保留 7 天（取消/未执行时不上传），不通过 `continue-on-error` 放行失败。可用 `CI=true pnpm exec playwright test --workers=1` 对照/回退排查；以同类 runner 的多轮耗时和稳定性评估，不预设提速比例，详见 `tests/README.md`。
 - E2E spec 统一从 `tests/e2e/fixtures.ts` 导入 `test` / `expect`。自动 context 级基础 Mock 仅放行初始化 GET；业务接口及写操作须显式按方法 Mock，未声明请求即使被前端 catch 也会使测试失败并附脱敏路径证据。`tests/e2e-fixtures.test.ts` 防止 spec 绕过 fixture（详见 `tests/README.md`）。
-- Playwright 使用全新 `--mode e2e --strictPort` Vite（不复用普通开发服务），E2E 禁用 Worker 代理和 Service Worker；`frontend/e2e-server.ts` 对漏网 API 返回带标记的 501 JSON，而非 SPA HTML，守卫同时捕获 `route.continue()` 绕过。生产构建与正常开发代理不受影响。
+- Playwright 使用全新 `--mode e2e --strictPort` Vite（不复用普通开发服务）。默认 4173 不自动漂移；本地可显式用 `CLOUDSSH_E2E_PORT` 指定回环测试源，WebSocket 与重定向夹具须使用同一源。E2E 禁用 Worker 代理和 Service Worker；`frontend/e2e-server.ts` 对漏网 API 返回带标记的 501 JSON，而非 SPA HTML，守卫同时捕获 `route.continue()` 绕过。生产构建与正常开发代理不受影响。
 - 新增前端文案必须同时提供 zh-CN/zh-TW/en-US 词条，`i18n.test.ts` 会校验多端词条对齐。
 
 ## Git 工作流规范
@@ -545,7 +559,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 | Production | `cloudssh` | `main` | `<name>.workers.dev` + 自定义域名 |
 | Test | `cloudssh-test` | `test` | `<name>-test.workers.dev` + 自定义域名 |
 
-两个环境的 Durable Objects（SSHSessionDO、UserDBDO、SSHShareDO、MCPExecutionDO、RdpAuthorityDO）数据完全隔离。
+两个环境的 Durable Objects（SSHSessionDO、UserDBDO、SSHShareDO、MCPExecutionDO、RdpAuthorityDO、MobileAuthDO）数据完全隔离。
 
 ### 部署方式
 

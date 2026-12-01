@@ -24,6 +24,7 @@ watch_dir = "."
 #   与 GitHub OAuth 互斥且优先级更高；置空/删除即刻退回 GitHub 模式；务必设为 Secret 类型）
 # - CF_ACCESS（可选；true 强制要求 ctx.access 已验证身份；请用 hostname-based Access 保护完整域名，
 #   Worker 级 Access 不支持 WebSocket。未设置时也自动感知运行时身份，不信任邮箱请求头）
+# - MOBILE_API_ENABLED（可选；设 false 关闭移动设备配对及同步。已有 GitHub/管理员登录时无需新增变量）
 
 [[durable_objects.bindings]]
 name = "SSH_SESSION"
@@ -44,6 +45,10 @@ class_name = "MCPExecutionDO"
 [[durable_objects.bindings]]
 name = "RDP_AUTHORITY"
 class_name = "RdpAuthorityDO"
+
+[[durable_objects.bindings]]
+name = "MOBILE_AUTH"
+class_name = "MobileAuthDO"
 # 首次部署及后续迁移通过 migration tag 初始化 SQLite Durable Object 类；
 # 已有环境新增或变更 DO 类时必须追加新的、不可复用的 migration tag
 [[migrations]]
@@ -61,6 +66,10 @@ new_sqlite_classes = ["MCPExecutionDO"]
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["RdpAuthorityDO"]
+
+[[migrations]]
+tag = "v5"
+new_sqlite_classes = ["MobileAuthDO"]
 # 浏览器 RDP 资源与 SSH 内联 HTML 分离；避免 Static Assets 路由改变原生 Access 上下文。
 [[rules]]
 type = "Data"
@@ -101,3 +110,6 @@ class_name = "MCPExecutionDO"
 [[env.test.durable_objects.bindings]]
 name = "RDP_AUTHORITY"
 class_name = "RdpAuthorityDO"
+[[env.test.durable_objects.bindings]]
+name = "MOBILE_AUTH"
+class_name = "MobileAuthDO"
