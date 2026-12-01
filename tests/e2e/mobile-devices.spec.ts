@@ -22,7 +22,7 @@ async function open(page: Page) {
   await page.locator('#mobile-devices-btn').click();
 }
 
-test('produces a local QR, approves the code shown on the phone, and revokes a listed device', async ({ page }) => {
+test('produces a local QR, approves the code shown on the phone, and revokes a listed device', async ({ page, isMobile }) => {
   await account(page, true);
   let scanned = false;
   let paired = false;
@@ -64,11 +64,18 @@ test('produces a local QR, approves the code shown on the phone, and revokes a l
     const pixels = node.getContext('2d')!.getImageData(0, 0, node.width, node.height).data;
     return node.width >= 100 && pixels[0] === 255 && pixels.some((value, i) => i % 4 === 0 && value === 0);
   })).toBe(true);
-  await expect(dialog.getByRole('link', { name: 'Open CloudSSH on this phone' })).toHaveAttribute('href', /^org\.cloudssh\.mobile\.development:\/\/pair\/v1\?/);
+  const samePhone = dialog.getByRole('link', { name: 'Open CloudSSH on this phone' });
+  if (isMobile) {
+    await expect(samePhone).toBeVisible();
+    await expect(samePhone).toHaveAttribute('href', /^org\.cloudssh\.mobile\.development:\/\/pair\/v1\?/);
+  } else {
+    await expect(dialog.locator('[data-i18n="mobileDevices.openApp"]')).toHaveCount(0);
+  }
   scanned = true;
   const code = dialog.getByRole('textbox', { name: 'Code shown on the phone' });
   await expect(code).toBeVisible();
   await expect(qr).toBeHidden();
+  await expect(samePhone).toBeHidden();
   await expect(dialog.getByText(deviceName)).toBeVisible();
   await expect(dialog.locator('img')).toHaveCount(0);
   await code.fill('999999');
@@ -104,7 +111,7 @@ function buttonStyle(button: Locator) {
   });
 }
 
-test('keeps themed actions visible and groups pairing and bound devices at narrow widths', async ({ page }, testInfo) => {
+test('keeps themed actions visible and groups pairing and bound devices at narrow widths', async ({ page, isMobile }, testInfo) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await account(page, true);
   const label = 'iPhoneWithAnExtraLongUnbrokenDeviceName2026';
@@ -164,9 +171,18 @@ test('keeps themed actions visible and groups pairing and bound devices at narro
       await expect(dialog.getByRole('img')).toBeVisible();
       await expect(pairButton).toBeHidden();
       const samePhone = dialog.getByRole('link', { name: '在本机打开 CloudSSH' });
-      expect((await buttonStyle(samePhone)).border).toBe('solid');
+      if (isMobile) {
+        await expect(samePhone).toBeVisible();
+        expect((await buttonStyle(samePhone)).border).toBe('solid');
+      } else {
+        await expect(dialog.locator('[data-i18n="mobileDevices.openApp"]')).toHaveCount(0);
+      }
       await expect(dialog.getByRole('heading', { name: '移动设备', exact: true })).toBeVisible();
       expect(await body.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+      if (isMobile) {
+        await page.setViewportSize({ width: 844, height: 390 });
+        await expect(samePhone).toBeVisible();
+      }
       await dialog.getByRole('button', { name: '取消', exact: true }).click();
       await expect.poll(() => canceled).toBe(1);
       await expect(pairButton).toBeFocused();

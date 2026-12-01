@@ -1,5 +1,6 @@
 import qrcode from 'qrcode-generator';
 import { localizedElement, t, type TranslationKey } from './i18n';
+import { isIOSLike } from './mobile-input';
 import { createModalHeader } from './modal-ui';
 import { confirmAction } from './ui-feedback';
 import './mobile-devices.css';
@@ -147,9 +148,13 @@ export class MobileDevicesManager {
     scanWords.className = 'mobile-devices__scan-words';
     const scanTitle = localizedElement('h3', 'mobileDevices.scanTitle');
     scanTitle.tabIndex = -1;
-    const openApp = localizedElement('a', 'mobileDevices.openApp');
-    openApp.className = buttonStyle;
-    scanWords.append(scanTitle, localizedElement('p', 'mobileDevices.scan'), openApp);
+    scanWords.append(scanTitle, localizedElement('p', 'mobileDevices.scan'));
+    // The native pairing link is for iOS/iPadOS, not for a narrow desktop window.
+    const openApp = isIOSLike(navigator) ? localizedElement('a', 'mobileDevices.openApp') : null;
+    if (openApp) {
+      openApp.className = buttonStyle;
+      scanWords.append(openApp);
+    }
     scan.append(qr, scanWords);
 
     const form = document.createElement('form');
@@ -222,7 +227,7 @@ export class MobileDevicesManager {
       const restoreFocus = active() && pairing.contains(document.activeElement);
       pairing.hidden = true;
       qr.width = qr.height = 0;
-      openApp.removeAttribute('href');
+      openApp?.removeAttribute('href');
       code.value = '';
       claimed.textContent = '';
       create.hidden = false;
@@ -315,7 +320,7 @@ export class MobileDevicesManager {
             const restoreFocus = scan.contains(document.activeElement);
             scan.hidden = true;
             qr.width = qr.height = 0;
-            openApp.removeAttribute('href');
+            openApp?.removeAttribute('href');
             form.hidden = approve.hidden = false;
             claimed.textContent = state.name;
             say('mobileDevices.scanned');
@@ -347,7 +352,7 @@ export class MobileDevicesManager {
         if (!active()) { discard(fresh); return; }
         invite = fresh;
         drawQR(qr, fresh.uri);
-        openApp.href = fresh.uri;
+        if (openApp) openApp.href = fresh.uri;
         const restoreFocus = startedFocused && [create, dialog, document.body].includes(document.activeElement as HTMLElement);
         scan.hidden = false;
         form.hidden = approve.hidden = true;
