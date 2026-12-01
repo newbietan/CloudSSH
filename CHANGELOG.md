@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.0] - 2026-12-01
+
+### Added
+
+- **移动设备绑定与管理**：已登录网页可在「移动设备」生成 3 分钟有效的一次性二维码，用 iPhone 扫码并在网页核对六位确认码。支持绑定多台设备、查看绑定记录和单独解除授权，无需在 App 重复登录。
+- **iPhone 云端同步（开发预览）**：可读取当前账号的 SSH 档案、Windows Server 档案和命令片段，并编辑 SSH 名称与标签。已核对指纹的直连密码或 `none` 档案可从手机发起 SSH 与 SFTP；连接不经 Worker 转发。Windows 档案目前只读，不能在 App 打开远程桌面。本机服务器不需要绑定。
+
+### Changed
+
+- **绑定弹窗**：分组展示二维码、确认和设备列表，适配窄屏。仅 iOS/iPadOS 网页显示「在本机打开 CloudSSH」以跳过扫码；桌面浏览器仍使用二维码。
+- **部署范围**：新增 `v5` Durable Object 迁移以保存移动设备授权，不迁移现有账号或服务器档案。HTTPS 实例使用 GitHub 或单管理员密码登录即可启用，无需新增环境变量；站点级 Cloudflare Access 暂不支持。此版本发布的是 CloudSSH 网页与 Worker，不是 iOS App Store 正式版。详见[移动设备绑定指南](docs/mobile-demo.md)。
+
+### Security
+
+- **设备级访问与凭据交付**：设备请求逐次签名并防重放，档案列表不返回连接凭据；仅在连接时为选定目标加密交付。网页解绑会阻止该设备后续访问云端，不影响其他设备、本机档案或已经建立的直连会话。
+
 ## [2.13.2] - 2026-11-29
 
 ### Added
