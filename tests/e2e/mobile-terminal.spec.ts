@@ -1,6 +1,6 @@
 import { holdAnimationFrames } from './browser-timing';
 import { expect, type Page, test } from './fixtures';
-import { blockOptionalThirdPartyAssets, mockAnonymousSession } from './helpers';
+import { blockOptionalThirdPartyAssets, mockAnonymousSession, mockSocketURL } from './helpers';
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
@@ -441,10 +441,10 @@ test('移动端 Agent 可返回终端且 SFTP 面板占满可用区域', async (
  * 1. 移动端分段条隐藏时，菜单里必须存在 SFTP 与 AI Agent 的平行入口；
  * 2. 登录后 #mobile-agent-btn 的解锁状态必须与桌面 #agent-toggle-btn 同步。
  */
-test('移动端保留 SFTP 与 AI Agent 抽屉入口，分段条为桌面专属', async ({ page }) => {
+test('移动端保留 SFTP 与 AI Agent 抽屉入口，分段条为桌面专属', async ({ page, baseURL }) => {
   await mockAnonymousSession(page);
   await page.goto(
-    `/?wsUrl=${encodeURIComponent('ws://127.0.0.1:4173/fake')}&name=Drawer&host=127.0.0.1&port=22&lang=zh-CN`
+    `/?wsUrl=${encodeURIComponent(mockSocketURL('/fake', baseURL))}&name=Drawer&host=127.0.0.1&port=22&lang=zh-CN`
   );
   await expect(page.locator('.terminal-app-header')).toBeVisible();
 

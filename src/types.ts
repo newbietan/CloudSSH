@@ -201,6 +201,9 @@ export interface Env {
   ADMIN_PASSWORD_HASH?: string;
   // 强制 Cloudflare Access 模式（可选；运行时 ctx.access 自动感知，绝不信任原始身份标头）
   CF_ACCESS?: string;
+  MOBILE_AUTH?: DurableObjectNamespace;
+  /** Optional off switch; pairing with existing GitHub/password accounts is on by default. */
+  MOBILE_API_ENABLED?: string;
 }
 
 /** /api/config 下发的密码认证公开参数（盐与迭代数非机密，供浏览器预拉伸） */

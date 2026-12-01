@@ -1,7 +1,7 @@
 {
   "source": "https://fonts.gstatic.com/s/materialsymbolsoutlined/v383/kJEPBvYX7BgnkSrUwT8OhrdQw4oELdPIeeII9v6oDMzBwG-RpA6RzaxHMPdY40KH8nGzv3fzfVJO1Q.woff2",
   "sourceSha256": "c9c3ba449c7ecebd8f289fbc866aafecd5a2e982f8a834588f07cdcf50f029fc",
-  "sha256": "b6146e3326e6905c65db1bc42e381599fdf92c941eff1ac73ef4128890240bc4",
+  "sha256": "d8ad7f13029785e317fbb41357631a0cc6881cf53ce9dbe10769589f7a7e71ed",
   "icons": [
     "accessible",
     "add",
@@ -181,6 +181,7 @@
     "pending",
     "percent",
     "person",
+    "phone",
     "php",
     "picture_as_pdf",
     "play_arrow",
@@ -210,6 +211,7 @@
     "rule",
     "save",
     "scale",
+    "scan",
     "schema",
     "screen_rotation",
     "script",

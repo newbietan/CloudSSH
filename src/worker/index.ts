@@ -34,8 +34,11 @@ import { createHtmlResponse } from './html-cache';
 import { handleVersionCheck } from './version-check';
 import { handleCloudflareSshCaSign } from './cf-ssh-ca';
 import { handleMcp, handleMcpManagement } from './mcp';
+import { handleMobileAPI } from './mobile-api';
+import { isMobileApiPath, mobilePairingMode } from './mobile-discovery';
 import { handleRdp, isRdpRoute, type RdpAssets } from './rdp-routes';
 export { MCPExecutionDO } from './mcp-execution';
+export { MobileAuthDO } from './mobile-authority';
 
 export { SSHSessionDO } from './durable-object';
 export { SSHShareDO } from './share-do';
@@ -198,6 +201,7 @@ export default {
         }
       }
 
+      if (isMobileApiPath(url.pathname)) return await handleMobileAPI(request, url, env);
       if (isRdpRoute(url.pathname)) return await handleRdp(request, url, env, rdpAssets, ctx);
       if (url.pathname === '/__rdp-preview' || url.pathname.startsWith('/__rdp-preview/')) {
         return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
@@ -414,6 +418,7 @@ export default {
           // 保留现有 /api/config 字段名以兼容已加载的前端。
           githubAuthRequired: isAuthRequired(env) || authMode === 'cf_access',
           sshSharingEnabled: true,
+          ...(mobilePairingMode(request, url, env) ? { mobilePairingEnabled: true } : {}),
           ...(rdpAssets && url.protocol === 'https:' ? { rdpEnabled: true } : {}),
           ...(rdpAssets?.peer && url.protocol === 'https:' && authMode !== 'anonymous' && env.RDP_AUTHORITY
             ? { rdpConnectorEnabled: true, ...(rdpAssets.connectorPreview ? { rdpConnectorPreview: true } : {}) } : {}),

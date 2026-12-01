@@ -12,7 +12,7 @@ import freerdp from './rdp-client/vendor/sdl-freerdp.rdp-text';
 
 // Keep built-in browser assets separate from the SSH inline bundle and do not enable
 // Workers Static Assets, which does not pass native Access context through its router.
-export { MCPExecutionDO, SSHSessionDO, SSHShareDO, UserDBDO } from './index';
+export { MCPExecutionDO, MobileAuthDO, SSHSessionDO, SSHShareDO, UserDBDO } from './index';
 export { RdpAuthorityDO } from './rdp-device-auth';
 const assets = { page, bootstrap, socket, peer, freerdp, wasm, license, tags: JSON.parse(tags) as string[] };
 

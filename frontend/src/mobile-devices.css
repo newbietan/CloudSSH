@@ -1,0 +1,39 @@
+#mobile-devices-btn[hidden], .mobile-devices [hidden] { display: none !important; }
+.mobile-devices { --app-modal-width: 31rem; }
+.mobile-devices__panel { display: grid; gap: .8rem; }
+.mobile-devices__panel p, .mobile-devices__list small { color: var(--on-surface-variant); }
+.mobile-devices__pairing, .mobile-devices__confirm { display: grid; gap: .65rem; }
+.mobile-devices__qr {
+  display: block;
+  max-inline-size: min(100%, 16rem);
+  block-size: auto;
+  margin-inline: auto;
+  image-rendering: pixelated;
+}
+.mobile-device-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  justify-self: start;
+  min-height: 44px;
+  padding: .45rem .8rem;
+  border-radius: var(--radius-md, .6rem);
+  background: var(--surface-variant);
+  color: var(--on-surface);
+  text-align: center;
+}
+.mobile-device-button--primary { background: var(--primary); color: var(--on-primary); }
+.mobile-device-button:disabled { cursor: default; opacity: .6; }
+.mobile-devices__confirm input {
+  width: min(100%, 12rem);
+  min-height: 44px;
+  font-size: 1rem;
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--radius-md, .6rem);
+  background: var(--surface-variant);
+  color: var(--on-surface);
+}
+.mobile-devices__list { display: grid; gap: .55rem; }
+.mobile-devices__list li { display: flex; align-items: center; justify-content: space-between; gap: .8rem; }
+.mobile-devices__list small { display: block; }
+.mobile-devices__name { overflow-wrap: anywhere; }

@@ -1,5 +1,9 @@
 import { defineConfig, devices } from '@playwright/test';
 
+const port = process.env.CLOUDSSH_E2E_PORT ?? '4173';
+if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) throw new Error('Invalid CLOUDSSH_E2E_PORT');
+const baseURL = `http://127.0.0.1:${port}`;
+
 export default defineConfig({
   testDir: './tests/e2e',
   fullyParallel: true,
@@ -14,7 +18,7 @@ export default defineConfig({
       ]
     : 'list',
   use: {
-    baseURL: 'http://127.0.0.1:4173',
+    baseURL,
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
     serviceWorkers: 'block',
@@ -29,7 +33,7 @@ export default defineConfig({
       testMatch: [
         /(?:agent-responses|agent-recovery|api-isolation|auth-challenge|none-auth|connection-recovery|ios-ime|sftp-panel-actions|version-notice)\.spec\.ts/,
         /terminal-(?:touch-scroll|focus-report|drawer)\.spec\.ts/,
-        /mobile-(?:selection|sftp|terminal-actions|terminal|user-space|glass)\.spec\.ts/,
+        /mobile-(?:devices|selection|sftp|terminal-actions|terminal|user-space|glass)\.spec\.ts/,
         /terminal-(?:clipboard|remote-copy)\.spec\.ts/,
         /(?:theme-background|local-fonts|sftp-list-selection|server-modal-layout|modal-themes|app-bootstrap|mcp(?:-access)?|rdp-devices)\.spec\.ts/,
       ],
@@ -37,8 +41,8 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: 'pnpm --dir frontend exec vite --mode e2e --host 127.0.0.1 --port 4173 --strictPort',
-    url: 'http://127.0.0.1:4173',
+    command: `pnpm --dir frontend exec vite --mode e2e --host 127.0.0.1 --port ${port} --strictPort`,
+    url: baseURL,
     env: {
       E2E_TEST: 'true',
     },

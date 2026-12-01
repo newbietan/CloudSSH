@@ -1,6 +1,6 @@
 import { BUILT_IN_THEME_NAMES } from '../../src/theme-schema';
 import { expect, test, type Page } from './fixtures';
-import { blockOptionalThirdPartyAssets } from './helpers';
+import { blockOptionalThirdPartyAssets, mockSocketURL } from './helpers';
 
 /**
  * 终端顶栏抽屉分段切换器回归：
@@ -14,14 +14,13 @@ import { blockOptionalThirdPartyAssets } from './helpers';
  *    （此前各自内联声明 420–600px 与 440–680px，同屏下宽度明显不一致）。
  */
 
-const WS_URL = encodeURIComponent('ws://127.0.0.1:4173/fake');
-
-async function openTerminalTab(page: Page): Promise<void> {
+async function openTerminalTab(page: Page, baseURL: string | undefined): Promise<void> {
   await blockOptionalThirdPartyAssets(page);
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({ status: 401, contentType: 'application/json', body: '{}' })
   );
-  await page.goto(`/?wsUrl=${WS_URL}&name=DrawerPreview&host=127.0.0.1&port=22&lang=zh-CN`);
+  const wsUrl = encodeURIComponent(mockSocketURL('/fake', baseURL));
+  await page.goto(`/?wsUrl=${wsUrl}&name=DrawerPreview&host=127.0.0.1&port=22&lang=zh-CN`);
   // 顶栏在桌面端与移动端都存在；分段条本身是 desktop-only，不能作为等待条件
   await expect(page.locator('.terminal-app-header')).toBeVisible();
 }
@@ -68,8 +67,8 @@ test('命令片段编辑无改动不保存，改回原文本置灰', async ({ pa
 test.describe('桌面视口', () => {
   test.use({ viewport: { width: 1280, height: 800 } });
 
-  test('PC 端不显示移动端更多操作按钮', async ({ page }) => {
-    await openTerminalTab(page);
+  test('PC 端不显示移动端更多操作按钮', async ({ page, baseURL }) => {
+    await openTerminalTab(page, baseURL);
 
     await expect(page.locator('#mobile-more-btn')).toBeHidden();
     await expect(page.locator('#mobile-more-menu')).toBeHidden();
@@ -79,8 +78,8 @@ test.describe('桌面视口', () => {
     await expect(page.locator('#disconnect-btn')).toBeVisible();
   });
 
-  test('抽屉分段胶囊具备可见边缘与明确标签', async ({ page }) => {
-    await openTerminalTab(page);
+  test('抽屉分段胶囊具备可见边缘与明确标签', async ({ page, baseURL }) => {
+    await openTerminalTab(page, baseURL);
 
     const bar = page.locator('#terminal-drawer-segmented-bar');
     await expect(bar).toBeVisible();
@@ -183,8 +182,8 @@ test.describe('桌面视口', () => {
     }
   });
 
-  test('三个侧边抽屉共用同一宽度来源', async ({ page }) => {
-    await openTerminalTab(page);
+  test('三个侧边抽屉共用同一宽度来源', async ({ page, baseURL }) => {
+    await openTerminalTab(page, baseURL);
 
     const widths = await page.evaluate(async () => {
       const agentModule = await (window as any).eval("import('/src/agent/agent-panel.ts')");
@@ -217,8 +216,8 @@ test.describe('桌面视口', () => {
     expect(widths).toEqual({ agent: 512, sftp: 512, snippet: 512 });
   });
 
-  test('点击抽屉按钮时液态透镜滑块出现，收起时泊位', async ({ page }) => {
-    await openTerminalTab(page);
+  test('点击抽屉按钮时液态透镜滑块出现，收起时泊位', async ({ page, baseURL }) => {
+    await openTerminalTab(page, baseURL);
 
     const snippetBtn = page.locator('#snippet-toggle-btn');
     const lens = page.locator('.drawer-segmented-lens');
@@ -311,8 +310,8 @@ test.describe('桌面视口', () => {
 test.describe('移动端视口', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
-  test('窄屏触控设备保留更多操作入口且隐藏桌面分段条', async ({ page }) => {
-    await openTerminalTab(page);
+  test('窄屏触控设备保留更多操作入口且隐藏桌面分段条', async ({ page, baseURL }) => {
+    await openTerminalTab(page, baseURL);
 
     await expect(page.locator('#mobile-more-btn')).toBeVisible();
     await expect(page.locator('#terminal-drawer-segmented-bar')).toBeHidden();

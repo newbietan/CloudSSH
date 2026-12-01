@@ -56,6 +56,11 @@ export type AuthMode = 'password' | 'cf_access' | 'github' | 'anonymous';
 /** Browser account identity is distinct from native Access admission. Never trust HTTP headers. */
 const accessIdentities = new WeakMap<Request, string | null>();
 const accessAdmissions = new WeakSet<Request>();
+/** Even a failed lookup must not fall back to a less restrictive application flow. */
+export function hasNativeAccessContext(request: Request): boolean {
+  return accessIdentities.has(request);
+}
+
 /** Native ctx.access is set by the runtime only after Access authenticates this invocation. */
 export function hasVerifiedAccessContext(request: Request): boolean {
   return accessAdmissions.has(request);

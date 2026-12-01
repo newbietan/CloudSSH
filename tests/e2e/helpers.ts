@@ -3,6 +3,13 @@ import type { Page } from '@playwright/test';
 export const OPTIONAL_THIRD_PARTY_ASSETS =
   /https:\/\/(fonts\.googleapis\.com|fonts\.gstatic\.com|challenges\.cloudflare\.com)\/.*/;
 
+export function mockSocketURL(path: string, baseURL: string | undefined): string {
+  if (!baseURL) throw new Error('Playwright baseURL is required');
+  const url = new URL(path, baseURL);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  return url.href;
+}
+
 export async function blockOptionalThirdPartyAssets(page: Page): Promise<void> {
   await page.route(OPTIONAL_THIRD_PARTY_ASSETS, (route) => route.abort());
 }
