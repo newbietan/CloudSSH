@@ -18,11 +18,26 @@ interface Device {
 interface Invite { id: string; uri: string; expiresAtMS: number }
 interface Status { state: 'waiting' | 'scanned' | 'approved'; name: string | null }
 
-function button(key: TranslationKey, primary = false): HTMLButtonElement {
+const buttonStyle = 'app-modal__button mobile-device-button';
+function button(key: TranslationKey, variant: 'secondary' | 'primary' | 'danger' = 'secondary'): HTMLButtonElement {
   const node = localizedElement('button', key);
   node.type = 'button';
-  node.className = `mobile-device-button${primary ? ' mobile-device-button--primary' : ''}`;
+  node.className = buttonStyle;
+  if (variant === 'primary') node.classList.add('app-modal__button--primary');
+  if (variant === 'danger') node.classList.add('mobile-device-button--danger');
   return node;
+}
+
+function timestamp(label: TranslationKey, value: number): HTMLDivElement {
+  const date = new Date(value);
+  const item = document.createElement('div');
+  const detail = document.createElement('dd');
+  const time = document.createElement('time');
+  time.dateTime = date.toISOString();
+  time.textContent = date.toLocaleString();
+  detail.append(time);
+  item.append(localizedElement('dt', label), detail);
+  return item;
 }
 function localize(node: HTMLElement, key: TranslationKey) {
   node.dataset.i18n = key;
@@ -107,30 +122,46 @@ export class MobileDevicesManager {
     const panel = document.createElement('div');
     panel.className = 'app-modal__panel app-modal__inset mobile-devices__panel';
     const { header } = createModalHeader('mobile-devices-title', 'mobileDevices.title', () => dismiss());
+    const body = document.createElement('div');
+    body.className = 'mobile-devices__body';
+    const intro = document.createElement('div');
+    intro.className = 'mobile-devices__intro';
     const hint = localizedElement('p', 'mobileDevices.description');
-    const feedback = document.createElement('p');
-    feedback.setAttribute('role', 'status');
-    feedback.hidden = true;
-    const say = (key: TranslationKey) => { feedback.hidden = false; localize(feedback, key); };
-    const create = button('mobileDevices.add', true);
+    hint.id = 'mobile-devices-description';
+    dialog.setAttribute('aria-describedby', hint.id);
+    const create = button('mobileDevices.add', 'primary');
     create.autofocus = true;
+    intro.append(hint, create);
+
     const pairing = document.createElement('section');
     pairing.hidden = true;
     pairing.className = 'mobile-devices__pairing';
+    const scan = document.createElement('div');
+    scan.className = 'mobile-devices__scan';
     const qr = document.createElement('canvas');
     qr.className = 'mobile-devices__qr';
     qr.setAttribute('role', 'img');
     qr.dataset.i18nAriaLabel = 'mobileDevices.qr';
     qr.setAttribute('aria-label', t('mobileDevices.qr'));
+    const scanWords = document.createElement('div');
+    scanWords.className = 'mobile-devices__scan-words';
+    const scanTitle = localizedElement('h3', 'mobileDevices.scanTitle');
+    scanTitle.tabIndex = -1;
     const openApp = localizedElement('a', 'mobileDevices.openApp');
-    openApp.className = 'mobile-device-button';
-    const scanNote = localizedElement('p', 'mobileDevices.scan');
-    const claimed = document.createElement('p');
-    claimed.className = 'mobile-devices__name';
-    claimed.hidden = true;
+    openApp.className = buttonStyle;
+    scanWords.append(scanTitle, localizedElement('p', 'mobileDevices.scan'), openApp);
+    scan.append(qr, scanWords);
+
     const form = document.createElement('form');
+    form.id = 'mobile-device-pairing';
     form.hidden = true;
     form.className = 'mobile-devices__confirm';
+    const confirmTitle = localizedElement('h3', 'mobileDevices.confirmTitle');
+    confirmTitle.tabIndex = -1;
+    const claimed = document.createElement('strong');
+    claimed.className = 'mobile-devices__name';
+    const codeField = document.createElement('div');
+    codeField.className = 'mobile-devices__field';
     const codeLabel = localizedElement('label', 'mobileDevices.code');
     codeLabel.htmlFor = 'mobile-device-confirmation';
     const code = document.createElement('input');
@@ -138,19 +169,44 @@ export class MobileDevicesManager {
     code.type = 'text';
     code.inputMode = 'numeric';
     code.autocomplete = 'off';
+    code.spellcheck = false;
     code.maxLength = 6;
     code.pattern = '[0-9]{6}';
     code.required = true;
-    const approve = button('mobileDevices.approve', true);
+    codeField.append(codeLabel, code);
+    form.append(confirmTitle, claimed, codeField);
+    const actions = document.createElement('div');
+    actions.className = 'app-modal__actions mobile-devices__actions';
+    const approve = button('mobileDevices.approve', 'primary');
     approve.type = 'submit';
-    form.append(codeLabel, code, approve);
+    approve.setAttribute('form', form.id);
+    approve.hidden = true;
     const cancel = button('common.cancel');
-    pairing.append(scanNote, qr, openApp, claimed, form, cancel);
+    actions.append(cancel, approve);
+    pairing.append(scan, form, actions);
+
+    const feedback = document.createElement('p');
+    feedback.className = 'mobile-devices__feedback';
+    feedback.setAttribute('role', 'status');
+    feedback.hidden = true;
+    const say = (key: TranslationKey, error = false) => {
+      feedback.hidden = false;
+      feedback.classList.toggle('mobile-devices__feedback--error', error);
+      localize(feedback, key);
+    };
+    const bound = document.createElement('section');
+    bound.className = 'mobile-devices__bound';
+    const boundTitle = localizedElement('h3', 'mobileDevices.bound');
+    boundTitle.id = 'mobile-devices-bound';
+    boundTitle.tabIndex = -1;
+    bound.setAttribute('aria-labelledby', boundTitle.id);
     const devices = document.createElement('ul');
     devices.className = 'mobile-devices__list';
     const refresh = button('app.retry');
     refresh.hidden = true;
-    panel.append(header, hint, create, pairing, feedback, localizedElement('h3', 'mobileDevices.bound'), devices, refresh);
+    bound.append(boundTitle, devices, refresh);
+    body.append(intro, pairing, feedback, bound);
+    panel.append(header, body);
     dialog.append(panel);
     let invite: Invite | null = null;
     let statusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -163,12 +219,15 @@ export class MobileDevicesManager {
       const old = invite;
       invite = null;
       clearTimeout(statusTimer);
+      const restoreFocus = active() && pairing.contains(document.activeElement);
       pairing.hidden = true;
       qr.width = qr.height = 0;
       openApp.removeAttribute('href');
       code.value = '';
       claimed.textContent = '';
+      create.hidden = false;
       create.disabled = false;
+      if (restoreFocus) create.focus({ preventScroll: true });
       return old;
     }
 
@@ -195,39 +254,47 @@ export class MobileDevicesManager {
         refresh.hidden = true;
         const cards: HTMLLIElement[] = [];
         for (const row of rows) {
-          if (!SAFE_ID.test(row.id) || typeof row.name !== 'string' || row.name.length > 48 || !Number.isSafeInteger(row.boundAtMS)) {
+          if (!SAFE_ID.test(row.id) || typeof row.name !== 'string' || row.name.length > 48 ||
+              !Number.isSafeInteger(row.boundAtMS) || !Number.isFinite(new Date(row.boundAtMS).getTime())) {
             throw new Error('bad device list');
           }
           const item = document.createElement('li');
+          item.className = 'mobile-devices__card';
           const summary = document.createElement('div');
+          summary.className = 'mobile-devices__summary';
           const name = document.createElement('strong');
           name.className = 'mobile-devices__name';
           name.textContent = row.name;
-          const date = document.createElement('small');
-          date.append(localizedElement('span', 'mobileDevices.boundAt'), ' ', new Date(row.boundAtMS).toLocaleString());
-          summary.append(name, date);
-          if (row.lastSeenAtMS && Number.isSafeInteger(row.lastSeenAtMS)) {
-            const last = document.createElement('small');
-            last.append(localizedElement('span', 'mobileDevices.lastSeen'), ' ', new Date(row.lastSeenAtMS).toLocaleString());
-            summary.append(last);
+          const details = document.createElement('dl');
+          details.className = 'mobile-devices__timestamps';
+          details.append(timestamp('mobileDevices.boundAt', row.boundAtMS));
+          if (row.lastSeenAtMS && Number.isSafeInteger(row.lastSeenAtMS) && Number.isFinite(new Date(row.lastSeenAtMS).getTime())) {
+            details.append(timestamp('mobileDevices.lastSeen', row.lastSeenAtMS));
           }
+          summary.append(name, details);
           if (row.current === false) summary.append(localizedElement('small', 'mobileDevices.inactive'));
-          const revoke = button('mobileDevices.revoke');
+          const revoke = button('mobileDevices.revoke', 'danger');
           revoke.addEventListener('click', async () => {
             if (!await confirmAction({ title: t('mobileDevices.revoke'), message: t('mobileDevices.revokeConfirm'),
               confirmText: t('mobileDevices.revoke'), variant: 'danger' }) || !active()) return;
             revoke.disabled = true;
             try {
               await call(`/devices/${row.id}`, 'DELETE', signal);
-              if (active()) { say('mobileDevices.revoked'); await list(); }
-            } catch { if (active()) say('mobileDevices.failed'); }
+              if (active()) {
+                say('mobileDevices.revoked');
+                if (document.activeElement === revoke) boundTitle.focus({ preventScroll: true });
+                await list();
+              }
+            } catch { if (active()) say('mobileDevices.failed', true); }
             finally { revoke.disabled = false; }
           });
           item.append(summary, revoke);
           cards.push(item);
         }
-        devices.replaceChildren(...(cards.length ? cards : [localizedElement('li', 'mobileDevices.empty')]));
-      } catch { if (active()) { say('mobileDevices.failed'); refresh.hidden = false; } }
+        const empty = localizedElement('li', 'mobileDevices.empty');
+        empty.className = 'mobile-devices__empty';
+        devices.replaceChildren(...(cards.length ? cards : [empty]));
+      } catch { if (active()) { say('mobileDevices.failed', true); refresh.hidden = false; } }
     }
 
     function wake() { if (!document.hidden) { clearTimeout(statusTimer); void check(); } }
@@ -245,15 +312,14 @@ export class MobileDevicesManager {
           await list();
         } else if (state.state === 'scanned' && typeof state.name === 'string' && state.name.length <= 48) {
           if (form.hidden) {
-            qr.hidden = true;
+            const restoreFocus = scan.contains(document.activeElement);
+            scan.hidden = true;
             qr.width = qr.height = 0;
-            openApp.hidden = true;
             openApp.removeAttribute('href');
-            scanNote.hidden = true;
-            form.hidden = false;
-            claimed.hidden = false;
+            form.hidden = approve.hidden = false;
             claimed.textContent = state.name;
             say('mobileDevices.scanned');
+            if (restoreFocus) confirmTitle.focus({ preventScroll: true });
           }
         }
       } catch (error) {
@@ -271,6 +337,7 @@ export class MobileDevicesManager {
     cancel.addEventListener('click', () => { discard(clearPairing()); feedback.hidden = true; create.focus(); });
     create.addEventListener('click', async () => {
       if (!active() || creating || invite) return;
+      const startedFocused = document.activeElement === create;
       creating = true;
       create.disabled = true;
       feedback.hidden = true;
@@ -281,14 +348,17 @@ export class MobileDevicesManager {
         invite = fresh;
         drawQR(qr, fresh.uri);
         openApp.href = fresh.uri;
-        scanNote.hidden = qr.hidden = openApp.hidden = false;
-        form.hidden = claimed.hidden = true;
+        const restoreFocus = startedFocused && [create, dialog, document.body].includes(document.activeElement as HTMLElement);
+        scan.hidden = false;
+        form.hidden = approve.hidden = true;
+        create.hidden = true;
         pairing.hidden = false;
+        if (restoreFocus) scanTitle.focus({ preventScroll: true });
         void check();
       } catch (error) {
         if (active()) {
           discard(clearPairing());
-          say(error instanceof MobileDeviceError && error.status === 429 ? 'mobileDevices.limit' : 'mobileDevices.failed');
+          say(error instanceof MobileDeviceError && error.status === 429 ? 'mobileDevices.limit' : 'mobileDevices.failed', true);
         }
       } finally { creating = false; }
     });
@@ -304,10 +374,10 @@ export class MobileDevicesManager {
       } catch (error) {
         if (!active() || invite !== expected) return;
         if (error instanceof MobileDeviceError && error.code === 'wrong_confirmation') {
-          code.focus(); code.select(); say('mobileDevices.wrongCode');
+          code.focus(); code.select(); say('mobileDevices.wrongCode', true);
         } else if (error instanceof MobileDeviceError && error.status === 410) {
           clearPairing(); say('mobileDevices.expired');
-        } else { say('mobileDevices.failed'); }
+        } else { say('mobileDevices.failed', true); }
       } finally { submitting = false; approve.disabled = false; }
     });
     document.body.append(dialog);
