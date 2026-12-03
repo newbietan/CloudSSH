@@ -14,7 +14,7 @@ function fixture() {
   vi.stubGlobal('WebSocketPair', class { 0 = {}; 1 = new Socket(); constructor() { sockets.push(this[1]); } });
   const NativeResponse = Response;
   vi.stubGlobal('Response', class extends NativeResponse { constructor(body?: BodyInit | null, init?: ResponseInit) { super(body, init?.status === 101 ? { status: 200 } : init); } });
-  const hooks = { claim: vi.fn(async (u, t, b, o) => u === 1 && t === ticket && b === binding && o === origin ? { lease, profile: id, revision: 2, device } : null),
+  const hooks = { claim: vi.fn(async (u, t, b, o) => u === 1 && t === ticket && b === binding && o === origin ? { lease, profile: id, revision: 2, device, port: 3389 } : null),
     invite: vi.fn(() => true), record: vi.fn(() => true), release: vi.fn(), renew: vi.fn(() => true) };
   const rooms = new RdpPeerRooms(hooks);
   const request = async (idle = 0) => {
@@ -42,7 +42,7 @@ describe('installed-device direct signaling', () => {
     sockets[0].receive({ type: 'ticket', ticket }); await vi.advanceTimersByTimeAsync(0);
     expect(hooks.invite).not.toHaveBeenCalled();
     const { proof } = await request();
-    expect(hooks.invite).toHaveBeenCalledWith(1, id, 2, origin, device, proof);
+    expect(hooks.invite).toHaveBeenCalledWith(1, id, 2, origin, device, proof, 3389);
     expect(rooms.agent(2, id, device, origin, proof).ok).toBe(false);
     expect(rooms.agent(1, id, lease, origin, proof).ok).toBe(false);
     expect(rooms.agent(1, id, device, 'https://other.example', proof).ok).toBe(false);

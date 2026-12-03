@@ -66,7 +66,7 @@ for (const [route, routeLabel, host] of [
     if (r.request().method() === 'GET') return r.fulfill({ json: { profiles: profile ? [{ ...profile, connector: state }] : [] } });
     if (r.request().method() !== 'POST') return r.fallback();
     const body = r.request().postDataJSON();
-    expect(body).toEqual({ name: 'Windows device', host, route, tags: [], ...(route === 'direct' ? { port: 53389 } : {}),
+    expect(body).toEqual({ name: 'Windows device', host, route, tags: [], connectorPort: 3389, ...(route === 'direct' ? { port: 53389 } : {}),
       login: { username: 'Administrator', domain: '', password: 'synthetic' } });
     profile = { id, name: body.name, host: body.host, route: body.route, port: body.port, tags: [], revision: 1, fingerprint: null, hasLogin: true, hasAccessToken: false };
     return r.fulfill({ status: 201, json: profile });

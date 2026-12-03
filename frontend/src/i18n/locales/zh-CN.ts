@@ -1052,6 +1052,8 @@ export const zhCN = {
   'rdp.connectorRoute': '连接器',
   'rdp.connectorSaveTargetFirst': '请先保存新的连接参数，再配置 WebRTC 直连。',
   'rdp.connectorOnlyHint': '无需公网地址，无备用中继。',
+  'rdp.connectorPort': '本机 RDP 端口',
+  'rdp.connectorPortHint': '仅用于 WebRTC 直连：连接器在 Windows 本机拨号的 RDP 监听端口，默认 3389；公网直连端口或 NAT 映射与此无关。自定义端口需要新版连接器。',
   'rdp.connectorIntro': '在目标 Windows 上完整解压 ZIP，再运行安装器。上线后自动绑定。',
   'rdp.connectorDownload': '下载并绑定此设备',
   'rdp.connectorRedownload': '重新下载',

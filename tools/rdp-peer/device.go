@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,13 +168,16 @@ func register(ctx context.Context, client *http.Client, e enrollment, label stri
 	return identity{Version: 2, Origin: e.Origin, Token: result.Identity, Private: priv, Access: a}, fingerprint, nil
 }
 
-func dialControl(ctx context.Context, client *http.Client, id identity, action, subprotocol, proof, sig string) (*websocket.Conn, error) {
+func dialControl(ctx context.Context, client *http.Client, id identity, action, subprotocol, proof, sig, caps string) (*websocket.Conn, error) {
 	ctx, end := context.WithTimeout(ctx, 10*time.Second)
 	defer end()
 	headers := machineHeaders(id.Token, id.Access)
 	headers.Set("X-RDP-Device-Proof", proof)
 	if sig != "" {
 		headers.Set("X-RDP-Device-Signature", sig)
+	}
+	if caps != "" {
+		headers.Set("X-RDP-Device-Caps", caps)
 	}
 	ws, res, err := websocket.Dial(ctx, "wss"+id.Origin[5:]+machinePrefix+action,
 		&websocket.DialOptions{HTTPHeader: headers, Subprotocols: []string{subprotocol}, HTTPClient: client})
@@ -194,7 +198,7 @@ type resident struct {
 	client *http.Client
 	id     identity
 	ice    webrtc.Configuration
-	dial   func(context.Context) (net.Conn, error)
+	dial   func(context.Context, int) (net.Conn, error)
 	note   func(string)
 }
 
@@ -242,7 +246,7 @@ func (r resident) listen(parent context.Context) error {
 		return errors.New("invalid challenge")
 	}
 	ws, err := dialControl(parent, r.client, r.id, "standby", standbyProtocol, c.Challenge,
-		signature(r.id.Private, "cloudssh-rdp-standby-v2\n"+r.id.Token+"\n"+c.Challenge))
+		signature(r.id.Private, "cloudssh-rdp-standby-v2\n"+r.id.Token+"\n"+c.Challenge), "port-v1")
 	if err != nil {
 		return err
 	}
@@ -289,24 +293,27 @@ func (r resident) listen(parent context.Context) error {
 		var m struct {
 			Type  string `json:"type"`
 			Proof string `json:"proof"`
+			Port  int    `json:"port"`
 		}
-		if json.Unmarshal(raw, &m) != nil || m.Type != "connect" || !hex64.MatchString(m.Proof) {
+		if json.Unmarshal(raw, &m) != nil || m.Type != "connect" || !hex64.MatchString(m.Proof) ||
+			m.Port < 0 || m.Port > 65535 {
 			return errors.New("invalid standby message")
 		}
 		if !active.CompareAndSwap(false, true) {
 			continue
 		}
 		jobs.Add(1)
-		go func(proof string) {
+		go func(proof string, port int) {
 			defer jobs.Done()
 			defer active.Store(false)
-			peer, err := dialControl(ctx, r.client, r.id, "attach", protocol, proof, "")
+			peer, err := dialControl(ctx, r.client, r.id, "attach", protocol, proof, "", "")
 			if err != nil {
 				r.note("Desktop did not start (signaling_attach)")
 				return
 			}
-			r.note("Desktop ended (" + desktopEndReason(run(ctx, peer, r.ice, r.dial, r.note)) + ")")
-		}(m.Proof)
+			dial := func(ctx context.Context) (net.Conn, error) { return r.dial(ctx, port) }
+			r.note("Desktop ended (" + desktopEndReason(run(ctx, peer, r.ice, dial, r.note)) + ")")
+		}(m.Proof, m.Port)
 	}
 }
 
@@ -340,8 +347,12 @@ func productionResident(id identity, note func(string)) resident {
 		ice: webrtc.Configuration{ICEServers: []webrtc.ICEServer{{URLs: []string{
 			"stun:stun.cloudflare.com:3478", "stun:stun.cloudflare.com:53",
 		}}}},
-		dial: func(ctx context.Context) (net.Conn, error) {
-			return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp4", localRDP)
+		dial: func(ctx context.Context, port int) (net.Conn, error) {
+			if port == 0 {
+				port = defaultRDPPort
+			}
+			// Loopback only; the site authorizes the port, and the range is re-checked before dialing.
+			return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 		},
 	}
 }

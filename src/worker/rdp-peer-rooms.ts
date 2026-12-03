@@ -44,6 +44,7 @@ interface Claimed {
   profile: string;
   revision: number;
   device: string;
+  port: number;
 }
 interface Hooks {
   claim(user: number, ticket: string, binding: string, origin: string): Promise<Claimed | null>;
@@ -53,7 +54,8 @@ interface Hooks {
     revision: number,
     origin: string,
     device: string,
-    proof: string
+    proof: string,
+    port: number
   ): boolean;
   record(user: number, lease: string): boolean;
   renew(user: number, lease: string): boolean;
@@ -178,7 +180,7 @@ export class RdpPeerRooms {
           }
           const proof = randomProof();
           const { device } = result;
-          if (!this.hooks.invite(user, result.profile, result.revision, origin, device, proof)) {
+          if (!this.hooks.invite(user, result.profile, result.revision, origin, device, proof, result.port)) {
             this.hooks.release(user, result.lease);
             return stop('peer_unavailable');
           }

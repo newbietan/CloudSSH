@@ -1,4 +1,5 @@
-// One owner-authorized desktop at a time. Windows sign-in stays in FreeRDP; the connector has no selectable TCP target.
+// One owner-authorized desktop at a time. Windows sign-in stays in FreeRDP; the connector dials only
+// the loopback RDP listener port authorized by the site, never a selectable remote target.
 package main
 
 import (
@@ -16,7 +17,7 @@ import (
 )
 
 const protocol = "cloudssh-rdp-peer-v2"
-const localRDP = "127.0.0.1:3389"
+const defaultRDPPort = 3389
 const frame = 16 * 1024
 const window = 1024 * 1024
 

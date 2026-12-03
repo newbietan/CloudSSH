@@ -1053,6 +1053,8 @@ export const zhTW = {
   'rdp.connectorRoute': '連接器',
   'rdp.connectorSaveTargetFirst': '請先儲存新的連線設定，再設定 WebRTC 直連。',
   'rdp.connectorOnlyHint': '不需公網位址，無備用中繼。',
+  'rdp.connectorPort': '本機 RDP 連接埠',
+  'rdp.connectorPortHint': '僅用於 WebRTC 直連：連接器在 Windows 本機撥號的 RDP 監聽連接埠，預設 3389；公網直連連接埠或 NAT 對應與此無關。自訂連接埠需要新版連接器。',
   'rdp.connectorIntro': '在目標 Windows 上完整解壓縮 ZIP，再執行安裝程式。上線後自動綁定。',
   'rdp.connectorDownload': '下載並綁定此裝置',
   'rdp.connectorRedownload': '重新下載',
