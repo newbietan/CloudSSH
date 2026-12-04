@@ -128,6 +128,10 @@ test('saved-server duplication from the mobile menu obtains a fresh independent 
 
 test('mobile menu provides reachable tab actions and reuses rename and close-other behavior', async ({ page }) => {
   await mount(page);
+  // Check the edge during the spring overshoot independent of CI frame timing.
+  const animationFrame = await page.addStyleTag({
+    content: '#tab-context-menu { animation-play-state: paused; animation-delay: calc(var(--motion-fast) * -0.7); }',
+  });
   await page.locator('#mobile-more-btn').tap();
   await page.locator('#mobile-tab-actions-btn').tap();
   const menu = page.locator('#tab-context-menu');
@@ -135,6 +139,7 @@ test('mobile menu provides reachable tab actions and reuses rename and close-oth
   const box = await menu.boundingBox();
   expect(box!.x).toBeGreaterThanOrEqual(0);
   expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+  await animationFrame.evaluate(node => { node.parentNode?.removeChild(node); });
   await menu.getByRole('button', { name: 'Rename' }).tap();
   await page.locator('.tab-rename-input').fill('Renamed');
   await page.locator('.tab-rename-input').press('Enter');

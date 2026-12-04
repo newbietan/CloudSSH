@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **移动端能力声明**：设备账号接口声明目录搜索和连接历史能力，保留旧 App 使用的按 ID 分页及现有配对协议。沿用移动设备绑定的 `v5` 迁移。
 
+### Fixed
+
+- **移动网页终端菜单**：统一标签操作菜单的测量宽度和显示宽度，避免贴近屏幕边缘时在入场动画中越界。
+
 ## [2.14.1] - 2026-12-04
 
 ### Added
