@@ -1112,8 +1112,6 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'rdp.connectorRoute': 'Connector',
   'rdp.connectorSaveTargetFirst': 'Save the new connection settings before setting up WebRTC.',
   'rdp.connectorOnlyHint': 'No public address needed. No relay fallback.',
-  'rdp.connectorPort': 'Local RDP port',
-  'rdp.connectorPortHint': 'WebRTC direct only: the local RDP listener port the connector dials on Windows, default 3389. Independent of the public direct port or NAT mapping. A custom port requires an up-to-date connector.',
   'rdp.connectorIntro': 'On the target Windows PC, extract the entire ZIP and run the installer. It links automatically.',
   'rdp.connectorDownload': 'Download and link this device',
   'rdp.connectorRedownload': 'Download again',

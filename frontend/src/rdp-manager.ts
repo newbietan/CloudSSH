@@ -17,8 +17,6 @@ export class RdpManager {
   private readonly connectorDetails = document.createElement('div');
   private readonly port: HTMLInputElement;
   private readonly portField: HTMLLabelElement;
-  private readonly connectorPort: HTMLInputElement;
-  private readonly connectorPortGroup = document.createElement('div');
   private readonly transport = document.createElement('select');
   private readonly access = document.createElement('fieldset');
   private readonly id: HTMLInputElement;
@@ -74,7 +72,7 @@ export class RdpManager {
     hostField.className = 'ssh-host-field';
     this.hostGroup.className = 'rdp-host-group';
     this.portField.className = 'ssh-port-field';
-    Object.assign(this.port, { min: '1', max: '65535', step: '1', inputMode: 'numeric', defaultValue: String(RDP_DEFAULT_PORT) });
+    Object.assign(this.port, { min: '1', max: '65535', step: '1', inputMode: 'numeric', placeholder: String(RDP_DEFAULT_PORT) });
     name.required = this.host.required = true;
     this.host.spellcheck = false;
     this.hostGroup.append(hostField);
@@ -83,15 +81,7 @@ export class RdpManager {
     const connectorHint = localizedElement('p', 'rdp.connectorOnlyHint');
     connectorHint.className = 'text-xs text-muted';
     this.connectorDetails.append(connectorHint);
-    const [connectorPort, connectorPortField] = this.field('rdp-connector-port', null, 'rdp.connectorPort', 'number', ':');
-    this.connectorPort = connectorPort;
-    Object.assign(this.connectorPort, { min: '1', max: '65535', step: '1', inputMode: 'numeric', defaultValue: String(RDP_DEFAULT_PORT) });
-    const connectorPortHint = localizedElement('p', 'rdp.connectorPortHint');
-    connectorPortHint.className = 'text-xs text-muted mt-1';
-    this.connectorPortGroup.className = 'rdp-connector-port-group mt-3';
-    this.connectorPortGroup.hidden = !connectorEnabled;
-    this.connectorPortGroup.append(connectorPortField, connectorPortHint);
-    target.append(routeLabel, this.endpoint, this.connectorDetails, this.connectorPortGroup);
+    target.append(routeLabel, this.endpoint, this.connectorDetails);
     const [username, userLabel] = this.field('rdp-user', 128, 'auth.user', 'text', 'person');
     const [domain, domainLabel] = this.field('rdp-domain', 128, 'rdp.domain');
     const [password, passLabel] = this.field('rdp-password', 1024, 'common.password', 'password', 'key');
@@ -99,7 +89,7 @@ export class RdpManager {
     username.required = true;
     this.loginFields.className = 'grid gap-3 min-w-0';
     this.loginFields.append(userLabel, passLabel, domainLabel);
-    this.host.oninput = this.port.oninput = this.connectorPort.oninput = username.oninput = domain.oninput = () => this.updateRequirements();
+    this.host.oninput = this.port.oninput = username.oninput = domain.oninput = () => this.updateRequirements();
     authentication.append(this.loginFields);
     columns.append(target, authentication);
 
@@ -171,7 +161,6 @@ export class RdpManager {
     this.name.value = row?.name ?? '';
     this.host.value = row?.host ?? '';
     this.port.value = String(row?.port ?? RDP_DEFAULT_PORT);
-    this.connectorPort.value = String(row?.connectorPort ?? RDP_DEFAULT_PORT);
     this.tags.value = (row?.tags ?? []).join(', ');
     this.transport.value = row?.route ?? (this.connectorEnabled ? 'connector' : 'direct');
     this.id.value = this.secret.value = this.domain.value = this.password.value = '';
@@ -214,7 +203,6 @@ export class RdpManager {
     const row = this.editing;
     if (!row) return true;
     return this.name.value.trim() !== row.name || !this.sameTarget(row) ||
-      (this.connectorEnabled && parsePort(this.connectorPort.value) !== (row.connectorPort ?? RDP_DEFAULT_PORT)) ||
       JSON.stringify(normalizeServerTags(this.tags.value)) !== JSON.stringify(row.tags ?? []) ||
       this.username.value.trim() !== (this.identity?.username ?? 'Administrator') ||
       this.domain.value.trim() !== (this.identity?.domain ?? '') || this.password.value !== '' ||
@@ -235,7 +223,12 @@ export class RdpManager {
     if (row.route === 'connector') return true;
     const host = this.host.value;
     return row.route === 'tunnel' ? row.host === host.trim().toLowerCase() :
-      row.host === parseRdpDirectHost(host)?.host && parsePort(this.port.value) === (row.port ?? RDP_DEFAULT_PORT);
+      row.host === parseRdpDirectHost(host)?.host && this.directPort() === (row.port ?? RDP_DEFAULT_PORT);
+  }
+
+  private directPort(): number | null {
+    if (this.port.validity.badInput) return null;
+    return this.port.value === '' ? RDP_DEFAULT_PORT : parsePort(this.port.value);
   }
 
   private hostError(): TranslationKey | null {
@@ -255,11 +248,8 @@ export class RdpManager {
   private updateRequirements(): void {
     const hostError = this.host.value ? this.hostError() : null;
     this.host.setCustomValidity(hostError ? t(hostError) : '');
-    const port = parsePort(this.port.value);
+    const port = this.directPort();
     this.port.setCustomValidity(this.port.disabled || isRdpPort(port) ? '' : t(port === null ? 'auth.validationPort' : 'rdp.restrictedPort'));
-    const connectorPort = parsePort(this.connectorPort.value);
-    this.connectorPort.setCustomValidity(this.connectorPortGroup.hidden || isRdpPort(connectorPort) ? '' :
-      t(connectorPort === null ? 'auth.validationPort' : 'rdp.restrictedPort'));
     this.password.required = !this.canKeepPassword();
     this.password.placeholder = this.password.required ? '' : t('rdp.keepLogin');
   }
@@ -276,7 +266,6 @@ export class RdpManager {
     this.host.disabled = connector;
     this.host.required = !connector;
     this.portField.hidden = this.port.disabled = tunnel || connector;
-    this.port.required = !(tunnel || connector);
     this.hostGroup.classList.toggle('ssh-host-field-wide', tunnel);
     this.updateRequirements();
     this.access.hidden = this.access.disabled = !tunnel;
@@ -304,17 +293,12 @@ export class RdpManager {
       name: this.name.value, route: this.transport.value, host: this.transport.value === 'connector' ? '' : this.host.value, tags: normalizeServerTags(this.tags.value),
     };
     if (this.transport.value === 'direct') {
-      const port = parsePort(this.port.value);
+      const port = this.directPort();
       if (!isRdpPort(port)) throw new Error(t(port === null ? 'auth.validationPort' : 'rdp.restrictedPort'));
       input.port = port;
     } else if (this.transport.value === 'tunnel' && (this.clear.checked || this.id.value || this.secret.value)) {
       input.accessId = this.clear.checked ? '' : this.id.value;
       input.accessSecret = this.clear.checked ? '' : this.secret.value;
-    }
-    if (this.connectorEnabled) {
-      const connectorPort = parsePort(this.connectorPort.value);
-      if (!isRdpPort(connectorPort)) throw new Error(t(connectorPort === null ? 'auth.validationPort' : 'rdp.restrictedPort'));
-      input.connectorPort = connectorPort;
     }
     const hostError = this.hostError();
     if (hostError) throw new Error(t(hostError));

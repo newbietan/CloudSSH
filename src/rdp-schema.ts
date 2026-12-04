@@ -38,13 +38,14 @@ export interface RdpProfileInput {
   route: RdpRoute;
   host: string;
   port?: number; // Direct only. Omission on edit preserves the existing direct port.
-  connectorPort?: number; // Local RDP listener dialed by the WebRTC connector. Omission on edit preserves.
+  connectorPort?: number; // Legacy local override. 3389 means automatic; omission preserves it for the same target.
   tags?: string[];
   login?: RdpLogin;
   accessId?: string;
   accessSecret?: string;
 }
-export interface RdpProfile extends Omit<RdpProfileInput, 'accessId' | 'accessSecret' | 'login'> {
+export interface RdpProfile extends Omit<RdpProfileInput, 'accessId' | 'accessSecret' | 'login' | 'connectorPort'> {
+  connectorPort?: number; // Effective Windows loopback listener for WebRTC.
   id: string;
   revision: number;
   fingerprint: string | null;

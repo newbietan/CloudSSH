@@ -46,8 +46,15 @@ export const rdpJson = (body: unknown, status = 200) => Response.json(body, {
   status, headers: { 'Cache-Control': 'no-store' },
 });
 const error = (status: number, code: string) => rdpJson({ code }, status);
+function connectorPortFor(route: RdpRoute, port: number, savedOverride: number): number {
+  // Older forms wrote 3389 even when nobody set a local override. Keep explicitly saved
+  // non-default values but otherwise use the single public TCP port, if present.
+  if (savedOverride !== RDP_DEFAULT_PORT) return savedOverride;
+  return route === 'direct' ? port : RDP_DEFAULT_PORT;
+}
 const profile = ({ id, revision, name, route, host, port, connector_port, fingerprint, access, tags, login }: Row): RdpProfile => ({
-  id, revision, name, route, host, ...(route === 'direct' ? { port } : {}), connectorPort: connector_port, fingerprint: fingerprint || null,
+  id, revision, name, route, host, ...(route === 'direct' ? { port } : {}),
+  connectorPort: connectorPortFor(route, port, connector_port), fingerprint: fingerprint || null,
   hasAccessToken: !!access, hasLogin: !!login, tags: parseStoredServerTags(tags),
 });
 const digestPattern = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -339,11 +346,11 @@ export class RdpStore {
     const port = input.route === 'direct'
       ? input.port ?? (existing?.route === 'direct' ? existing.port : RDP_DEFAULT_PORT)
       : RDP_DEFAULT_PORT; // Not exposed or used for Tunnel; its Windows endpoint belongs to cloudflared.
-    const connectorPort = input.connectorPort ?? existing?.connector_port ?? RDP_DEFAULT_PORT;
     const sameTarget = existing?.route === input.route && existing.host === input.host && existing.port === port;
-    // The installed connector stays bound to the machine, but a different local listener is a different
-    // desktop endpoint: retire first-use trust and recent-connection history like any target change.
-    const sameDesktopTarget = sameTarget && existing?.connector_port === connectorPort;
+    const connectorPortOverride = input.connectorPort ?? (sameTarget ? existing.connector_port : RDP_DEFAULT_PORT);
+    // A change to the effective listener retires trust/history, even if the relay target stays the same.
+    const sameDesktopTarget = sameTarget && connectorPortFor(existing.route, existing.port, existing.connector_port) ===
+      connectorPortFor(input.route, port, connectorPortOverride);
     if (!input.login && !(sameTarget && existing.login && input.login === undefined)) return error(400, 'login_required');
     let access = sameTarget && input.route === 'tunnel' ? existing.access : null;
     if (input.accessId !== undefined) {
@@ -372,7 +379,7 @@ export class RdpStore {
       }
       const tags = JSON.stringify(input.tags ?? parseStoredServerTags(existing?.tags));
       this.sql.exec(`INSERT INTO rdp_profile_options(user_id,profile,tags,login,port,connector_port) VALUES (?,?,?,?,?,?)
-        ON CONFLICT(user_id,profile) DO UPDATE SET tags=excluded.tags,login=excluded.login,port=excluded.port,connector_port=excluded.connector_port`, userId, id, tags, login, port, connectorPort);
+        ON CONFLICT(user_id,profile) DO UPDATE SET tags=excluded.tags,login=excluded.login,port=excluded.port,connector_port=excluded.connector_port`, userId, id, tags, login, port, connectorPortOverride);
       const now = Date.now();
       this.sql.exec(`INSERT INTO rdp_card_metadata(user_id,profile,username_enc,identity_revision,created_at,updated_at)
         VALUES (?,?,?,?,?,?) ON CONFLICT(user_id,profile) DO UPDATE SET username_enc=excluded.username_enc,
@@ -445,7 +452,7 @@ export class RdpStore {
       const device = deviceOrigin ? this.devices.available(userId, id, deviceOrigin) : '';
       if (deviceOrigin ? !device : row.route === 'connector') return error(409, 'peer_unavailable');
       // An older connector always dials local 3389; fail fast instead of letting it time out against another listener.
-      if (deviceOrigin && row.connector_port !== RDP_DEFAULT_PORT &&
+      if (deviceOrigin && connectorPortFor(row.route, row.port, row.connector_port) !== RDP_DEFAULT_PORT &&
           !this.devices.portCapable(userId, id, device!, deviceOrigin)) return error(409, 'peer_port_unsupported');
       if (this.count('rdp_tickets', userId) >= MAX_TICKETS) return error(429, 'ticket_limit');
       this.sql.exec('INSERT INTO rdp_tickets (hash,user_id,profile,revision,binding,expires,transport,origin,device) VALUES (?,?,?,?,?,?,?,?,?)',
@@ -464,19 +471,20 @@ export class RdpStore {
       const row = this.row(userId, token.profile);
       if (!row?.login || row.revision !== token.revision || this.count('rdp_leases', userId) >= MAX_SESSIONS) return null;
       // An older relay always dials 3389; don't let it start TLS/NLA against a different endpoint.
-      if (row.route === 'direct' && row.port !== RDP_DEFAULT_PORT && !supportsDirectPort) return null;
+      if (!deviceOrigin && row.route === 'direct' && row.port !== RDP_DEFAULT_PORT && !supportsDirectPort) return null;
       if (deviceOrigin ? !this.devices.matches(userId, row.id, token.device, deviceOrigin) : row.route === 'connector') return null;
-      if (deviceOrigin && row.connector_port !== RDP_DEFAULT_PORT &&
+      const connectorPort = connectorPortFor(row.route, row.port, row.connector_port);
+      if (deviceOrigin && connectorPort !== RDP_DEFAULT_PORT &&
           !this.devices.portCapable(userId, row.id, token.device, deviceOrigin)) return null;
       const lease = crypto.randomUUID();
       this.sql.exec('INSERT INTO rdp_leases VALUES (?, ?, ?, ?, ?)', lease, userId, row.id, row.revision, Date.now() + RDP_LEASE_MS);
-      return { lease, row, device: token.device };
+      return { lease, row, device: token.device, connectorPort };
     });
     if (!result) return error(409, 'ticket_rejected');
-    const { lease, row } = result;
+    const { lease, row, device, connectorPort } = result;
     // Peer signaling needs only the connector's local RDP port, never the public target address,
     // Tunnel service token or Windows login.
-    if (deviceOrigin) return rdpJson({ lease, profile: row.id, revision: row.revision, device: result.device, port: row.connector_port });
+    if (deviceOrigin) return rdpJson({ lease, profile: row.id, revision: row.revision, device, port: connectorPort });
     try {
       const access: [string, string] | null = row.access ? JSON.parse(await this.decrypt(row.access, userId)) : null;
       if (this.row(userId, row.id)?.revision !== row.revision) return error(409, 'profile_changed');
