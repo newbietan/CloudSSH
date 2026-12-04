@@ -38,12 +38,14 @@ export interface RdpProfileInput {
   route: RdpRoute;
   host: string;
   port?: number; // Direct only. Omission on edit preserves the existing direct port.
+  connectorPort?: number; // Legacy local override. 3389 means automatic; omission preserves it for the same target.
   tags?: string[];
   login?: RdpLogin;
   accessId?: string;
   accessSecret?: string;
 }
-export interface RdpProfile extends Omit<RdpProfileInput, 'accessId' | 'accessSecret' | 'login'> {
+export interface RdpProfile extends Omit<RdpProfileInput, 'accessId' | 'accessSecret' | 'login' | 'connectorPort'> {
+  connectorPort?: number; // Effective Windows loopback listener for WebRTC.
   id: string;
   revision: number;
   fingerprint: string | null;
@@ -124,7 +126,7 @@ export function isRdpId(value: unknown): value is string {
 export function parseRdpProfile(value: unknown): RdpProfileInput | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const data = value as Record<string, unknown>;
-  if (Object.keys(data).some((key) => !['name', 'tags', 'login', 'route', 'host', 'port', 'accessId', 'accessSecret', 'revision'].includes(key))) return null;
+  if (Object.keys(data).some((key) => !['name', 'tags', 'login', 'route', 'host', 'port', 'connectorPort', 'accessId', 'accessSecret', 'revision'].includes(key))) return null;
   if (typeof data.name !== 'string' || typeof data.host !== 'string') return null;
   const name = data.name.trim();
   const host = data.host.trim().toLowerCase();
@@ -132,8 +134,10 @@ export function parseRdpProfile(value: unknown): RdpProfileInput | null {
   if (!name || name.length > 64 || /[\x00-\x1f\x7f]/.test(name)) return null;
   if (data.tags !== undefined && !Array.isArray(data.tags)) return null;
   if (data.login !== undefined && !isRdpLogin(data.login)) return null;
+  if (data.connectorPort !== undefined && !isRdpPort(data.connectorPort)) return null;
   const extra = { ...(data.tags === undefined ? {} : { tags: normalizeServerTags(data.tags) }),
-    ...(data.login === undefined ? {} : { login: data.login }) };
+    ...(data.login === undefined ? {} : { login: data.login }),
+    ...(data.connectorPort === undefined ? {} : { connectorPort: data.connectorPort }) };
   if (route === 'connector') {
     if (host !== '' || data.port !== undefined || data.accessId !== undefined || data.accessSecret !== undefined) return null;
     return { name, host: '', route, ...extra };

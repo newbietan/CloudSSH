@@ -4,7 +4,7 @@ CloudSSH 的「打开桌面」优先用 WebRTC 将浏览器接到目标 Windows 
 
 ## 第一次配置
 
-1. **登录 CloudSSH → 添加服务器 → Windows Server**。目标 Windows 须开启远程桌面和 NLA，允许运行连接器的 Windows 本机访问 `127.0.0.1:3389`。默认「连接器」不用填写公网地址，但没有备用中继。选择公网直连或 Cloudflare Tunnel 也可启用 WebRTC；绑定后，所选线路保留为备用。
+1. **登录 CloudSSH → 添加服务器 → Windows Server**。目标 Windows 须开启远程桌面和 NLA，允许运行连接器的 Windows 本机访问 `127.0.0.1` 上的 RDP 监听端口（公网直连复用设备端口，未提供时为 3389）。默认「连接器」不用填写公网地址，但没有备用中继。选择公网直连或 Cloudflare Tunnel 也可启用 WebRTC；绑定后，所选线路保留为备用。
 2. 保存 Windows 登录资料后，CloudSSH 自动打开「WebRTC直连配置」。点击 **「下载并绑定此设备」**，将一个专用 ZIP 传到目标 Windows。这个明确的下载动作就是绑定授权。每张卡片的 ZIP 不同，授权 15 分钟有效、只接受一个设备密钥，不含 Windows 密码；请勿转发。页面只显示当前操作，时效与校验说明在「安装须知」中。已有设备可从编辑中的「WebRTC直连配置」进入。公网和隧道设备的按钮在 IP 地址或域名输入框下方，无需删除旧设备和证书。
 3. 在目标 Windows **完整解压 ZIP**（不要在压缩包窗口里直接双击），再运行 `cloudssh-rdp-connector-windows-amd64.exe`，按 Windows 提示批准安装服务。安装器自动读取 EXE 同目录下的授权，不用选文件、输码或确认配对。它不需要 Windows 登录密码或访客电脑上的本地 FreeRDP。可从云控制台、现有远程管理工具或 Windows 本机操作；**不要为了安装将 RDP 端口公开到全网**。
 4. 服务第一次连到本站并证明本机密钥时自动绑定，页面出现「连接器在线」即可打开桌面。换浏览器、重启 Windows 或修改设备名称、登录凭据无需重新绑定。首个 RDP 会话仍需独立核对 **Windows 证书 DER SHA-256**；这不是再做一次设备授权。
@@ -16,11 +16,11 @@ CloudSSH 的「打开桌面」优先用 WebRTC 将浏览器接到目标 Windows 
 
 ## 运行、撤销与问题排查
 
-- Windows 服务 **CloudSSH RDP Connector** 开机自动启动；关闭安装器窗口不影响它。它以 LocalService 运行，仅为已授权的会话连接本机 `127.0.0.1:3389`，不监听管理端口、不做网段代理、不安装驱动。站点身份、设备私钥和可选的站点 Access 凭据由机器范围 DPAPI + 目录 ACL 保存，仅服务 SID、Administrators 和 SYSTEM 可读；不是 TPM/硬件保险库，也不防操作系统被控制。
+- Windows 服务 **CloudSSH RDP Connector** 开机自动启动；关闭安装器窗口不影响它。它以 LocalService 运行，仅为已授权的会话连接本机 `127.0.0.1` 上站点授权的 RDP 端口（默认 3389），不监听管理端口、不做网段代理、不安装驱动。站点身份、设备私钥和可选的站点 Access 凭据由机器范围 DPAPI + 目录 ACL 保存，仅服务 SID、Administrators 和 SYSTEM 可读；不是 TPM/硬件保险库，也不防操作系统被控制。
 - 在 CloudSSH **编辑设备 → WebRTC直连配置 → 取消绑定**，会关闭旧连接器及其活动直连；普通中继（如有配置）不受影响。删除设备、换目标/线路/公网端口同样撤销绑定；单纯改名称或 Windows 登录凭据仍保留设备身份。需要换域名时在原账号取消绑定，再在正确域名重新安装/绑定。Windows 上再次运行安装器可看服务状态并卸载。解绑或卸载不强制注销 Windows 桌面。
 - 连接器离线：先检查 Windows 服务、系统时间、目标 Windows 到实际站点域名的 HTTPS/WSS 连通性及边缘 Access（国内云机房直连 `*.workers.dev` 易受阻断或高丢包，出现 `challenge: site unreachable` 等报错时建议为站点绑定自定义域名）。浏览器和连接器都使用 [Cloudflare STUN 官方端口](https://developers.cloudflare.com/realtime/realtimekit/platform/network-allowlist/) `stun.cloudflare.com:3478/UDP` 与 `53/UDP`；不使用 TURN，STUN 可达不代表对等 UDP 一定可达。STUN 与对端会看到建立连接需要的地址。受限网络有备用中继才可切换。
 - 在线但使用中继：在 Edge 开发者工具 Console 启用「详细」（Verbose）并筛选 `CloudSSH WebRTC`。重新连接后，`phase=pair` 或 `phase=answer` 超时，再结合 Windows「应用程序」事件日志 `CloudSSHRdpConnector`（如 `Desktop did not start (signaling_attach)`）检查 Windows 回连站点信令的 HTTPS/WSS 连通性；`source=deadline`、`phase=opening`、`ice=checking` 表示信令已完成，但约 14 秒预检内没有可用路径或未就绪，`afterAnswerMs` 是浏览器实际应用应答后的时长。排查时请**彻底退出**浏览器端代理/VPN（TUN/Fake-IP 模式常将出口变成对称 NAT 并阻断 IPv6，仅切换直连/规则模式往往仍走虚拟网卡）；若本机无代理且双方均有 `srflx` 候选仍打洞失败，再核查云服务器安全组是否拦截入站 UDP（如阿里云 ECS 默认未放行入站 UDP 时可能拦住对端打洞包）或对端为对称 NAT。没有 `srflx` 可能是 STUN 或策略问题，不足以否定可达的公网 `host` 候选。`source=answer` 表示浏览器拒绝应答；数据通道已 `open` 但未就绪时，再看 Windows 事件日志，例如 `local_rdp_unavailable`。诊断只在本地输出阶段、用时、状态、候选类别数量或固定原因，不输出地址、SDP、票据或凭据。
-- 直连路径不用公网 3389，但连接器仍要求本机 RDP 监听 **3389**。卡片内的公网 TCP 端口或 Tunnel 配置只属于备用线路，不会传给连接器。第一次核对证书期间若直连被外部中断，需重新从卡片进入，不会改用中继重新登录。
+- WebRTC 不经公网 TCP 端口拨号：连接器始终拨 Windows 的 `127.0.0.1`。公网直连档案只填写一次端口，Worker 将已保存的端口用于 WebRTC（例如 `53389`）；没有该端口的连接器或 Tunnel 档案默认 `3389`。同一目标上已有的非默认本机端口覆盖值继续使用。非默认端口需要支持 `port-v1` 的新版连接器；旧版仅在有备用线路时于预检阶段回退中继。公网 NAT 若把外部端口映射到不同的 Windows 监听端口，CloudSSH 不会自动识别或探测映射，备用中继仍按原配置工作。第一次核对证书期间若直连被外部中断，需重新从卡片进入，不会改用中继重新登录。
 - 直连传输以当前 SCTP 拥塞窗口加两片（32KiB）控制 Windows 连接器的发送积压，仍受 1MiB 已读确认窗口限制；靠缓冲低水位和浏览器读取进度继续发送。浏览器直连按 64KiB 已读增量或 8ms 确认，中继维持原节奏。不改变分辨率、不丢弃 RDP 数据、不影响选路。已有连接器仍可使用，完整的发送队列优化需要新版 Windows 安装器。
 - 已绑定的常驻服务、RDP 设备、证书及中继配置升级后继续有效。旧的手动原型和待确认绑定文件不能自动升级成已绑定，请从卡片重新下载 ZIP；若已装过但未绑定，先卸载旧服务。新版不读取旧的 `RDP_P2P_SECRET`。若安装包过期、错发或尚未成功上线，可重新下载作废旧包；已经上线绑定的设备必须先取消绑定，不能覆盖。
 

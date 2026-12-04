@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import { parseRdpProfile } from '../../src/rdp-schema';
 import { RdpStore } from '../../src/worker/rdp-store';
+import { standbyMessage } from '../../src/worker/rdp-device-auth';
 import type { RdpConnectGrant } from '../../src/worker/rdp-connect-crypto';
 import { openTestRdpEnvelope, testRdpConnectKey } from '../fixtures/rdp-connect';
 
@@ -12,7 +13,7 @@ const endpoint = { name: 'Workstation', route: 'direct', host: '93.184.215.14' }
 const target = { ...endpoint, login: { username: 'Administrator', domain: '', password: 'test only' } };
 const bind = '2'.repeat(64);
 
-function fixture(database = new DatabaseSync(':memory:')) {
+function fixture(database = new DatabaseSync(':memory:'), state?: DurableObjectState) {
   const db = { exec(query: string, ...params: (string | number | null)[]) {
     const stmt = database.prepare(query);
     if (/^(SELECT|PRAGMA)/i.test(query)) {
@@ -25,9 +26,9 @@ function fixture(database = new DatabaseSync(':memory:')) {
     database.exec('BEGIN');
     try { const value = callback(); database.exec('COMMIT'); return value; }
     catch (error) { database.exec('ROLLBACK'); throw error; }
-  }, async value => Buffer.from(value).toString('base64'), async value => Buffer.from(value, 'base64').toString());
-  const request = (path: string, method: string, body?: unknown, user = 1) => store.handle(new Request(`https://internal/internal/rdp/${path}?user_id=${user}`, {
-    method, headers: { 'X-RDP-Origin': origin }, body: body === undefined ? undefined : JSON.stringify(body),
+  }, async value => Buffer.from(value).toString('base64'), async value => Buffer.from(value, 'base64').toString(), state);
+  const request = (path: string, method: string, body?: unknown, user = 1, headers: Record<string, string> = {}) => store.handle(new Request(`https://internal/internal/rdp/${path}?user_id=${user}`, {
+    method, headers: { 'X-RDP-Origin': origin, ...headers }, body: body === undefined ? undefined : JSON.stringify(body),
   }));
   const recipient = testRdpConnectKey();
   const issueTicket = async (body: object, user = 1) => request('ticket', 'POST', { clientKey: (await recipient).clientKey, ...body }, user);
@@ -218,7 +219,8 @@ describe('RDP profiles and connection leases', () => {
         expect(response.ok).toBe(true);
         return await response.json() as Record<string, unknown>;
       };
-      const { id } = await json('profiles', 'POST', { ...target, port: 53389 }) as { id: string };
+      const { id, connectorPort } = await json('profiles', 'POST', { ...target, port: 53389 }) as { id: string; connectorPort: number };
+      expect(connectorPort).toBe(53389);
       const path = `profiles/${id}`;
       const issue = async (savedRevision: number) => (await (await issueTicket({ profile: id, binding: bind, savedRevision })).json()) as RdpConnectGrant;
       const ticket = async (revision: number) => (await issue(revision)).ticket;
@@ -228,7 +230,8 @@ describe('RDP profiles and connection leases', () => {
       expect(claim.profile).toMatchObject({ host: target.host, port: 53389 });
       await json(`${path}/trust`, 'PUT', { revision: 1, lease: claim.id, fingerprint: certificate });
       await json('desktop-ready', 'POST', { lease: claim.id });
-      expect(await json(path, 'PUT', { ...endpoint, revision: 1, name: 'Renamed' })).toMatchObject({ port: 53389, fingerprint: certificate });
+      expect(await json(path, 'PUT', { ...endpoint, revision: 1, name: 'Renamed' }))
+        .toMatchObject({ port: 53389, connectorPort: 53389, fingerprint: certificate });
       expect(await json('profiles', 'GET')).toMatchObject({ profiles: [{ port: 53389, last_connected_at: expect.any(Number) }] });
       const staleTicket = await ticket(2);
       const oldLease = await json('claim', 'POST', { ticket: await ticket(2), binding: bind, supportsDirectPort: true });
@@ -245,8 +248,109 @@ describe('RDP profiles and connection leases', () => {
       })).toEqual(login);
       const tunnel = await json(path, 'PUT', { ...target, route: 'tunnel', host: 'rdp.example.com', revision: 3 });
       expect(tunnel).not.toHaveProperty('port');
-      expect(await json(path, 'PUT', { ...target, revision: 4 })).toMatchObject({ port: 3389 });
+      expect(tunnel.connectorPort).toBe(3389);
+      expect(await json(path, 'PUT', { ...target, revision: 4 })).toMatchObject({ port: 3389, connectorPort: 3389 });
+      expect(await json('profiles', 'POST', { ...target, route: 'connector', host: '' })).toMatchObject({ connectorPort: 3389 });
     } finally { database.close(); }
+  });
+
+  it('accepts a bounded connector local port on every route, never a restricted or malformed one', () => {
+    for (const port of [1, 3389, 53389, 65535]) {
+      expect(parseRdpProfile({ ...target, connectorPort: port })).toEqual({ ...target, connectorPort: port });
+      expect(parseRdpProfile({ ...target, route: 'connector', host: '', connectorPort: port }))
+        .toEqual({ name: target.name, route: 'connector', host: '', login: target.login, connectorPort: port });
+      expect(parseRdpProfile({ ...target, route: 'tunnel', host: 'rdp.example.com', connectorPort: port }))
+        .toEqual({ name: target.name, route: 'tunnel', host: 'rdp.example.com', login: target.login, connectorPort: port });
+    }
+    for (const port of [0, -1, 65536, 3389.5, NaN, Infinity, null, '', '53389', true, 25, 443, 6379]) {
+      expect(parseRdpProfile({ ...target, connectorPort: port })).toBeNull();
+    }
+  });
+
+  it.each([
+    { source: 'saved public port', inherited: true },
+    { source: 'legacy local override', inherited: false },
+  ])('signals the custom connector port from $source only to a port-capable standby', async ({ inherited }) => {
+    class TestSocket extends EventTarget {
+      readyState = 1;
+      attachment: unknown;
+      accept() {}
+      send = vi.fn();
+      close = vi.fn(() => { this.readyState = 3; });
+      serializeAttachment(a: unknown) { this.attachment = a; }
+      deserializeAttachment() { return this.attachment; }
+      receive(data: unknown) { this.dispatchEvent(new MessageEvent('message', { data: typeof data === 'string' ? data : JSON.stringify(data) })); }
+    }
+    const database = new DatabaseSync(':memory:');
+    const standbySockets: TestSocket[] = [], pairSockets: TestSocket[] = [];
+    const state = { getWebSockets: () => standbySockets, acceptWebSocket: (s: TestSocket) => standbySockets.push(s) } as unknown as DurableObjectState;
+    const native = Response;
+    vi.stubGlobal('Response', class extends native { constructor(body?: BodyInit | null, init?: ResponseInit) { super(body, init?.status === 101 ? { status: 200 } : init); } });
+    vi.stubGlobal('WebSocketPair', class { 0 = {}; 1: TestSocket; constructor() { this[1] = new TestSocket(); pairSockets.push(this[1]); } });
+    const { request, issueTicket } = fixture(database, state);
+    const sign = async (keys: CryptoKeyPair, token: string, challenge: string) =>
+      Buffer.from(await crypto.subtle.sign('Ed25519', keys.privateKey, new TextEncoder().encode(standbyMessage(token, challenge)))).toString('base64url');
+    try {
+      const { id, revision } = await (await request('profiles', 'POST', inherited ? { ...target, port: 53389 } : target)).json() as { id: string; revision: number };
+      expect(await (await request(`profiles/${id}`, 'GET')).json()).toMatchObject({ connectorPort: inherited ? 53389 : 3389 });
+      // Establish a first-use pin and recent-connection history through the relay path.
+      const relay = await (await issueTicket({ profile: id, binding: bind, savedRevision: revision })).json() as RdpConnectGrant;
+      const lease = await (await request('claim', 'POST', { ticket: relay.ticket, binding: bind, supportsDirectPort: true })).json() as { id: string };
+      expect((await request(`profiles/${id}/trust`, 'PUT', { revision, lease: lease.id, fingerprint: certificate })).ok).toBe(true);
+      expect((await request('desktop-ready', 'POST', { lease: lease.id })).ok).toBe(true);
+      // Enroll and bind one installed connector without the port capability (an older binary).
+      const proof = 'a'.repeat(64), expires = Date.now() + 60_000, token = 'routing-envelope';
+      expect((await request(`profiles/${id}/connector-setup`, 'POST', { proof, revision, expires })).ok).toBe(true);
+      const keys = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair;
+      const pub = Buffer.from(await crypto.subtle.exportKey('raw', keys.publicKey) as ArrayBuffer).toString('base64url');
+      const { device } = await (await request('device-register', 'POST', { profile: id, proof, key: pub, label: 'WINDOWS' })).json() as { device: string };
+      const machine = { 'X-RDP-Profile': id, 'X-RDP-Device': device };
+      const standby = async (caps?: string) => {
+        const { challenge } = await (await request('device-challenge', 'POST', undefined, 1, machine)).json() as { challenge: string };
+        return request('device-standby', 'GET', undefined, 1, { ...machine, Upgrade: 'websocket', 'X-RDP-Device-Proof': challenge,
+          'X-RDP-Device-Signature': await sign(keys, token, challenge), 'X-RDP-Device-Token': token, ...(caps ? { 'X-RDP-Device-Caps': caps } : {}) });
+      };
+      expect((await standby()).ok).toBe(true);
+      const path = `profiles/${id}`;
+      let savedRevision = revision;
+      if (!inherited) {
+        expect((await issueTicket({ profile: id, binding: bind, savedRevision, transport: 'device' })).status).toBe(200);
+        // A different local listener retires trust and history, but not the installed device.
+        const changed = await (await request(path, 'PUT', { ...target, revision, connectorPort: 53389 })).json();
+        expect(changed).toMatchObject({ connectorPort: 53389, fingerprint: null, revision: ++savedRevision });
+        expect(database.prepare('SELECT id FROM rdp_devices WHERE profile=?').get(id)?.id).toBe(device);
+        expect(await (await request('profiles', 'GET')).json()).toMatchObject({ profiles: [{ last_connected_at: null }] });
+      }
+      expect(await (await request(path, 'PUT', { ...endpoint, revision: savedRevision, name: 'Renamed' })).json())
+        .toMatchObject({ connectorPort: 53389, revision: ++savedRevision }); // Omission preserves the saved port.
+      const denied = await issueTicket({ profile: id, binding: bind, savedRevision, transport: 'device' });
+      expect(denied.status).toBe(409);
+      expect(await denied.json()).toEqual({ code: 'peer_port_unsupported' });
+      // The upgraded binary re-declares its capability on standby; the authoritative port then reaches the invite.
+      expect((await standby('port-v1')).ok).toBe(true);
+      const granted = await issueTicket({ profile: id, binding: bind, savedRevision, transport: 'device' });
+      expect(granted.status).toBe(200);
+      const { ticket } = await granted.json() as RdpConnectGrant;
+      expect((await request('peer-browser', 'GET', undefined, 1, { Upgrade: 'websocket', 'X-RDP-Binding': bind, 'X-RDP-Idle': '0' })).ok).toBe(true);
+      const browser = pairSockets.at(-1)!;
+      browser.receive({ type: 'ticket', ticket });
+      await new Promise(resolve => setTimeout(resolve, 10));
+      const invite = JSON.parse(standbySockets.at(-1)!.send.mock.calls.at(-1)![0] as string) as Record<string, unknown>;
+      expect(invite).toEqual({ type: 'connect', port: 53389, proof: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      browser.dispatchEvent(new Event('close'));
+      if (inherited) return;
+      // Back to the default listener: the invite stays byte-identical to the historical message.
+      expect((await request(path, 'PUT', { ...target, revision: savedRevision, connectorPort: 3389 })).status).toBe(200);
+      const plain = await issueTicket({ profile: id, binding: bind, savedRevision: savedRevision + 1, transport: 'device' });
+      const { ticket: plainTicket } = await plain.json() as RdpConnectGrant;
+      expect((await request('peer-browser', 'GET', undefined, 1, { Upgrade: 'websocket', 'X-RDP-Binding': bind, 'X-RDP-Idle': '0' })).ok).toBe(true);
+      const browser2 = pairSockets.at(-1)!;
+      browser2.receive({ type: 'ticket', ticket: plainTicket });
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(JSON.parse(standbySockets.at(-1)!.send.mock.calls.at(-1)![0] as string))
+        .toEqual({ type: 'connect', proof: expect.any(String) });
+      browser2.dispatchEvent(new Event('close'));
+    } finally { vi.unstubAllGlobals(); database.close(); }
   });
 
   it('requires complete login and seals it only for an authorized, matching owner/revision ticket', async () => {

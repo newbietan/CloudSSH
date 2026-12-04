@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.1] - 2026-12-04
+
+### Added
+
+- **WebRTC 直连支持自定义 RDP 监听端口**：连接器按站点授权的端口拨 Windows 本机回环地址，无需公开 RDP 端口。非默认端口需要支持 `port-v1` 的新版 Windows 连接器；旧版在有备用线路时于预检阶段回退中继。详见 [Windows 连接器指南](docs/rdp-peer.md)。
+
+### Changed
+
+- **RDP 端口只填一次**：移除独立的「本机 RDP 端口」输入。WebRTC 复用已保存的公网直连端口，未提供时使用 `3389`；保留同一目标已有的非默认本机端口覆盖。公网 NAT 的内外端口不同时，不自动推断映射。
+
 ## [2.14.0] - 2026-12-01
 
 ### Added

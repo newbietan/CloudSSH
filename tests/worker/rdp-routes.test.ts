@@ -159,6 +159,7 @@ describe('formal RDP routing', () => {
       [{ ...grant, login }, 200, 'refresh_client'],
       [{ ...grant, loginEnvelope: { ...grant.loginEnvelope, login } }, 200, 'refresh_client'],
       [{ code: 'peer_unavailable', details: login }, 409, 'peer_unavailable'],
+      [{ code: 'peer_port_unsupported' }, 409, 'peer_port_unsupported'],
       [{ code: login.password, login }, 500, 'login_unavailable'],
     ] as const) {
       const { handle } = fixture(Response.json(wire, { status }));
@@ -170,5 +171,31 @@ describe('formal RDP routing', () => {
       expect(response.headers.get('Set-Cookie')).toBeNull();
       expect(await response.json()).toEqual({ code: expected });
     }
+  });
+
+  it('forwards only the whitelisted port capability on the signed standby upgrade', async () => {
+    const { handle, internal, env } = fixture();
+    assets.peer = 'peer script';
+    env.RDP_AUTHORITY = { idFromName: (name: string) => name, get: () => ({ fetch: async () => new Response(null, { status: 204 }) }) } as unknown as Env['RDP_AUTHORITY'];
+    const forwarded: { url: string; headers: Headers }[] = [];
+    internal.mockImplementation(async (input: Request | string, init?: RequestInit) => {
+      forwarded.push({ url: typeof input === 'string' ? input : input.url,
+        headers: new Headers(typeof input === 'string' ? init?.headers : input.headers) });
+      return new Response(null, { status: 200 });
+    });
+    try {
+      const device = '22345678-1234-1234-1234-123456789abc';
+      const token = `d2.5.5.${id}.${device}.${'a'.repeat(64)}`;
+      const headers = {
+        Authorization: `Bearer ${token}`, Upgrade: 'websocket', 'Sec-WebSocket-Protocol': 'cloudssh-rdp-device-v2',
+        'X-RDP-Device-Proof': 'b'.repeat(64), 'X-RDP-Device-Signature': Buffer.alloc(64, 1).toString('base64url'),
+      };
+      for (const [caps, expected] of [['port-v1', 'port-v1'], ['everything', null], [undefined, null]] as const) {
+        await handle('/api/rdp/device/standby', { headers: { ...headers, ...(caps ? { 'X-RDP-Device-Caps': caps } : {}) } });
+        const last = forwarded.at(-1)!;
+        expect(last.url).toContain('/internal/rdp/device-standby');
+        expect(last.headers.get('X-RDP-Device-Caps')).toBe(expected);
+      }
+    } finally { delete assets.peer; }
   });
 });

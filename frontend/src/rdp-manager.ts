@@ -72,7 +72,7 @@ export class RdpManager {
     hostField.className = 'ssh-host-field';
     this.hostGroup.className = 'rdp-host-group';
     this.portField.className = 'ssh-port-field';
-    Object.assign(this.port, { min: '1', max: '65535', step: '1', inputMode: 'numeric', defaultValue: String(RDP_DEFAULT_PORT) });
+    Object.assign(this.port, { min: '1', max: '65535', step: '1', inputMode: 'numeric', placeholder: String(RDP_DEFAULT_PORT) });
     name.required = this.host.required = true;
     this.host.spellcheck = false;
     this.hostGroup.append(hostField);
@@ -223,7 +223,12 @@ export class RdpManager {
     if (row.route === 'connector') return true;
     const host = this.host.value;
     return row.route === 'tunnel' ? row.host === host.trim().toLowerCase() :
-      row.host === parseRdpDirectHost(host)?.host && parsePort(this.port.value) === (row.port ?? RDP_DEFAULT_PORT);
+      row.host === parseRdpDirectHost(host)?.host && this.directPort() === (row.port ?? RDP_DEFAULT_PORT);
+  }
+
+  private directPort(): number | null {
+    if (this.port.validity.badInput) return null;
+    return this.port.value === '' ? RDP_DEFAULT_PORT : parsePort(this.port.value);
   }
 
   private hostError(): TranslationKey | null {
@@ -243,7 +248,7 @@ export class RdpManager {
   private updateRequirements(): void {
     const hostError = this.host.value ? this.hostError() : null;
     this.host.setCustomValidity(hostError ? t(hostError) : '');
-    const port = parsePort(this.port.value);
+    const port = this.directPort();
     this.port.setCustomValidity(this.port.disabled || isRdpPort(port) ? '' : t(port === null ? 'auth.validationPort' : 'rdp.restrictedPort'));
     this.password.required = !this.canKeepPassword();
     this.password.placeholder = this.password.required ? '' : t('rdp.keepLogin');
@@ -261,7 +266,6 @@ export class RdpManager {
     this.host.disabled = connector;
     this.host.required = !connector;
     this.portField.hidden = this.port.disabled = tunnel || connector;
-    this.port.required = !(tunnel || connector);
     this.hostGroup.classList.toggle('ssh-host-field-wide', tunnel);
     this.updateRequirements();
     this.access.hidden = this.access.disabled = !tunnel;
@@ -289,7 +293,7 @@ export class RdpManager {
       name: this.name.value, route: this.transport.value, host: this.transport.value === 'connector' ? '' : this.host.value, tags: normalizeServerTags(this.tags.value),
     };
     if (this.transport.value === 'direct') {
-      const port = parsePort(this.port.value);
+      const port = this.directPort();
       if (!isRdpPort(port)) throw new Error(t(port === null ? 'auth.validationPort' : 'rdp.restrictedPort'));
       input.port = port;
     } else if (this.transport.value === 'tunnel' && (this.clear.checked || this.id.value || this.secret.value)) {

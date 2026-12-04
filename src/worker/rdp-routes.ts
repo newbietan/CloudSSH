@@ -26,7 +26,7 @@ export interface RdpAssets {
 const ROOT = '/rdp/';
 const API = '/api/rdp/';
 const COOKIE = '__Host-cloudssh_rdp';
-const ticketErrors = new Set(['invalid_request', 'not_found', 'profile_changed', 'login_unavailable', 'peer_unavailable', 'ticket_limit']);
+const ticketErrors = new Set(['invalid_request', 'not_found', 'profile_changed', 'login_unavailable', 'peer_unavailable', 'peer_port_unsupported', 'ticket_limit']);
 const securityHeaders = {
   'Cache-Control': 'private, no-store, no-transform',
   'Cross-Origin-Opener-Policy': 'same-origin',
@@ -87,7 +87,11 @@ async function handleDeviceMachine(request: Request, url: URL, env: Env, action:
   if (socket) {
     headers.set('Upgrade', 'websocket'); headers.set('Sec-WebSocket-Protocol', protocol);
     headers.set('X-RDP-Device-Proof', proof!);
-    if (action === 'standby') { headers.set('X-RDP-Device-Signature', signature!); headers.set('X-RDP-Device-Token', cap.token); }
+    if (action === 'standby') {
+      headers.set('X-RDP-Device-Signature', signature!); headers.set('X-RDP-Device-Token', cap.token);
+      // Whitelisted capability hint only; the signed standby challenge remains the authorization.
+      if (request.headers.get('X-RDP-Device-Caps') === 'port-v1') headers.set('X-RDP-Device-Caps', 'port-v1');
+    }
   }
   const db = env.USER_DB.get(env.USER_DB.idFromName(cap.route));
   return db.fetch(`https://internal/internal/rdp/device-${action}?user_id=${cap.uid}`, { method: request.method, headers });

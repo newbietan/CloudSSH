@@ -13,6 +13,7 @@ const failureText = {
   activation_rx: ['More RDP data reached the browser after certificate verification.', '核验证书后，浏览器仍收到了新的 RDP 数据。', '核對憑證後，瀏覽器仍收到了新的 RDP 資料。'],
   activation_no_rx: ['No new RDP data reached the browser after certificate verification.', '核验证书后，浏览器未再收到新的 RDP 数据。', '核對憑證後，瀏覽器未再收到新的 RDP 資料。'],
   peer_unavailable: ['The Windows connector is not online. Check the Windows service and CloudSSH site.', 'Windows 连接器不在线，请检查 Windows 服务和 CloudSSH 站点。', 'Windows 連接器不在線，請檢查 Windows 服務和 CloudSSH 站點。'],
+  peer_port_unsupported: ['The installed Windows connector does not support custom RDP ports. Update the connector on Windows.', '已安装的 Windows 连接器不支持自定义 RDP 端口。请在 Windows 上升级连接器。', '已安裝的 Windows 連接器不支援自訂 RDP 連接埠。請在 Windows 上升級連接器。'],
   peer_timeout: ['The direct connection timed out. Check the connector and UDP network.', '直连超时，请检查连接器和 UDP 网络。', '直連逾時，請檢查連接器和 UDP 網路。'],
   peer_failed: ['Could not connect directly. Check the connector, UDP connectivity and local RDP.', '无法直连，请检查连接器、UDP 网络和本机 RDP。', '無法直連，請檢查連接器、UDP 網路和本機 RDP。'],
   peer_busy: ['A direct desktop is already opening or open for this device.', '这台设备已有一个直连桌面正在打开或使用。', '這台裝置已有一個直連桌面正在開啟或使用。'],
@@ -515,8 +516,12 @@ async function run(preferDirect, reconnectFingerprint) {
             }
           } else if (response) {
             const data = await response.json().catch(() => null);
-            if (response.status === 401 || data?.code !== 'peer_unavailable') {
-              finish(failure(response.status === 401 ? 'authentication_required' : data?.code) ?? msg[17]);
+            const code = response.status === 401 ? 'authentication_required' : data?.code;
+            // An old connector cannot dial a custom local port; the saved public route remains a valid backup.
+            const canFallback = code === 'peer_unavailable' ||
+              (code === 'peer_port_unsupported' && profile.route !== 'connector');
+            if (!canFallback) {
+              finish(failure(code) ?? msg[17]);
               return;
             }
           } else reason = 'peer_failed';

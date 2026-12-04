@@ -1,4 +1,4 @@
-import type { RdpConnector } from '../rdp-schema';
+import { RDP_DEFAULT_PORT, type RdpConnector } from '../rdp-schema';
 import {
   DEVICE_PING,
   DEVICE_PONG,
@@ -24,6 +24,7 @@ interface Attached {
   profile: string;
   device: string;
   origin: string;
+  port?: boolean;
 }
 interface DeviceRow {
   id: string;
@@ -253,7 +254,8 @@ export class RdpDevices {
     origin: string,
     nonce: string,
     signature: string,
-    token: string
+    token: string,
+    portCapable: boolean
   ): Promise<Response> {
     const row = this.candidate(user, profile, device, origin);
     if (
@@ -292,7 +294,7 @@ export class RdpDevices {
       const previous = this.online(user, profile, device, origin);
       const [client, ws] = Object.values(new WebSocketPair());
       this.state!.acceptWebSocket(ws, [tag(profile)]);
-      ws.serializeAttachment({ user, profile, device, origin } satisfies Attached);
+      ws.serializeAttachment({ user, profile, device, origin, ...(portCapable ? { port: true } : {}) } satisfies Attached);
       try {
         previous?.close(1000, 'replaced');
       } catch {
@@ -311,12 +313,17 @@ export class RdpDevices {
       ? row.id
       : undefined;
   }
-  invite(user: number, profile: string, origin: string, device: string, proof: string): boolean {
+  /** Capability is re-declared by the installed binary on every standby; it is a feature hint, not an authorization. */
+  portCapable(user: number, profile: string, device: string, origin: string): boolean {
+    const ws = this.online(user, profile, device, origin);
+    return (ws?.deserializeAttachment() as Attached | null)?.port === true;
+  }
+  invite(user: number, profile: string, origin: string, device: string, proof: string, port: number): boolean {
     if (!this.matches(user, profile, device, origin)) return false;
     const socket = this.online(user, profile, device, origin);
     if (!socket) return false;
     try {
-      socket.send(JSON.stringify({ type: 'connect', proof }));
+      socket.send(JSON.stringify({ type: 'connect', proof, ...(port !== RDP_DEFAULT_PORT ? { port } : {}) }));
       return true;
     } catch {
       return false;

@@ -46,11 +46,12 @@ async function expectFullscreenFit(page: Page, checkHits = false) {
   }
 }
 
-for (const [route, routeLabel, host] of [
-  ['connector', 'Connector', ''],
-  ['direct', 'Public direct (TCP)', '93.184.215.14'],
-  ['tunnel', 'Cloudflare Tunnel', 'tunnel.example.com'],
-] as const) test(`Windows ${route} supports automatic WebRTC binding and an in-column setup button`, async ({ page }) => {
+for (const [route, routeLabel, host, portValue] of [
+  ['connector', 'Connector', '', null],
+  ['direct', 'Public direct (TCP)', '93.184.215.14', '53389'],
+  ['direct', 'Public direct (TCP)', '93.184.215.14', ''],
+  ['tunnel', 'Cloudflare Tunnel', 'tunnel.example.com', null],
+] as const) test(`Windows ${route} (${portValue || 'default port'}) supports automatic WebRTC binding and an in-column setup button`, async ({ page }) => {
   const fp = 'a'.repeat(64);
   let downloads = 0;
   let unlinks = 0;
@@ -66,7 +67,7 @@ for (const [route, routeLabel, host] of [
     if (r.request().method() === 'GET') return r.fulfill({ json: { profiles: profile ? [{ ...profile, connector: state }] : [] } });
     if (r.request().method() !== 'POST') return r.fallback();
     const body = r.request().postDataJSON();
-    expect(body).toEqual({ name: 'Windows device', host, route, tags: [], ...(route === 'direct' ? { port: 53389 } : {}),
+    expect(body).toEqual({ name: 'Windows device', host, route, tags: [], ...(route === 'direct' ? { port: Number(portValue || '3389') } : {}),
       login: { username: 'Administrator', domain: '', password: 'synthetic' } });
     profile = { id, name: body.name, host: body.host, route: body.route, port: body.port, tags: [], revision: 1, fingerprint: null, hasLogin: true, hasAccessToken: false };
     return r.fulfill({ status: 201, json: profile });
@@ -99,7 +100,8 @@ for (const [route, routeLabel, host] of [
   const port = modal.locator('#server-rdp-port');
   if (route === 'connector') await expect(address).toBeHidden();
   else await address.fill(host);
-  if (route === 'direct') await port.fill('53389');
+  await expect(modal.locator('#server-rdp-connector-port')).toHaveCount(0);
+  if (portValue !== null) await port.fill(portValue);
   else await expect(port).toBeHidden();
   await modal.locator('#server-rdp-name').fill('Windows device');
   await modal.locator('#server-rdp-password').fill('synthetic');
@@ -272,7 +274,7 @@ test('Windows uses the shared add-server dialog and the main server grid', async
   await modal.locator('#server-rdp-user').fill('custom-user');
   await modal.locator('#server-rdp-domain').fill('WORK');
   await modal.locator('#server-rdp-password').fill('synthetic');
-  for (const invalid of ['', '0', '65536', '3389.5', '443']) {
+  for (const invalid of ['0', '65536', '3389.5', '443']) {
     await port.fill(invalid);
     expect(await port.evaluate((el: HTMLInputElement) => el.validity.valid)).toBe(false);
     await modal.locator('#server-submit-btn').click();

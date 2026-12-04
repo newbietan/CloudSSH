@@ -202,7 +202,7 @@ func TestBrowserInterop(t *testing.T) {
 			}()
 		}
 	}()
-	resident{client: client, id: id, ice: webrtc.Configuration{}, dial: func(ctx context.Context) (net.Conn, error) {
+	resident{client: client, id: id, ice: webrtc.Configuration{}, dial: func(ctx context.Context, _ int) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp4", listener.Addr().String())
 	}, note: func(s string) { fmt.Println(s) }}.loop(ctx)
 }
