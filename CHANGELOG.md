@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.2] - 2026-12-04
+
+### Added
+
+- **CloudSSH App v1.0.0 云端 SSH 搜索**：从已配对设备按名称、主机或标签搜索本人完整目录，先筛选再分页，支持按名称或最近连接排序。
+- **移动端最近连接同步**：SSH Shell 就绪后，App 可通过签名请求更新与网页共用的最近成功连接时间。Worker 核对当前账户、设备授权和档案修订后记录时间，沿用现有数据库字段。
+
+### Changed
+
+- **移动端能力声明**：设备账号接口声明目录搜索和连接历史能力，保留旧 App 使用的按 ID 分页及现有配对协议。沿用移动设备绑定的 `v5` 迁移。
+
+### Fixed
+
+- **移动网页终端菜单**：统一标签操作菜单的测量宽度和显示宽度，避免贴近屏幕边缘时在入场动画中越界。
+
 ## [2.14.1] - 2026-12-04
 
 ### Added

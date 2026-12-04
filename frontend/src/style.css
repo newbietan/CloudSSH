@@ -2545,6 +2545,8 @@ html[data-ui-motion='none'] .auth-aurora::after {
 
 /* 标签右键菜单：弹簧弹出，transform-origin 跟随左上角锚点 */
 #tab-context-menu {
+  /* Keep the measured width when the menu moves away from the viewport edge. */
+  width: max-content;
   animation: ctx-menu-in var(--motion-fast) var(--spring-ease) backwards;
   transform-origin: top left;
 }

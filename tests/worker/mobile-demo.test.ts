@@ -269,6 +269,45 @@ describe('native QR pairing with the real SQLite DOs', () => {
     } finally { f.close(); }
   });
 
+  it('searches all SSH profiles before paging by name or recent connection', async () => {
+    const admin = await adminConfig();
+    const f = fixture({ ADMIN_PASSWORD_HASH: admin.hash });
+    try {
+      const cookie = await adminCookie(f, admin.key);
+      const old = await add(f, cookie, 'archive.example.com', 'Archive workstation', '');
+      const db = f.ownerSql.get('-1')!;
+      db.prepare('UPDATE servers SET tags=? WHERE id=?').run('["QA+蓝"]', old);
+      const addRow = db.prepare(`INSERT INTO servers (user_id, name, host, port, username, credential, auth_method, tags)
+        SELECT user_id, ?, ?, port, username, credential, auth_method, '["production"]' FROM servers WHERE id=?`);
+      for (let i = 1; i <= 41; i++) {
+        addRow.run(`Node ${i.toString().padStart(2, '0')}`, `node-${i}.example.com`, old);
+      }
+      const { phone, approve } = await scan(f, cookie);
+      expect((await approve()).ok).toBe(true);
+      expect(await (await call(f, phone, `${api}/me`)).json()).toMatchObject({ sshDirectorySearch: true, connectionHistory: true });
+      type Page = { servers: { id: number; name: string; revision: string }[]; nextCursor: number | null; nextRecentCursor?: string };
+      const legacy = await (await call(f, phone, `${api}/servers`)).json<Page>();
+      expect(legacy.servers.some(({ id }) => id === old)).toBe(false);
+      const match = await (await call(f, phone, `${api}/servers?order=name&q=qa%2B%E8%93%9D`)).json<Page>();
+      expect(match.servers.map(({ id }) => id)).toEqual([old]);
+      expect((await (await call(f, phone, `${api}/servers?order=recent&q=ARCHIVE`)).json<Page>()).servers[0]?.id).toBe(old);
+      const nameOrder = `${api}/servers?order=name&q=production`;
+      const first = await (await call(f, phone, nameOrder)).json<Page>();
+      expect(first.servers).toHaveLength(40);
+      expect(first.servers[0]?.name).toBe('Node 01');
+      expect((await (await call(f, phone, `${nameOrder}&after=${first.nextCursor}`)).json<Page>()).servers
+        .map(({ name }) => name)).toEqual(['Node 41']);
+      expect((await call(f, phone, `${api}/servers?order=name&q=archive&q=node`)).status).toBe(400);
+      const recorded = await call(f, phone, `${api}/servers/${old}/connected`, 'POST', { revision: match.servers[0].revision });
+      expect(recorded.status).toBe(200);
+      const recent = await (await call(f, phone, `${api}/servers?order=recent`)).json<Page>();
+      expect(recent.servers[0]?.id).toBe(old);
+      const remainder = await (await call(f, phone, `${api}/servers?order=recent&after=${recent.nextRecentCursor}`)).json<Page>();
+      expect(remainder.servers).toHaveLength(2);
+      expect(remainder.servers.some(({ id }) => id === old)).toBe(false);
+    } finally { f.close(); }
+  });
+
   it('reads a real Windows profile and seals credentials only for its current verified direct target', async () => {
     const admin = await adminConfig();
     const f = fixture({ ADMIN_PASSWORD_HASH: admin.hash });

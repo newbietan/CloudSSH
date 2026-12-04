@@ -520,6 +520,9 @@ export class UserDBDO {
       if (path === '/internal/mobile/edit-server' && request.method === 'POST') {
         return await this.handleMobileServerEdit(request);
       }
+      if (path === '/internal/mobile/record-server' && request.method === 'POST') {
+        return await this.handleMobileServerConnected(request);
+      }
 
       // --- 服务器 CRUD ---
       // 列表和保存都会读写 cf_ssh_ca_team；旧库若尚未迁移，先补列再查询。
@@ -1024,25 +1027,56 @@ export class UserDBDO {
 
   // ==================== 服务器 CRUD ====================
 
-  private async handleMobileServers(request: Request): Promise<Response> {
-    this.ensureCfSshCaTeamColumn();
-    const body = await request.json<{ userId: number; after?: number; origin?: string; grant?: MobileGrant }>();
-    const { userId } = body;
-    if (!Number.isSafeInteger(userId) || userId < 1) return mobileError('unauthorized', 401);
-    const select = `SELECT s.id, s.user_id, s.name, s.host, s.port, s.username, s.auth_method, s.credential,
-      s.transport_type, s.jump_server_id, s.cf_ssh_ca_team, s.tags, s.os, k.fingerprint
+  private readonly mobileSSHSelect = `SELECT s.id, s.user_id, s.name, s.host, s.port, s.username, s.auth_method, s.credential,
+      s.transport_type, s.jump_server_id, s.cf_ssh_ca_team, s.tags, s.os, k.fingerprint, s.last_connected_at
       FROM servers s LEFT JOIN known_hosts k ON k.user_id=s.user_id AND k.host=s.host AND k.port=s.port
       WHERE s.user_id=?`;
+
+  private async handleMobileServers(request: Request): Promise<Response> {
+    this.ensureCfSshCaTeamColumn();
+    const body = await request.json<{
+      userId: number; after?: number; afterTime?: number; order?: 'name' | 'recent' | null;
+      query?: string | null; origin?: string; grant?: MobileGrant;
+    }>();
+    const { userId } = body;
+    if (!Number.isSafeInteger(userId) || userId < 1) return mobileError('unauthorized', 401);
+    const select = this.mobileSSHSelect;
     if (!body.grant) {
       const after = body.after ?? null;
-      const rows = this.query<MobileSSHRow>(`${select} AND (? IS NULL OR s.id < ?) ORDER BY s.id DESC LIMIT 41`, userId, after, after);
+      const search = body.query
+        ? `AND (instr(lower(s.name), lower(?)) > 0 OR instr(lower(s.host), lower(?)) > 0 OR EXISTS (
+             SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags) THEN s.tags ELSE '[]' END) AS tag
+             WHERE tag.type = 'text' AND instr(lower(tag.value), lower(?)) > 0))`
+        : '';
+      const filters = body.query ? [body.query, body.query, body.query] : [];
+      type DirectoryRow = MobileSSHRow & { last_connected_at: number | null };
+      let rows: DirectoryRow[];
+      if (body.order === 'name') {
+        const anchor = after === null ? null : this.one<{ name: string }>('SELECT name FROM servers WHERE user_id=? AND id=?', userId, after);
+        if (after !== null && !anchor) return mobileError('server_changed', 409);
+        rows = this.query<DirectoryRow>(`${select} ${search}
+          AND (? IS NULL OR (s.name COLLATE NOCASE, s.id) > (?, ?)) ORDER BY s.name COLLATE NOCASE, s.id LIMIT 41`,
+        userId, ...filters, after, anchor?.name ?? null, after);
+      } else if (body.order === 'recent') {
+        rows = this.query<DirectoryRow>(`${select} ${search}
+          AND (? IS NULL OR (COALESCE(s.last_connected_at, 0), s.id) < (?, ?))
+          ORDER BY COALESCE(s.last_connected_at, 0) DESC, s.id DESC LIMIT 41`,
+        userId, ...filters, after, body.afterTime ?? null, after);
+      } else {
+        rows = this.query<DirectoryRow>(`${select} ${search} AND (? IS NULL OR s.id < ?) ORDER BY s.id DESC LIMIT 41`,
+          userId, ...filters, after, after);
+      }
       const servers = await Promise.all(rows.slice(0, 40).map(async (row) => ({
         id: row.id, name: row.name, host: row.host, port: row.port, authMethod: row.auth_method,
-        tags: parseStoredServerTags(row.tags), os: row.os,
+        tags: parseStoredServerTags(row.tags), os: row.os, lastConnectedAtMS: row.last_connected_at,
         status: mobileSSHAvailability(row), revision: await mobileSSHRevision(row),
         editRevision: await mobileHash(JSON.stringify([row.name, row.tags])),
       })));
-      return mobileJSON({ servers, nextCursor: rows.length > 40 ? servers.at(-1)?.id : null });
+      const last = rows.length > 40 ? servers.at(-1) : undefined;
+      if (body.order === 'recent') {
+        return mobileJSON({ servers, nextCursor: null, nextRecentCursor: last ? `${last.lastConnectedAtMS ?? 0}.${last.id}` : null });
+      }
+      return mobileJSON({ servers, nextCursor: last?.id ?? null });
     }
     const { grant, origin } = body;
     if (!origin || grant.userId !== userId || grant.expiresAtMS <= Date.now()) {
@@ -1062,6 +1096,21 @@ export class UserDBDO {
       return mobileError('server_changed', 409);
     }
     return mobileJSON(result);
+  }
+
+  private async handleMobileServerConnected(request: Request): Promise<Response> {
+    this.ensureCfSshCaTeamColumn();
+    const { userId, serverId, revision } = await request.json<{ userId: number; serverId: number; revision: string }>();
+    const load = () => this.one<MobileSSHRow>(`${this.mobileSSHSelect} AND s.id=?`, userId, serverId);
+    const row = load();
+    if (!row || mobileSSHAvailability(row) !== 'ready' || await mobileSSHRevision(row) !== revision) {
+      return mobileError('server_changed', 409);
+    }
+    const latest = load();
+    if (!latest || mobileSSHSnapshot(latest) !== mobileSSHSnapshot(row)) return mobileError('server_changed', 409);
+    const updated = this.one<{ time: number }>(`UPDATE servers SET last_connected_at = MAX(COALESCE(last_connected_at, 0), ?)
+      WHERE user_id=? AND id=? RETURNING last_connected_at AS time`, Date.now(), userId, serverId);
+    return updated ? mobileJSON({ lastConnectedAtMS: updated.time }) : mobileError('server_changed', 409);
   }
 
   private async handleMobileServerEdit(request: Request): Promise<Response> {
