@@ -110,7 +110,7 @@ async function handleOwner(request: Request, url: URL, env: Env, base: MobileEnv
   return mobileError('method_not_allowed', 405);
 }
 
-function accountCall(env: Env, principal: MobilePrincipal, endpoint: 'servers' | 'me' | 'edit-server', args: Record<string, unknown>) {
+function accountCall(env: Env, principal: MobilePrincipal, endpoint: 'servers' | 'me' | 'edit-server' | 'record-server', args: Record<string, unknown>) {
   return env.USER_DB.get(env.USER_DB.idFromName(principal.routeKey)).fetch(`https://internal/internal/mobile/${endpoint}`, {
     method: 'POST', body: JSON.stringify({ ...args, userId: principal.userId }),
   });
@@ -142,15 +142,17 @@ export async function handleMobileAPI(request: Request, url: URL, env: Env): Pro
   const redeem = path === `${MOBILE_ROOT}/grants/redeem` && method === 'POST';
   const editId = method === 'PUT' ? Number(/^\/api\/mobile\/v1\/servers\/([1-9]\d{0,15})$/.exec(path)?.[1]) : NaN;
   const editing = positive(editId);
+  const connectedId = method === 'POST' ? Number(/^\/api\/mobile\/v1\/servers\/([1-9]\d{0,15})\/connected$/.exec(path)?.[1]) : NaN;
+  const recording = positive(connectedId);
   const rdpId = method === 'POST' ? /^\/api\/mobile\/v1\/rdp\/([a-f0-9-]{36})\/connection$/.exec(path)?.[1] : undefined;
   const rdpConnection = isRdpId(rdpId);
-  if (!identity && !listing && !status && !unbind && !challenge && !redeem && !readingData && !editing && !rdpConnection) {
+  if (!identity && !listing && !status && !unbind && !challenge && !redeem && !readingData && !editing && !rdpConnection && !recording) {
     return mobileError('mobile_api_unavailable', 404);
   }
   const header = /^CloudSSH-Device ([A-Za-z0-9_-]{22})\.(\d{13})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{86})$/.exec(
     request.headers.get('Authorization') ?? '');
   if (!header) return mobileError('unauthorized', 401);
-  const bytes = await readBytes(request, editing ? 4096 : challenge || redeem || rdpConnection ? 1024 : 0);
+  const bytes = await readBytes(request, editing ? 4096 : challenge || redeem || rdpConnection || recording ? 1024 : 0);
   if (!bytes) return mobileError('invalid_request', 400);
   const [, deviceId, time, nonce, signature] = header;
   const authenticated = await authority(env, { ...base, action: 'authenticate', signed: {
@@ -191,6 +193,13 @@ export async function handleMobileAPI(request: Request, url: URL, env: Env): Pro
     return finish(mobileJSON({ nonce, expiresAtMS, box }));
   }
   if (readingData) return finish(await readMobileAccountData(request, url, env, principal));
+  if (recording) {
+    const fields = parseJSON(request, bytes, ['revision']);
+    if (!token(fields?.revision)) return mobileError('invalid_request', 400);
+    const live = await authority(env, { ...base, action: 'current', principal });
+    if (!live.ok) return live;
+    return finish(await accountCall(env, principal, 'record-server', { revision: fields.revision, serverId: connectedId }));
+  }
   if (editing) {
     const fields = parseJSON(request, bytes, ['editRevision', 'name', 'tags']);
     if (!token(fields?.editRevision) || typeof fields.name !== 'string' || fields.name.trim() !== fields.name ||
@@ -228,12 +237,28 @@ export async function handleMobileAPI(request: Request, url: URL, env: Env): Pro
     if (!result.ok) return finish(result);
     const { username } = await result.json<{ username: string }>();
     if (typeof username !== 'string' || username.length > 160) return mobileError('mobile_unavailable', 503);
-    return finish(mobileJSON({ accountId: principal.accountId, deviceId: principal.deviceId, username }));
+    return finish(mobileJSON({ accountId: principal.accountId, deviceId: principal.deviceId, username,
+      sshDirectorySearch: true, connectionHistory: true }));
   }
-  const query = [...url.searchParams.entries()];
-  const cursor = query[0]?.[1];
-  if (query.length && (query.length !== 1 || query[0][0] !== 'after' || !/^[1-9]\d{0,15}$/.test(cursor ?? '') || !positive(Number(cursor)))) {
+  const params = url.searchParams;
+  const keys = [...params.keys()];
+  if (new Set(keys).size !== keys.length || keys.some((key) => !['after', 'order', 'q'].includes(key))) {
     return mobileError('invalid_request', 400);
   }
-  return finish(await accountCall(env, principal, 'servers', cursor ? { after: Number(cursor) } : {}));
+  const order = params.get('order');
+  const cursor = params.get('after');
+  const query = params.get('q');
+  if ((order !== null && order !== 'name' && order !== 'recent') ||
+      (query !== null && (!query || query !== query.trim() || new TextEncoder().encode(query).length > 64 ||
+        /[\x00-\x1f\x7f-\x9f\u2028-\u2029]/.test(query)))) return mobileError('invalid_request', 400);
+  let after: number | undefined;
+  let afterTime: number | undefined;
+  if (cursor !== null) {
+    const fields = (order === 'recent' ? /^(0|[1-9]\d{0,15})\.([1-9]\d{0,15})$/ : /^([1-9]\d{0,15})$/).exec(cursor);
+    if (!fields) return mobileError('invalid_request', 400);
+    after = Number(fields.at(-1));
+    afterTime = order === 'recent' ? Number(fields[1]) : undefined;
+    if (!positive(after) || (afterTime !== undefined && !Number.isSafeInteger(afterTime))) return mobileError('invalid_request', 400);
+  }
+  return finish(await accountCall(env, principal, 'servers', { order, after, afterTime, query }));
 }
