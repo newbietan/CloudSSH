@@ -71,14 +71,18 @@ describe('Responses provider presets', () => {
     }
   });
 
-  it('normalizes the official root and preserves routing across both HTTP and compatibility retries', async () => {
+  it.each([
+    '/inference/go/openai/v1',
+    '/inference/go/v1',
+    '/inference/go/openai/v2',
+  ])('preserves routing and the configured URL across both HTTP and compatibility retries for %s', async path => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '0' } }))
       .mockResolvedValueOnce(Response.json({ error: { code: 'unsupported_parameter', param: 'prompt_cache_key' } }, {
         status: 400,
       }))
       .mockImplementation(async () => reply('done'));
-    const base_url = ' https://OPENCODE.ai/inference/go/openai/v1/responses/ ';
+    const base_url = ` https://OPENCODE.ai${path}/responses/ `;
     const client = new ResponsesClient({ ...goConfig, base_url }, 'test-conversation');
     const onText = vi.fn();
 
@@ -86,8 +90,9 @@ describe('Responses provider presets', () => {
     expect(onText).toHaveBeenCalledExactlyOnceWith('Complete.');
     expect(fetch).toHaveBeenCalledTimes(3);
     const [rateLimited, retried, compatible] = fetch.mock.calls.map(([url, init]) => {
-      expect(url).toBe(`${GO_ROOT}/responses`);
+      expect(url).toBe(`https://opencode.ai${path}/responses`);
       expect(sessionHeader(init)).toBe('test-conversation');
+      expect(new Headers(init?.headers).get('User-Agent')).toBe(`CloudSSH/${APP_VERSION}`);
       return { body: requestBody(init), id: new Headers(init?.headers).get('Idempotency-Key') };
     });
     expect(retried).toEqual(rateLimited);
@@ -123,9 +128,13 @@ describe('Responses provider presets', () => {
     aiConfig.base_url,
     'https://proxy.example.com/inference/go/openai/v1',
     'https://opencode.ai.example.com/inference/go/openai/v1',
+    'https://www.opencode.ai/inference/go/openai/v1',
     'https://opencode.ai:8443/inference/go/openai/v1',
     'https://opencode.ai/inference/go/openai/V1',
-    'https://opencode.ai/inference/go/v1',
+    'https://opencode.ai/inference/go',
+    'https://opencode.ai/inference/go/anthropic/v1',
+    'https://opencode.ai/inference/go/v1/child',
+    'https://opencode.ai/inference/go-other/v1',
     'https://opencode.ai/inference/openai/v1',
   ])('leaves the standard request unchanged for %s', async base_url => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => reply('done'));
