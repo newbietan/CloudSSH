@@ -11,6 +11,16 @@ CloudSSH 的 Agent 用于帮助用户部署、配置和维护自己的服务器�
 - 历史编辑只修改模型对话，不会撤销服务器上的操作。仍支持停止、替换任务和最近 64 轮编辑。
 - 每次任务最多 175 步，不再使用进度评分、循环比例和多轮自动扩展。既有命令确认、连接取消及输出大小限制不变。
 
+## 服务商预设
+
+所有模型请求仍由同一个 Responses 客户端发送，普通服务商无需选择预设。内置规则集中在 `src/worker/agent/responses-provider-presets.ts`，只匹配规范化后的完整 HTTPS 基址；不根据模型名猜测，不替换配置地址，也不向重定向目标传递头或凭据。添加新规则前须核对官方协议并验证实际请求差异，不另建 Agent 或协议客户端。
+
+### OpenCode Go
+
+在 AI 模型配置里填入 `https://opencode.ai/inference/go/openai/v1`（也接受末尾带 `/responses`）、自己的 Go API Key 和工作区可用的模型 ID。模型列表无法拉取时可以手填模型，不需要手填请求头。Issue #225 中的 `/inference/go/v1` 不是此预设匹配的基址，不会自动重写。
+
+针对[官方 Go 的会话要求](https://opencode.ai/v2/docs/console/go/#where-can-i-use-it)，Worker 发送自身的 `User-Agent` 和 `x-opencode-session`。同一 Agent 对话的多轮、工具调用和 HTTP 重试复用一个随机 ID；新对话换 ID。上下文摘要和后台记忆各自使用独立的请求级随机 ID，不借用主对话标识，也不将标识持久化。Go 面向典型编码 Agent 流量；部署前请用自己的账号分别核验流式对话、工具续接、上下文摘要和后台记忆，不要把 API Key 发到 Issue。
+
 ## SSH 短线恢复与任务状态
 
 这是同一个 SSH 会话在断线保持期内的恢复，不是跨会话后台任务平台：

@@ -16,7 +16,8 @@ export class AgentContext {
   history: ResponseInput[] = [];
   pending: ResponseInput[] = [];
   summary = '';
-  readonly cacheKey = `cloudssh:${crypto.randomUUID()}`;
+  readonly conversationId = crypto.randomUUID();
+  readonly cacheKey = `cloudssh:${this.conversationId}`;
   private turns = new Map<number, Turn>();
   private nextTurn = 0;
   private currentGoal = '';

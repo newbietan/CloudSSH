@@ -213,7 +213,7 @@ export class AgentCore {
         max_output_tokens: aiConfig.max_output_tokens ?? undefined,
       } : undefined);
       let narrowedContext = false;
-      const client = new ResponsesClient({ ...aiConfig, ...budgets });
+      const client = new ResponsesClient({ ...aiConfig, ...budgets }, context.conversationId);
       if (this.boundConfig && (this.boundConfig.base_url !== client.baseUrl ||
         this.boundConfig.model !== aiConfig.model || this.boundConfig.api_key !== aiConfig.api_key ||
         this.boundConfig.context_window !== budgets.context_window ||
