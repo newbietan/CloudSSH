@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users connect to SSH servers through a browser-based terminal UI with integrated SFTP file management and AI Agent assistant.
 
-当前版本：`2.14.3`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.14.4`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 ## Architecture
 
@@ -60,7 +60,7 @@ src/
 │   ├── agent/        # AI Agent system
 │   │   ├── core.ts       # Responses Agent orchestration, run lifecycle, safe tool execution
 │   │   ├── responses-client.ts # 唯一 Responses HTTP/SSE、原生续接、有界能力兼容与严格完成语义
-│   │   ├── responses-provider-presets.ts # 按规范 HTTPS 基址匹配的内置服务商请求头预设
+│   │   ├── responses-provider-presets.ts # 按规范 HTTPS 来源及限定路径匹配的内置服务商请求头预设
 │   │   ├── responses-errors.ts # 上游错误参数分类与 Retry-After（不保留原始错误正文）
 │   │   ├── context.ts    # 普通会话、原生工具配对、历史编辑与近期交互保留
 │   │   ├── context-limits.ts # 上下文大小限制与共享 Token 估算
@@ -486,7 +486,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 
     **协议与诊断**：仅对明确不支持的可选参数有界兼容，不移除 `store:false`、工具或凭据边界；保留 HTTP 瞬时重试和完整完成语义。Base URL 绑定及同源校验不变。普通错误仅简短本地化展示，详细白名单诊断仍只在 `DEBUG_MODE=true` 时输出网页终端，不输出原始服务商错误。详见 `docs/agent-context-memory.md`。
 
-    **服务商预设**：在同一个 Responses 客户端发包前追加必要请求头，按规范化后的完整 HTTPS 基址匹配，不猜测服务商、不改写 URL、不跟随重定向。OpenCode Go 仅匹配 `https://opencode.ai/inference/go/openai/v1`；使用 CloudSSH 自身 User-Agent 和随机 `x-opencode-session`。主对话跨轮、工具续接和重试保持标识，重置轮换；摘要和后台记忆每次逻辑请求另用随机 ID，HTTP 重试复用，均不持久化。默认请求、凭据绑定、DNS 校验、提示词和工具策略不变；不提供任意请求头配置或客户端身份仿冒。
+    **服务商预设**：在同一个 Responses 客户端发包前追加必要请求头，按规范化后的 HTTPS 来源及限定路径匹配，不猜测服务商、不改写 URL、不跟随重定向。OpenCode Go 仅匹配精确来源 `https://opencode.ai` 下 `/inference/go/v<版本号>` 或 `/inference/go/openai/v<版本号>`，版本号为无前导零的正整数；路径匹配只决定请求头，不代表上游支持 Responses；使用 CloudSSH 自身 User-Agent 和随机 `x-opencode-session`。主对话跨轮、工具续接和重试保持标识，重置轮换；摘要和后台记忆每次逻辑请求另用随机 ID，HTTP 重试复用，均不持久化。默认请求、凭据绑定、DNS 校验、提示词和工具策略不变；不提供任意请求头配置或客户端身份仿冒。
 
 41. **SFTP 上传续传、下载上限、校验与目录删除** - 下载保持 500MiB 上限，stat 为 0/未知时也必须按实际读取字节检查；恰好到达上限时最多探测额外 1 字节区分 EOF 与超限，超限报错并关闭句柄，不发送额外数据。前端下载结束/失败/取消统一释放分片和文件名，不能在队列空闲时保留大文件内存。上传按远端已写入大小续传，失败或取消时保留部分文件；浏览器通过 `sha256-stream.ts` 流式计算完整文件（含续传前缀）哈希，不得恢复整文件内存读取。上传完成后在远端校验工具可用时比对 SHA-256，不可用时不因校验本身阻止成功。直连/隧道窗口与 ACK 必须使用共享策略（见 #38），4 秒 ACK 等待恢复仍受最大窗口限制，不得无限放开。非空目录删除先尝试 `rmdir`，通用 `Failure` 才触发递归遍历；它不是 `ENOTEMPTY` 的确切证明，权限等失败仍应报告。目录句柄必须关闭，跳过 `.` / `..`，拒绝带路径分隔符/NUL 的子条目，符号链接按文件删除而非递归进入。`SFTPDeleteBudget` 整棵树共享上限：50,000 条目、16MiB 累计条目估算内存、100,000 次请求（含预留 CLOSE）、深度 64、5 分钟；每目录最多 10,000 条目与 8MiB 估算内存，READDIR 最多 1024 次、连续 3 次空批次即失败。截断/预算耗尽必须明确报错，不对截断目录做部分删除；此前已完成的兄弟目录/文件删除不会回滚。deadline 传入 OPENDIR/READDIR/REMOVE/RMDIR 请求等待，超时后最多额外 5s 做一次句柄清理；清理失败仍不能保证远端句柄成功释放。UI 列表保留 2000 条上限，计数恰好到上限时再读 EOF 区分完整与截断。
 
