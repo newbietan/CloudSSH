@@ -2,6 +2,7 @@ import { normalizeAIBaseUrl } from '../../ai-endpoint';
 import { resolveAIModelBudgets, type AIModelBudgets } from '../../ai-model-policy';
 import { normalizeResponseDiagnostics, type ResponseDiagnostics } from '../../agent-response-diagnostics';
 import { providerError, retryAfterMs } from './responses-errors';
+import { resolveResponsesProviderHeaders } from './responses-provider-presets';
 import { estimateTokens } from './context-limits';
 import { validateBaseUrlWithDNS } from './ssrf';
 import type { AIConfig, ModelResponse, ResponseFunctionCall, ResponseInput, ResponseOutput, ResponseUsage, ToolDefinition } from './types';
@@ -266,7 +267,7 @@ export class ResponsesClient {
   private unsupported = new Set<string>();
   private budgets: AIModelBudgets;
 
-  constructor(private readonly config: AIConfig) {
+  constructor(private readonly config: AIConfig, private readonly conversationId?: string) {
     try {
       this.baseUrl = normalizeAIBaseUrl(config.base_url);
     } catch {
@@ -346,6 +347,9 @@ export class ResponsesClient {
       const address = await validateBaseUrlWithDNS(this.baseUrl);
       signal.throwIfAborted();
       if (!address.valid) throw new ResponsesError('responses_address');
+      const purpose = request.purpose ?? 'main';
+      const providerHeaders = resolveResponsesProviderHeaders(this.baseUrl,
+        purpose === 'main' ? this.conversationId : undefined);
       let transientRetries = 0;
       let compatibilityRetries = 0;
       for (;;) {
@@ -359,8 +363,8 @@ export class ResponsesClient {
         }
         const response = await fetch(`${this.baseUrl}/responses`, {
           method: 'POST', redirect: 'manual', signal,
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.config.api_key}`,
-            'Idempotency-Key': requestId }, body,
+          headers: { ...providerHeaders, 'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.config.api_key}`, 'Idempotency-Key': requestId }, body,
         });
         if (response.status >= 300 && response.status < 400) {
           void response.body?.cancel();
