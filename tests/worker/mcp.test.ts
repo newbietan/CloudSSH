@@ -6,7 +6,9 @@ import { McpStore } from '../../src/worker/mcp-store';
 import { handleMcp } from '../../src/worker/mcp';
 import { initializeAccessIdentity } from '../../src/worker/auth';
 import { authenticateMcp } from '../../src/worker/mcp-auth';
-import worker from '../../src/worker/index';
+import app from '../../src/worker/index';
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+const worker = withUnboundAdmin(app);
 import { mcpTokenRoute, parseMcpConfigInput, readMcpJson } from '../../src/mcp-schema';
 import type { Env } from '../../src/types';
 

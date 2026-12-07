@@ -1,4 +1,5 @@
 import { normalizeAIBaseUrl } from '../ai-endpoint';
+import { ADMIN_BINDING_KEY, ADMIN_BINDING_PATH, handleAdminBindingStore, readAdminBinding, validGitHubId } from './admin-binding-state';
 import { McpConfigError, McpStore } from './mcp-store';
 import { RdpStore } from './rdp-store';
 import { RdpDevices } from './rdp-devices';
@@ -473,6 +474,13 @@ export class UserDBDO {
           (value, id) => this.encryptCredential(value, id),
           (value, id) => this.decryptCredential(value, id),
           this.mcpState,
+          async (route, revision) => {
+            if (route === '-1') return revision === '-' && !this.one(
+              'SELECT value FROM system_config WHERE key=?', ADMIN_BINDING_KEY,
+            );
+            const binding = await readAdminBinding(this.env);
+            return binding ? binding.revision === revision && String(binding.githubId) === route : revision === '-';
+          },
         );
         return await this.rdpStore.handle(request);
       }
@@ -482,6 +490,24 @@ export class UserDBDO {
       }
 
       // --- 用户管理 ---
+      if (path === ADMIN_BINDING_PATH && request.method === 'POST') {
+        let retired = false;
+        const response = await handleAdminBindingStore(request, this.db,
+          (callback) => this.mcpState.storage.transactionSync(callback),
+          () => { this.retireStandaloneAdministrator(); retired = true; });
+        if (retired && response.ok) {
+          this.connectTokens.clear();
+          this.derivedKeyCache.clear();
+        }
+        return response;
+      }
+      if (path === '/internal/oauth-user' && request.method === 'GET') {
+        const githubId = Number(url.searchParams.get('github_id'));
+        const user = validGitHubId(githubId) ? this.one<UserRow>(
+          'SELECT id, github_id, username, avatar_url FROM users WHERE github_id = ?', githubId,
+        ) : null;
+        return user ? Response.json(user) : new Response(null, { status: 404 });
+      }
       if (path === '/internal/oauth-user' && request.method === 'POST') {
         return this.handleOAuthUser(request);
       }
@@ -491,6 +517,9 @@ export class UserDBDO {
 
       // --- 单管理员密码认证（本地管理员 upsert + 登录节流，仅 Worker 内部链路可达） ---
       if (path === '/internal/local-admin-user' && request.method === 'POST') {
+        if (this.one('SELECT value FROM system_config WHERE key=?', ADMIN_BINDING_KEY)) {
+          return new Response(null, { status: 403 });
+        }
         return this.handleLocalAdminUser();
       }
       if (path === '/internal/login-throttle' && request.method === 'POST') {
@@ -756,6 +785,28 @@ export class UserDBDO {
 
   // ==================== 用户管理 ====================
 
+  private retireStandaloneAdministrator(): void {
+    // This runs in the -1 control shard, never in either GitHub user shard.
+    if (this.one('SELECT id FROM users WHERE github_id != -1 LIMIT 1')) {
+      throw new Error('Unexpected user in standalone administrator shard');
+    }
+    const local = this.one<{ id: number }>('SELECT id FROM users WHERE github_id=-1');
+    if (!local) return;
+    for (const table of [
+      'rdp_device_challenges', 'rdp_device_enrollments', 'rdp_devices', 'rdp_tickets', 'rdp_leases',
+      'rdp_card_metadata', 'rdp_profile_options', 'rdp_profiles',
+      'agent_pending_distillations', 'agent_knowledge_meta', 'agent_memory_state',
+      'mcp_activity', 'mcp_configs', 'mcp_tokens', 'sessions', 'server_work_logs', 'server_knowledge',
+      'ssh_shares', 'servers', 'user_themes', 'user_mobile_shortcuts', 'known_hosts', 'ai_configs', 'command_snippets',
+    ]) {
+      if (this.one('SELECT name FROM sqlite_master WHERE type=\'table\' AND name=?', table)) {
+        this.db.exec(`DELETE FROM ${table} WHERE user_id=?`, local.id);
+      }
+    }
+    this.db.exec('DELETE FROM users WHERE id=? AND github_id=-1', local.id);
+    this.db.exec("DELETE FROM system_config WHERE key IN ('encryption_secret', 'session_secret')");
+  }
+
   private async handleOAuthUser(request: Request): Promise<Response> {
     const { github_id, username, avatar_url } = await request.json<{
       github_id: number;
@@ -968,11 +1019,14 @@ export class UserDBDO {
     }
     const github_id = (userRows[0] as any).github_id;
 
-    // 可信 Worker 预生成的完整令牌（本地管理员路径：-1:<指纹>:<随机>，内嵌密码代际指纹）；
-    // 未提供时沿用 github_id:randomHex 生成（GitHub OAuth 路径）
+    // Worker-issued bound sessions must belong to this exact account. Never downgrade a tagged token.
+    const proposed = typeof body.token === 'string' ? body.token : '';
+    const bound = /^[1-9]\d*:a1:[0-9a-f]{32}:(?:oauth|[0-9a-f]{64}):[0-9a-f]{64}$/.test(proposed) &&
+      proposed.startsWith(`${github_id}:`);
+    if (!bound && proposed.split(':')[1] === 'a1') return new Response(null, { status: 400 });
     let token: string;
-    if (typeof body.token === 'string' && /^[^:\s]+:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?$/.test(body.token)) {
-      token = body.token;
+    if (bound || (proposed.startsWith(`${github_id}:`) && /^[^:\s]+:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?$/.test(proposed))) {
+      token = proposed;
     } else {
       // 生成 token (github_id:randomHex)
       const tokenBytes = new Uint8Array(32);
@@ -1997,6 +2051,9 @@ export class UserDBDO {
   }
 
   private async handleShareConnectionConfig(serverId: number, request: Request): Promise<Response> {
+    if (this.one('SELECT value FROM system_config WHERE key=?', ADMIN_BINDING_KEY)) {
+      return new Response(null, { status: 403 }); // Standalone administrator data is retired.
+    }
     const body = await request.json<{
       user_id: number;
       share_id: string;
@@ -2194,7 +2251,7 @@ export class UserDBDO {
   // ==================== One-time-token 连接 ====================
 
   private async handleConnectServer(serverId: number, request: Request, configOnly = false): Promise<Response> {
-    const body = await request.json<{ user_id: number; ephemeralCredential?: string; routeKey?: string }>();
+    const body = await request.json<{ user_id: number; ephemeralCredential?: string; routeKey?: string; adminSessionDigest?: string }>();
 
     // Resolve the saved relation into one bounded, immutable outer-to-target chain.
     const reversed: StoredServerRow[] = [];
@@ -2276,7 +2333,11 @@ export class UserDBDO {
     }
 
     // 生成 one-time-token
-    const token = `${tokenPrefix}:${crypto.randomUUID()}`;
+    if (body.adminSessionDigest !== undefined && !/^[0-9a-f]{64}$/.test(body.adminSessionDigest)) {
+      return Response.json({ error: 'Invalid administrator connection scope' }, { status: 400 });
+    }
+    const scope = body.adminSessionDigest ? `ag1.${body.adminSessionDigest}.` : '';
+    const token = `${tokenPrefix}:${scope}${crypto.randomUUID()}`;
     const jumpHosts: SSHJumpHostConfig[] = resolved.slice(0, -1).map((node) => {
       const isPubkey = node.server.auth_method === 'publickey';
       const keyCert = isPubkey ? extractPrivateKeyAndCertificate(node.credential) : undefined;

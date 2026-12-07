@@ -108,22 +108,21 @@ export class ConnectionForm {
     this.turnstileSitekey = config.sitekey || '';
     this.cfSshCaEnabled = config.authMode === 'cf_access';
 
+    if ((config.authMode === 'password' || config.adminBoundPasswordEnabled === true) && config.passwordAuth) {
+      this.passwordAuthParams = {
+        iterations: config.passwordAuth.iterations, salt: config.passwordAuth.salt,
+      };
+    }
     // Select the final panel before creating any credential inputs or reading local history.
     if (config.authMode === 'password') {
       if (config.passwordHashInvalid || !config.passwordAuth) {
         this.renderAdminHashInvalid();
         return;
       }
-      this.passwordAuthParams = {
-        iterations: config.passwordAuth.iterations,
-        salt: config.passwordAuth.salt,
-      };
-      if (config.githubAuthRequired) {
-        this.renderAdminAuthRequired();
-        return;
-      }
-    } else if (config.authMode !== 'cf_access' && config.githubAuthRequired) {
-      this.renderGitHubAuthRequired(config.githubAuthEnabled);
+    }
+    if (config.authMode !== 'cf_access' && config.githubAuthRequired) {
+      if (this.passwordAuthParams) this.renderAdminAuthRequired(config.githubAuthEnabled);
+      else this.renderGitHubAuthRequired(config.githubAuthEnabled);
       return;
     }
 
@@ -142,11 +141,7 @@ export class ConnectionForm {
     // Access owns its external login flow; preserve the existing SSH CA form behavior.
     if (config.authMode === 'cf_access') return;
     if (this.turnstileEnabled && this.turnstileSitekey) this.renderTurnstile();
-    if (config.authMode === 'password') {
-      this.renderAdminLoginButton();
-    } else if (config.githubAuthEnabled) {
-      this.renderGitHubLoginButton();
-    }
+    this.renderLoginButtons(config.githubAuthEnabled);
     // GitHub deployments keep the existing #password-setup-only generator entry.
     if (config.authMode === 'anonymous') this.renderAdminHashGenEntry();
   }
@@ -194,17 +189,23 @@ export class ConnectionForm {
 
   // ==================== 单管理员密码登录 UI ====================
 
-  /** 密码模式下 GitHub 入口的位置整体替换为管理员登录按钮（同一挂载点） */
-  private renderAdminLoginButton(): void {
+  private renderLoginButtons(github: boolean): void {
+    if (github) this.renderGitHubLoginButton();
+    if (this.passwordAuthParams) this.renderAdminLoginButton(github);
+  }
+
+  private renderAdminLoginButton(append = false): void {
     const placeholder = document.getElementById('github-login-placeholder');
     if (!placeholder) return;
 
-    placeholder.innerHTML = `
+    if (!append) placeholder.replaceChildren();
+    else placeholder.classList.add('flex', 'flex-wrap', 'items-center', 'justify-center', 'gap-2');
+    placeholder.insertAdjacentHTML('beforeend', `
       <button type="button" id="admin-login-btn" class="github-login-btn text-[11px] font-bold tracking-[0.1em] text-muted hover:text-primary transition-all cursor-pointer flex items-center gap-1.5 bg-transparent border border-dim px-3 py-1 hover:border-[var(--accent)]">
         <span class="material-symbols-outlined" style="font-size: 14px;" aria-hidden="true">admin_panel_settings</span>
         <span data-i18n="auth.adminLogin">管理员登录</span>
       </button>
-    `;
+    `);
     translateDocument(placeholder);
 
     document.getElementById('admin-login-btn')?.addEventListener('click', () => {
@@ -213,7 +214,7 @@ export class ConnectionForm {
   }
 
   /** REQUIRE_AUTH=true 且密码模式：强制登录面板（文案替换为管理员语义） */
-  private renderAdminAuthRequired(): void {
+  private renderAdminAuthRequired(github: boolean): void {
     const container = document.getElementById('connection-form-container');
     if (!container) return;
 
@@ -222,13 +223,13 @@ export class ConnectionForm {
         <span class="material-symbols-outlined text-[var(--accent)]" style="font-size: 42px;" aria-hidden="true">lock</span>
         <div class="space-y-2">
           <h2 class="text-sm font-bold tracking-[0.1em] text-on-surface" data-i18n="auth.adminRequired">此 CloudSSH 实例需要管理员登录</h2>
-          <p class="mx-auto max-w-md text-xs leading-6 text-muted" data-i18n="auth.adminRequiredHint">请使用管理员密码登录后使用 SSH 和账号功能。</p>
+          <p class="mx-auto max-w-md text-xs leading-6 text-muted" data-i18n="${github ? 'auth.adminBinding.dualLogin' : 'auth.adminRequiredHint'}"></p>
         </div>
         <span id="github-login-placeholder"></span>
       </div>
     `;
     translateDocument(container);
-    this.renderAdminLoginButton();
+    this.renderLoginButtons(github);
   }
 
   /** 坏哈希 fail closed 错误面板（后端同样拒绝登录，前端同步呈现原因） */

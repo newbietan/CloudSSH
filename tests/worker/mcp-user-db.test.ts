@@ -2,7 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../src/types';
 import { UserDBDO } from '../../src/worker/user-db';
-import worker from '../../src/worker/index';
+import app from '../../src/worker/index';
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+const worker = withUnboundAdmin(app);
 import type { McpActivity } from '../../src/mcp-schema';
 
 function fixture(env: Partial<Env> = {}) {

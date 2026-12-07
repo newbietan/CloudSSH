@@ -266,7 +266,7 @@ Store sensitive credentials under **Settings → Variables and Secrets → Secre
 
 #### Authentication & Verification Options
 
-Mode priority when multiple settings coexist: **`ADMIN_PASSWORD_HASH` (Password) > `CF_ACCESS` / Native Access > `GitHub OAuth` > Anonymous**.
+Without an administrator GitHub link, mode priority is: **`ADMIN_PASSWORD_HASH` (Password) > `CF_ACCESS` / Native Access > `GitHub OAuth` > Anonymous**.
 
 ##### Optional: Enable Cloudflare Zero Trust Access Login
 
@@ -274,13 +274,19 @@ Mode priority when multiple settings coexist: **`ADMIN_PASSWORD_HASH` (Password)
 2. Allow trusted emails or domains. CloudSSH reads verified identity from `ctx.access.getIdentity()` and isolates accounts by email; Sign Out redirects to `/cdn-cgi/access/logout`.
 3. Existing working Worker-panel deployments need no migration; if pages load while SSH returns 403, verify the effective policy, WebSocket hostname/path, and Origin (`CF_ACCESS=true` enforces mode gating without creating an edge policy).
 
-##### Optional: Enable Single-Admin Password Sign-In (Alternative to GitHub OAuth)
+##### Optional: Enable Single-Admin Password Sign-In
 
 Admits one local administrator account with browser-side PBKDF2 stretching (passwords never leave the browser):
 
 1. Open **Admin password sign-in setup** in the auth footer (or `https://your-domain/#password-setup` if GitHub login is already configured), enter a ≥10-character password, and copy the generated hash.
 2. Add `ADMIN_PASSWORD_HASH` as a **Secret** in Worker settings and save.
-3. Reload and sign in with **Admin Login**. Replacing the hash rotates the password and invalidates prior sessions; deleting it returns to the next available mode without merging data.
+3. Reload and sign in with **Admin Login**. Without a link, removing the hash returns to the next available mode. With a link, it only disables password sign-in; it does not restore the standalone account. Always generate a fresh hash when rotating or re-enabling the password so old sessions cannot become valid again.
+
+**Optional: link or switch GitHub accounts.** Configure the OAuth App below using the same HTTPS origin and `/api/auth/callback`. Sign in as administrator, open **Administrator GitHub account**, re-enter the password, and review the authorized GitHub account before confirming. No additional variables or manual numeric ID are required.
+
+- **The first link is irreversible.** It removes the standalone local administrator and its saved in-app data. Nothing is transferred or combined. Both sign-in methods then use the linked GitHub account's existing data. Only that GitHub account can use this single-admin entry; the GitHub allowlist still applies.
+- **Switching only changes the login mapping.** Both GitHub accounts retain their own data. Sign in again after switching; previous browser sessions and pending connection tickets are no longer valid. This does not promise to disconnect already-established terminals or erase independently retained audit records.
+- Linking or switching requires GitHub to be online. Once linked, password sign-in does not contact GitHub. Do not combine this flow with Cloudflare Access.
 
 ##### Optional: Configure Turnstile Human Verification
 

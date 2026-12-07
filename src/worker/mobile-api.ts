@@ -1,5 +1,6 @@
 import type { Env } from '../types';
 import { getAuthenticatedUser, userDbRouteKey } from './auth';
+import { currentAdminBinding } from './admin-binding-state';
 import {
   decodeMobileBase64, isMobileDeviceName, isMobilePublicKey, mobileBase64url, mobileHash, newMobileSecret,
 } from './mobile-auth-proof';
@@ -29,7 +30,9 @@ function authority(env: Env, input: MobileAuthorityCall) {
 async function mobileEnvironment(request: Request, url: URL, env: Env): Promise<MobileEnvironment | null> {
   const mode = mobilePairingMode(request, url, env);
   if (!mode) return null;
-  return { origin: url.origin, mode: mode === 'password' ? `password:${await mobileHash(env.ADMIN_PASSWORD_HASH!.trim())}` : mode };
+  const binding = mode === 'github' ? currentAdminBinding(request) : null;
+  return { origin: url.origin, mode: mode === 'password' ? `password:${await mobileHash(env.ADMIN_PASSWORD_HASH!.trim())}` : mode,
+    ...(binding ? { boundRoute: String(binding.githubId), bindingRevision: binding.revision } : {}) };
 }
 
 function token(value: unknown): value is string { return decodeMobileBase64(value, 32) !== null; }

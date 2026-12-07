@@ -78,7 +78,7 @@ function fixture(initial: Partial<Env>) {
     if (!share) { share = new SSHShareDO(state(), env); shareRecords.set(name, share); }
     return wrap(share);
   } } as never;
-  env.USER_DB = { idFromName: (name: string) => name, get: (name: string) => {
+  const userDb = (name: string) => {
     let db = owners.get(name);
     if (!db) {
       const account = state();
@@ -94,7 +94,8 @@ function fixture(initial: Partial<Env>) {
       }
       return stub.fetch(address, init);
     } };
-  } } as never;
+  };
+  env.USER_DB = { idFromName: (name: string) => name, get: userDb, getByName: userDb } as never;
   const hit = (path: string, init?: RequestInit, root = origin) => worker.fetch(new Request(root + path, init), env, undefined, assets);
   const post = (path: string, body: unknown, headers: Record<string, string> = {}) => hit(path, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),

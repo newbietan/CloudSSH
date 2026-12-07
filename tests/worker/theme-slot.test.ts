@@ -15,9 +15,11 @@ import type { Env, UserInfo } from '../../src/types';
 // 停留在 __custom__ 时触发，且回归内置会同步清除本地缓存与云端槽。
 // =====================================================================
 
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+
 async function loadWorker() {
   const mod = await import('../../src/worker/index');
-  return mod.default;
+  return withUnboundAdmin(mod.default);
 }
 
 interface ThemeStubOptions {

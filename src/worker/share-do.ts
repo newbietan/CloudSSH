@@ -35,6 +35,15 @@ interface ShareStateRow {
   audit_retention_days: number | null;
 }
 
+interface ShareAdminScope { adminOwner?: string; adminRevision?: string }
+function allowsShareAdminScope(row: ShareStateRow, scope: ShareAdminScope): boolean {
+  if (scope.adminOwner === undefined && scope.adminRevision === undefined) return true;
+  return scope.adminOwner === row.owner_github_id && /^[a-f0-9]{32}$/.test(scope.adminRevision ?? '');
+}
+function shareTicketHash(ticket: string, scope: ShareAdminScope): Promise<string> {
+  return sha256Base64Url(scope.adminRevision ? `admin-share-v1\n${scope.adminRevision}\n${ticket}` : ticket);
+}
+
 interface ShareInitBody {
   shareId: string;
   tokenHash: string;
@@ -148,11 +157,11 @@ export class SSHShareDO {
         return this.initialize(await request.json<ShareInitBody>());
       }
       if (url.pathname === '/internal/claim' && request.method === 'POST') {
-        return this.claim(await request.json<{ token?: string; devicePubKey?: string }>());
+        return this.claim(await request.json<{ token?: string; devicePubKey?: string } & ShareAdminScope>());
       }
       if (url.pathname === '/internal/connect/consume' && request.method === 'POST') {
         return this.consumeConnection(
-          await request.json<{ ticket?: string; sessionName?: string }>()
+          await request.json<{ ticket?: string; sessionName?: string } & ShareAdminScope>()
         );
       }
       if (url.pathname === '/internal/audit/event' && request.method === 'POST') {
@@ -260,9 +269,9 @@ export class SSHShareDO {
     return Response.json({ success: true });
   }
 
-  private async claim(body: { token?: string; devicePubKey?: string }): Promise<Response> {
+  private async claim(body: { token?: string; devicePubKey?: string } & ShareAdminScope): Promise<Response> {
     const share = this.getShare();
-    if (!share || typeof body.token !== 'string') return jsonError('Invalid share link', 404);
+    if (!share || typeof body.token !== 'string' || !allowsShareAdminScope(share, body)) return jsonError('Invalid share link', 404);
     if ((await sha256Base64Url(body.token)) !== share.token_hash)
       return jsonError('Invalid share link', 404);
     // 设备绑定公钥（可选）：格式为 SPKI DER 的 base64url 编码，仅接受合理的长度范围。
@@ -280,7 +289,7 @@ export class SSHShareDO {
     }
 
     const ticket = randomToken();
-    const ticketHash = await sha256Base64Url(ticket);
+    const ticketHash = await shareTicketHash(ticket, body);
     const sessionExpiresAt = now + share.max_session_seconds * 1000;
     this.db.exec(
       `UPDATE share_state SET status = 'claimed', claimed_at = ?, session_expires_at = ?,
@@ -308,9 +317,9 @@ export class SSHShareDO {
   private async consumeConnection(body: {
     ticket?: string;
     sessionName?: string;
-  }): Promise<Response> {
+  } & ShareAdminScope): Promise<Response> {
     const share = this.getShare();
-    if (!share || typeof body.ticket !== 'string' || typeof body.sessionName !== 'string') {
+    if (!share || typeof body.ticket !== 'string' || typeof body.sessionName !== 'string' || !allowsShareAdminScope(share, body)) {
       return jsonError('Invalid connection ticket', 400);
     }
     const now = Date.now();
@@ -321,7 +330,7 @@ export class SSHShareDO {
       await this.revoke('expired');
       return jsonError('Connection ticket expired', 410);
     }
-    if ((await sha256Base64Url(body.ticket)) !== share.ticket_hash) {
+    if ((await shareTicketHash(body.ticket, body)) !== share.ticket_hash) {
       return jsonError('Invalid connection ticket', 403);
     }
 

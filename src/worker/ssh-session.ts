@@ -3384,6 +3384,17 @@ export class SSHSession {
   }
 
   /** 分享会话策略（非分享会话返回 null）；供 DO 层在恢复时做过期与绑定校验。 */
+  public allowsAdminAttachment(scope: string | null): boolean {
+    const [account, digest] = scope?.split(':') ?? [];
+    if (this.config.sessionPolicy?.source === 'share') {
+      return !scope || account === String(this.config.githubId);
+    }
+    if (this.config.adminSessionDigest) {
+      return account === String(this.config.githubId) && digest === this.config.adminSessionDigest;
+    }
+    return !scope || !this.config.userId; // Anonymous SSH remains independent from account binding.
+  }
+
   public getSessionPolicy(): SSHSessionPolicy | null {
     return this.config.sessionPolicy ?? null;
   }

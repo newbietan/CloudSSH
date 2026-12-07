@@ -1,5 +1,6 @@
 import { isRdpId, readRdpJson } from '../rdp-schema';
 import type { Env } from '../types';
+import { bindingAllows, bindingDigest, currentAdminBinding } from './admin-binding-state';
 import {
   hasVerifiedAccessContext,
   isConnectTokenRouteAllowed,
@@ -140,8 +141,10 @@ async function authority(
   if (!ns) return null;
   const mode = resolveAuthMode(env, request);
   // Password rotation invalidates pending enrollment, but does not change installed device identity.
-  const epoch =
-    payload.startsWith('e3.') && mode === 'password'
+  const binding = mode === 'github' ? currentAdminBinding(request) : null;
+  const epoch = binding && payload.startsWith('e3.')
+    ? await bindingDigest(`${binding.revision}\n${env.ADMIN_PASSWORD_HASH?.trim() ?? ''}`)
+    : payload.startsWith('e3.') && mode === 'password'
       ? bytesToHex(
           await crypto.subtle.digest('SHA-256', encoder.encode(env.ADMIN_PASSWORD_HASH ?? ''))
         )
@@ -209,7 +212,7 @@ export async function verifyDeviceScope(env: Env, req: Request, kind: 'e3' | 'd2
     mode === 'anonymous' ||
     !/^(?:cf-[a-f0-9]{32}|-1|[1-9]\d{0,15})$/.test(route) ||
     !isConnectTokenRouteAllowed(mode, route) ||
-    (mode === 'github' && !isSshIdentityAllowed(env, route)) ||
+    (mode === 'github' && (!isSshIdentityAllowed(env, route) || !bindingAllows(req, route))) ||
     ((mode === 'cf_access' || env.CF_ACCESS === 'true') && !hasVerifiedAccessContext(req)) ||
     !/^[1-9]\d{0,14}$/.test(rawUid) ||
     !isRdpId(profile) ||

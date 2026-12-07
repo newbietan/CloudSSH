@@ -1,4 +1,5 @@
 import { mcpHash, mcpTokenRoute, type McpPrincipal } from '../mcp-schema';
+import { bindingAllows } from './admin-binding-state';
 import type { Env } from '../types';
 import {
   hasVerifiedAccessContext,
@@ -73,7 +74,7 @@ export async function authenticateMcp(request: Request, env: Env) {
       ? routeKey !== '-1'
       : modeTag === 'cf_access'
         ? !routeKey.startsWith('cf-')
-        : !/^[1-9]\d*$/.test(routeKey) || !isSshIdentityAllowed(env, routeKey)
+        : !/^[1-9]\d*$/.test(routeKey) || !isSshIdentityAllowed(env, routeKey) || !bindingAllows(request, routeKey)
   )
     return denied(env, 'account_mode_mismatch');
   const response = await mcpDatabase(env, routeKey, { action: 'authorize', token, modeTag });

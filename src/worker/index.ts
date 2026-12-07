@@ -29,7 +29,11 @@ import {
   verifyTurnstile,
   userDbRouteKey,
   connectTokenRouteKey,
+  parseCookies,
+  hasNativeAccessContext,
 } from './auth';
+import { bindingAllows, bindingDigest, currentAdminBinding, loadAdminBinding } from './admin-binding-state';
+import { ADMIN_BINDING_ROUTE, canBindAdminGitHub, handleAdminBinding, handleAdminBindingCallback, isAdminBindingCallback } from './admin-binding';
 import { createHtmlResponse } from './html-cache';
 import { handleVersionCheck } from './version-check';
 import { handleCloudflareSshCaSign } from './cf-ssh-ca';
@@ -201,6 +205,12 @@ export default {
         }
       }
 
+      const publicMetadata = ['/api/health', '/api/version', '/api/verify'].includes(url.pathname);
+      if (!publicMetadata && (url.pathname.startsWith('/api/') || url.pathname === '/mcp' || isRdpRoute(url.pathname) ||
+          (rdpAssets && url.pathname === '/')) &&
+          (env.ADMIN_PASSWORD_HASH?.trim() || (!hasNativeAccessContext(request) && env.CF_ACCESS !== 'true'))) {
+        await loadAdminBinding(request, env);
+      }
       if (isMobileApiPath(url.pathname)) return await handleMobileAPI(request, url, env);
       if (isRdpRoute(url.pathname)) return await handleRdp(request, url, env, rdpAssets, ctx);
       if (url.pathname === '/__rdp-preview' || url.pathname.startsWith('/__rdp-preview/')) {
@@ -221,7 +231,13 @@ export default {
       }
 
       if (url.pathname === '/api/auth/callback') {
-        return handleGitHubCallback(request, env);
+        return isAdminBindingCallback(url)
+          ? await handleAdminBindingCallback(request, env)
+          : await handleGitHubCallback(request, env);
+      }
+
+      if (url.pathname === ADMIN_BINDING_ROUTE || url.pathname.startsWith(`${ADMIN_BINDING_ROUTE}/`)) {
+        return await handleAdminBinding(request, env);
       }
 
       if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
@@ -231,7 +247,7 @@ export default {
       // ==================== 单管理员密码登录 ====================
 
       if (url.pathname === '/api/auth/password/login' && request.method === 'POST') {
-        return handlePasswordLogin(request, env);
+        return await handlePasswordLogin(request, env);
       }
 
       if (url.pathname === '/api/auth/me') {
@@ -410,11 +426,12 @@ export default {
       if (url.pathname === '/api/config') {
         const authMode = resolveAuthMode(env, request);
         const cfAccessEmail = getCFAccessEmail(request);
+        const bound = !!currentAdminBinding(request) && authMode === 'github';
         return Response.json({
           turnstileEnabled: !!env.TURNSTILE_SECRET,
           sitekey: env.TURNSTILE_SITEKEY || '',
           // 密码模式/CF Access 模式下 GitHub 入口被禁用
-          githubAuthEnabled: authMode === 'github',
+          githubAuthEnabled: authMode === 'github' && !!(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET),
           // 保留现有 /api/config 字段名以兼容已加载的前端。
           githubAuthRequired: isAuthRequired(env) || authMode === 'cf_access',
           sshSharingEnabled: true,
@@ -425,7 +442,9 @@ export default {
           authMode,
           cfAccessEmail,
           // 浏览器预拉伸公开参数（盐非机密）；坏哈希时为 null
-          passwordAuth: authMode === 'password' ? getPasswordAuthParams(env) : null,
+          passwordAuth: authMode === 'password' || bound ? getPasswordAuthParams(env) : null,
+          ...(bound && getPasswordAuthParams(env) ? { adminBoundPasswordEnabled: true } : {}),
+          ...(canBindAdminGitHub(request, env) ? { adminGitHubBindingEnabled: true } : {}),
           passwordHashInvalid:
             authMode === 'password' && parseAdminPasswordHash(env.ADMIN_PASSWORD_HASH) === 'invalid',
         });
@@ -704,6 +723,8 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
           user_id: user.id,
           ephemeralCredential,
           routeKey: await userDbRouteKey(user),
+          ...(currentAdminBinding(request) && resolveAuthMode(env, request) !== 'cf_access'
+            ? { adminSessionDigest: await bindingDigest(parseCookies(request).session) } : {}),
         }),
       })
     );
@@ -1330,6 +1351,7 @@ async function handleResumeSSHConnection(
   headers.delete('x-ssh-config');
   headers.delete('x-share-device-key');
   headers.delete('x-ssh-share-resume-only');
+  await setAdminAttachmentScope(request, env, headers);
   if (shareResumeOnly) headers.set('x-ssh-share-resume-only', 'true');
 
   return stub.fetch(new Request(doUrl.toString(), { headers }));
@@ -1365,7 +1387,7 @@ async function handleShareClaim(request: Request, url: URL, env: Env): Promise<R
     new Request('http://internal/internal/claim', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: body.token, devicePubKey: body.devicePubKey }),
+      body: JSON.stringify({ token: body.token, devicePubKey: body.devicePubKey, ...adminShareScope(request, env) }),
     })
   );
   if (!claimResponse.ok) return claimResponse;
@@ -1423,6 +1445,11 @@ async function handleShareOwnerRoute(request: Request, url: URL, env: Env): Prom
   return new Response('Method Not Allowed', { status: 405 });
 }
 
+function adminShareScope(request: Request, env: Env) {
+  const binding = resolveAuthMode(env, request) === 'cf_access' ? null : currentAdminBinding(request);
+  return binding ? { adminOwner: String(binding.githubId), adminRevision: binding.revision } : {};
+}
+
 async function handleShareSSHConnection(
   request: Request,
   env: Env,
@@ -1445,7 +1472,7 @@ async function handleShareSSHConnection(
     new Request('http://internal/internal/connect/consume', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ticket, sessionName }),
+      body: JSON.stringify({ ticket, sessionName, ...adminShareScope(request, env) }),
     })
   );
   if (!configResponse.ok) return configResponse;
@@ -1457,8 +1484,9 @@ async function handleShareSSHConnection(
   if (!config.sessionPolicy || config.sessionPolicy.shareRef !== shareRef) {
     return Response.json({ error: 'Invalid share session policy' }, { status: 500 });
   }
-  // 本地管理员（密码模式）拥有的分享不受 GitHub 白名单约束
-  if (!isSshIdentityAllowed(env, config.githubId)) {
+  // 本地管理员（密码模式）拥有的分享不受 GitHub 白名单约束。
+  if (!isSshIdentityAllowed(env, config.githubId) ||
+      (resolveAuthMode(env, request) !== 'cf_access' && !bindingAllows(request, config.githubId))) {
     return Response.json({ error: 'Share owner is no longer allowed' }, { status: 403 });
   }
 
@@ -1507,7 +1535,8 @@ async function handleTokenSSHConnection(
   }
 
   const authMode = resolveAuthMode(env, request);
-  const loginRequired = isAuthRequired(env) || authMode === 'cf_access';
+  const bound = !!currentAdminBinding(request) && authMode !== 'cf_access';
+  const loginRequired = isAuthRequired(env) || authMode === 'cf_access' || bound;
   const authenticatedUser = loginRequired ? await getAuthenticatedUser(request, env) : null;
   if (loginRequired && !authenticatedUser) {
     return Response.json({ error: 'Authentication required' }, { status: 401 });
@@ -1517,6 +1546,11 @@ async function handleTokenSSHConnection(
   const routeKey = connectTokenRouteKey(token);
   if (!routeKey) {
     return Response.json({ error: 'Invalid token format' }, { status: 400 });
+  }
+  const boundTicket = token.slice(routeKey.length + 1).startsWith('ag1.');
+  if (boundTicket !== bound || (bound && (!bindingAllows(request, routeKey) ||
+      !token.startsWith(`${routeKey}:ag1.${await bindingDigest(parseCookies(request).session)}.`)))) {
+    return Response.json({ error: 'Connection ticket no longer belongs to this login' }, { status: 403 });
   }
   if (!isConnectTokenRouteAllowed(authMode, routeKey)) {
     return Response.json({ error: 'Connection token was issued under a different auth mode' }, { status: 403 });
@@ -1540,7 +1574,7 @@ async function handleTokenSSHConnection(
 
   const config = await tokenRes.json<SSHConnectionConfig>();
   // 本地管理员与 Access 哨兵不适用 GitHub 白名单；GitHub 用户照常校验
-  if (!isSshIdentityAllowed(env, config.githubId)) {
+  if (!isSshIdentityAllowed(env, config.githubId) || (bound && !bindingAllows(request, config.githubId))) {
     return Response.json({ error: 'GitHub account is not allowed' }, { status: 403 });
   }
   if (authenticatedUser && String(authenticatedUser.github_id) !== String(config.githubId)) {
@@ -1567,6 +1601,7 @@ async function handleTokenSSHConnection(
 
   const headers = new Headers(request.headers);
   headers.set('x-cloudflare-colo', (request as any).cf?.colo || 'UNKNOWN');
+  if (bound) config.adminSessionDigest = await bindingDigest(parseCookies(request).session);
   headers.set('x-ssh-config', encodeURIComponent(JSON.stringify(config)));
   headers.delete('x-share-device-key');
 
@@ -1600,5 +1635,15 @@ async function handleSFTPAttachConnection(request: Request, env: Env): Promise<R
   const headers = new Headers(request.headers);
   headers.delete('x-share-device-key');
   headers.delete('x-ssh-config');
+  await setAdminAttachmentScope(request, env, headers);
   return stub.fetch(new Request(request, { headers }));
+}
+
+async function setAdminAttachmentScope(request: Request, env: Env, headers: Headers): Promise<void> {
+  headers.delete('x-ssh-admin-binding');
+  const binding = currentAdminBinding(request);
+  if (!binding || resolveAuthMode(env, request) === 'cf_access') return;
+  const authorized = await getAuthenticatedUser(request, env);
+  const digest = authorized ? await bindingDigest(parseCookies(request).session) : '';
+  headers.set('x-ssh-admin-binding', `${binding.githubId}:${digest}`);
 }

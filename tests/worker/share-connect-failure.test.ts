@@ -41,9 +41,9 @@ async function fixture(configFetch: () => Promise<Response>, auditFails = false)
     SSH_SESSION: { get: () => ({ fetch: async () => Response.json({}) }), idFromName: (name: string) => name },
   };
   const instance = new SSHShareDO(state as unknown as DurableObjectState, env as never);
-  const consume = () => instance.fetch(new Request('http://internal/internal/connect/consume', {
+  const consume = (scope?: object) => instance.fetch(new Request('http://internal/internal/connect/consume', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ticket, sessionName: 'session-1' }),
+    body: JSON.stringify({ ticket, sessionName: 'session-1', ...scope }),
   }));
   const config = () => ({ host: 'ssh.example.com', port: 22, username: 'alice', password: 'DO_NOT_LEAK',
     sessionPolicy: { source: 'share', shareId: share.share_id, shareRef: share.token_hash,
@@ -105,6 +105,21 @@ describe('consumed one-time shares converge on connection failure', () => {
     expect(await response.text()).not.toContain('DO_NOT_LEAK');
     expect(f.share.status).toBe('revoked');
     expect(f.updates.some(update => update.status === 'active')).toBe(false);
+  });
+
+  it('cannot consume a waiting share ticket as a different administrator binding generation', async () => {
+    let config: () => unknown;
+    const f = await fixture(async () => Response.json(config()));
+    config = f.config;
+    const revision = 'a'.repeat(32);
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256',
+      new TextEncoder().encode(`admin-share-v1\n${revision}\n${ticket}`)));
+    f.share.ticket_hash = btoa(String.fromCharCode(...digest)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    expect((await f.consume({ adminOwner: '456', adminRevision: revision })).ok).toBe(false);
+    expect((await f.consume({ adminOwner: '123', adminRevision: 'b'.repeat(32) })).ok).toBe(false);
+    expect((await f.consume()).ok).toBe(false);
+    expect(f.share.status).toBe('claimed');
+    expect((await f.consume({ adminOwner: '123', adminRevision: revision })).status).toBe(200);
   });
 
   it('valid setup delivers config once and remains active', async () => {

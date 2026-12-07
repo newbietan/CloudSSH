@@ -131,7 +131,7 @@ export class RdpPeerRooms {
     }
     return response;
   }
-  browser(user: number, binding: string, idleMs: number, origin: string): Response {
+  browser(user: number, binding: string, idleMs: number, origin: string, authorize?: () => Promise<boolean>): Response {
     if (this.pending >= 4) return deny(429);
     const { ws, response } = pair();
     let r: Room | undefined,
@@ -171,6 +171,7 @@ export class RdpPeerRooms {
         const m = this.message(data);
         if (!claimed && m.type === 'ticket' && digestHex(m.ticket)) {
           claimed = true;
+          if (authorize && (!(await authorize()) || finished)) return stop('ticket_rejected');
           const result = await this.hooks.claim(user, m.ticket, binding, origin);
           if (!result) return stop('ticket_rejected');
           const concurrent = this.rooms.has(result.profile);

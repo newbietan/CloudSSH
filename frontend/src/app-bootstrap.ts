@@ -13,6 +13,8 @@ export interface AppConfig {
   cfAccessEmail?: string | null;
   passwordAuth?: { kdf: string; iterations: number; salt: string } | null;
   passwordHashInvalid?: boolean;
+  adminGitHubBindingEnabled?: boolean;
+  adminBoundPasswordEnabled?: boolean;
 }
 
 export interface InitialUser {

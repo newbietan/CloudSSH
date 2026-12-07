@@ -57,6 +57,8 @@ export interface SSHConnectionConfig {
   knownHostIdentity?: string;
   userId?: string;
   githubId?: string;
+  /** Worker-only scope for saved SSH sessions opened through a bound administrator login. */
+  adminSessionDigest?: string;
   /**
    * UserDBDO 路由键。GitHub / 管理员与 githubId 相同；
    * Access 用户是邮箱路由键，不能用哨兵 githubId `-2`。

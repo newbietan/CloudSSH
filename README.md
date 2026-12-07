@@ -266,7 +266,7 @@ Fork 仓库可使用内置的 `Sync upstream` 工作流同步官方 `main` 分�
 
 #### 登录与安全验证配置（按需任选）
 
-多模式同时配置时的生效优先级：**`ADMIN_PASSWORD_HASH`（单管理员密码） > `CF_ACCESS` / 原生身份（Cloudflare Access） > `GitHub OAuth` > 匿名模式**。
+未绑定管理员 GitHub 账户时，多模式同时配置的优先级：**`ADMIN_PASSWORD_HASH`（单管理员密码） > `CF_ACCESS` / 原生身份（Cloudflare Access） > `GitHub OAuth` > 匿名模式**。
 
 ##### 可选：启用 Cloudflare Zero Trust Access 登录
 
@@ -276,13 +276,19 @@ Fork 仓库可使用内置的 `Sync upstream` 工作流同步官方 `main` 分�
 2. 添加允许访问的邮箱或团队域名规则。CloudSSH 直接从运行时 `ctx.access.getIdentity()` 读取已验证身份并按邮箱隔离数据，退出时跳转 `/cdn-cgi/access/logout`。
 3. 如已通过 Worker 面板可用且 WebSocket 正常则无须迁移；若页面可打开但 SSH 返回 403，请排查生效策略、WebSocket 域名/路径与 Origin（`CF_ACCESS=true` 仅做模式门控，不能替代边缘 Access 策略）。
 
-##### 可选：启用单管理员密码登录（替代 GitHub OAuth）
+##### 可选：启用单管理员密码登录
 
 适合个人私有实例，全站仅一个本地管理员账户，密码预拉伸全程在浏览器内完成：
 
 1. **生成哈希**：打开站点认证页底部的「**管理员密码登录设置**」（若已配 GitHub 登录则访问 `https://你的域名/#password-setup`），输入 ≥10 位密码生成并复制哈希串。
 2. **保存为 Secret**：在 Worker 设置中添加 **Secret** `ADMIN_PASSWORD_HASH`，填入生成的哈希并保存。
-3. **登录与轮换**：刷新后即可使用「管理员登录」；轮换密码只需重新生成并覆盖变量，旧会话立即失效（删除变量则退回 Access / GitHub / 匿名，不合并不同账户数据）。
+3. **登录与轮换**：刷新后使用「管理员登录」。未绑定时保留独立本地管理员，删除变量恢复原先可用的其他模式；绑定后删除变量只停用密码入口，不恢复本地管理员。每次轮换或重新启用请生成新哈希，避免复用旧哈希导致旧密码会话重新有效。
+
+**可选：绑定或换绑 GitHub**。先配置下文的 OAuth App（使用同一个 HTTPS 域名与 `/api/auth/callback`），再用管理员密码进入用户空间的「管理员 GitHub 账户」。无需手填数字 ID 或添加额外变量。重新验证密码、在 GitHub 授权、核对将绑定的账号后，再明确确认。
+
+- **首次绑定不可撤销**：删除独立本地管理员及其站内数据，不迁移、不合并。绑定后，管理员密码和该 GitHub 账户登录同一用户，使用该账户原有数据；仅该 GitHub 账户可以通过这套单管理员入口登录。若配置了 GitHub 白名单，绑定目标仍须在其中。
+- **换绑只改登录映射**：旧、新 GitHub 账户的数据都留在各自账户；换绑后重新登录，旧网页会话和绑定前的待用连接票据不再可用。不承诺强制中断已建立的终端或清除独立审计保留记录。
+- 首次绑定和换绑需要 GitHub 在线；绑定完成后，密码登录不请求 GitHub。此流程不与 Cloudflare Access 混用。
 
 ##### 可选：配置 Turnstile 人机验证
 
