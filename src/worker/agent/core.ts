@@ -1,6 +1,9 @@
 // Agent orchestration inside SSHSessionDO. Responses is the only LLM protocol.
 import { normalizeResponseDiagnostics } from '../../agent-response-diagnostics';
-import { emptyAgentSessionState, MAX_AGENT_RECOVERY_TEXT_CHARS, type AgentSessionState } from '../../agent-session-state';
+import {
+  boundAgentUtf8, emptyAgentSessionState, MAX_AGENT_RECOVERY_TEXT_CHARS,
+  MAX_AGENT_RESUME_CLIENT_BYTES, type AgentSessionState,
+} from '../../agent-session-state';
 import { resolveModelBudget } from '../../ai-model-policy';
 import type { UnifiedServerMemory } from '../../server-memory-schema';
 import { AgentContext, boundedText, observation } from './context';
@@ -83,7 +86,7 @@ export class AgentCore {
 
   getSessionState(): AgentSessionState { return { ...this.recovery }; }
 
-  async handleAgentStart(userId: string, message: string, locale: AgentLocale = 'zh-CN', timezone?: string, userIndex?: number, requestId?: string): Promise<void> {
+  async handleAgentStart(userId: string, message: string, locale: AgentLocale = 'zh-CN', timezone?: string, userIndex?: number, requestId?: string, resumeContext?: string): Promise<void> {
     const previous = this.activeRun;
     this.agentAbort('superseded');
     const id = ++this.runId;
@@ -91,7 +94,7 @@ export class AgentCore {
     const controller = new AbortController();
     this.abortController = controller;
     // Drain old exec/confirmation cleanup before a replacement task can open another SSH exec channel.
-    const run = this.startRun(id, previous, userId, message, locale, timezone || 'UTC', controller, userIndex, requestId);
+    const run = this.startRun(id, previous, userId, message, locale, timezone || 'UTC', controller, userIndex, requestId, resumeContext);
     this.activeRun = run;
     try { await run; } finally { if (this.activeRun === run) this.activeRun = null; }
   }
@@ -185,7 +188,7 @@ export class AgentCore {
   }
 
   private async startRun(id: number, previous: Promise<void> | null, userId: string, message: string,
-    locale: AgentLocale, timezone: string, controller: AbortController, userIndex?: number, requestId?: string): Promise<void> {
+    locale: AgentLocale, timezone: string, controller: AbortController, userIndex?: number, requestId?: string, resumeContext?: string): Promise<void> {
     if (previous) await previous.catch(() => {});
     if (id !== this.runId) return;
     this.requestId = requestId;
@@ -203,6 +206,12 @@ export class AgentCore {
     try {
       signal.throwIfAborted();
       if (typeof message !== 'string' || !message.trim() || message.length > 16_000) throw new ResponsesError('responses_input');
+      if (userIndex == null && typeof resumeContext === 'string' && resumeContext.trim()) {
+        const boundedBody = boundAgentUtf8(resumeContext.trim(), MAX_AGENT_RESUME_CLIENT_BYTES);
+        context.seedSummary(
+          `Previous SSH session transcript before disconnect/reconnect. The earlier SSH connection ended and a new session/shell was opened: any running command may have terminated or partially completed, and working directory or shell environment state was reset. Inspect current remote state before repeating side-effecting actions.\n\n${boundedBody}`
+        );
+      }
       context.beginTurn(message, userIndex);
       aiConfig = await abortable(this.fetchAIConfig(userId), signal);
       signal.throwIfAborted();

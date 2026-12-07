@@ -800,7 +800,12 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'agent.stopping': 'Stopping task. Waiting for server cleanup…',
   'agent.busySync': 'The original task is still running. The new request was not executed; restoring task state.',
   'agent.recoveryTruncated': 'The reply grew while disconnected. Only its most recent part was restored.',
-  'agent.previousSessionEnded': 'A new SSH session was opened. The original Agent task cannot continue here.',
+  'agent.previousSessionEnded':
+    'A new SSH session was opened. The previous run was interrupted, and conversation context has been preserved.',
+  'agent.reconnectedInterruptedNotice':
+    'SSH reconnected with a new session. Conversation context and interrupted state have been preserved—send a message or click below to continue.',
+  'agent.reconnectedContextNotice':
+    'SSH reconnected with a new session. Previous conversation context has been preserved.',
   'agent.thinking': 'Thinking…',
   'agent.welcome': 'Hello! I can help diagnose server issues and perform operations tasks.',
   'agent.notConfigured': 'Configure an AI model first.',

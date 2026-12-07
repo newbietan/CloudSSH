@@ -751,7 +751,10 @@ export const zhCN = {
   'agent.stopping': '正在停止任务，等待服务端清理完成…',
   'agent.busySync': '原任务仍在执行，新请求未执行；正在恢复任务状态。',
   'agent.recoveryTruncated': '断线期间回复较长，仅恢复最近部分内容。',
-  'agent.previousSessionEnded': '已建立新的 SSH 会话，原 Agent 任务无法在此继续。',
+  'agent.previousSessionEnded': '已建立新的 SSH 会话，原运行已中止，历史对话上下文已保留。',
+  'agent.reconnectedInterruptedNotice':
+    'SSH 连接已重连（新会话），以上对话与中断状态已保留，可继续提问或点击下方按钮继续任务。',
+  'agent.reconnectedContextNotice': 'SSH 连接已重连（新会话），以上对话上下文已保留。',
   'agent.thinking': '正在思考…',
   'agent.welcome': '你好！我可以帮助你诊断服务器问题和执行运维任务。',
   'agent.notConfigured': '请先配置 AI 模型。',

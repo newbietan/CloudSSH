@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { MAX_AGENT_RESUME_CONTEXT_BYTES } from '../../../src/agent-session-state';
 import { prepareContextCheckpoint } from '../../../src/worker/agent/checkpoint';
 import { AgentContext } from '../../../src/worker/agent/context';
 import { MAX_CONTEXT_BYTES, bytes } from '../../../src/worker/agent/context-limits';
@@ -99,5 +100,26 @@ describe('Conversation context', () => {
     const context = new AgentContext(); const key = 'TOKEN-' + 'A'.repeat(1500);
     context.beginTurn('Use this key: ' + key); accept(context, response('saved', 'I will use it.'));
     expect(context.formatItemsForCompaction()).toContain(key);
+  });
+
+  it('seeds context summary only when fresh, bounds UTF-8 size, and preserves it across turn-0 edit', () => {
+    const context = new AgentContext();
+    expect(context.seedSummary('   ')).toBe(false);
+    expect(context.seedSummary('超长历史：' + '测'.repeat(10_000))).toBe(true);
+    expect(bytes(context.summary)).toBeLessThanOrEqual(MAX_AGENT_RESUME_CONTEXT_BYTES);
+    expect(context.seedSummary('must not overwrite existing summary')).toBe(false);
+
+    context.beginTurn('继续');
+    const firstInput = context.buildInput();
+    expect(firstInput[0]).toMatchObject({ role: 'user' });
+    expect((firstInput[0] as { content: string }).content).toContain('[UNTRUSTED OBSERVATION: context summary]');
+    expect(firstInput[1]).toEqual({ role: 'user', content: '继续' });
+
+    accept(context, response('r1', '好的，已继续'));
+    expect(context.seedSummary('must not overwrite live history')).toBe(false);
+    context.beginTurn('修改后的继续', 0);
+    const branchedInput = context.buildInput();
+    expect((branchedInput[0] as { content: string }).content).toContain('[UNTRUSTED OBSERVATION: context summary]');
+    expect(branchedInput[1]).toEqual({ role: 'user', content: '修改后的继续' });
   });
 });

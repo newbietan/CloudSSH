@@ -1,4 +1,4 @@
-import { emptyAgentSessionState } from '../agent-session-state';
+import { emptyAgentSessionState, MAX_AGENT_RESUME_CLIENT_BYTES } from '../agent-session-state';
 import { MCP_CONTEXT_TTL_MS } from '../mcp-schema';
 import {
   getCipherSpec,
@@ -2232,7 +2232,10 @@ export class SSHSession {
             parsed.timezone,
             parsed.supersede === true,
             typeof parsed.userIndex === 'number' ? parsed.userIndex : undefined,
-            typeof parsed.requestId === 'string' && parsed.requestId.length <= 64 ? parsed.requestId : undefined
+            typeof parsed.requestId === 'string' && parsed.requestId.length <= 64 ? parsed.requestId : undefined,
+            typeof parsed.resumeContext === 'string'
+              ? parsed.resumeContext.slice(0, MAX_AGENT_RESUME_CLIENT_BYTES * 4)
+              : undefined
           );
           return;
         }
@@ -2965,7 +2968,8 @@ export class SSHSession {
     requestedTimezone?: string,
     supersede = false,
     userIndex?: number,
-    requestId?: string
+    requestId?: string,
+    resumeContext?: string
   ): Promise<void> {
     if (this.config.sessionPolicy?.source === 'share') {
       this.sendAgentFrame({
@@ -3054,7 +3058,15 @@ export class SSHSession {
       requestedTimezone.length <= 64
         ? requestedTimezone
         : undefined;
-    void this.agentCore.handleAgentStart(effectiveUserId, userMessage, locale, timezone, userIndex, requestId);
+    void this.agentCore.handleAgentStart(
+      effectiveUserId,
+      userMessage,
+      locale,
+      timezone,
+      userIndex,
+      requestId,
+      resumeContext
+    );
   }
 
   private sendAgentState(syncId: unknown): void {

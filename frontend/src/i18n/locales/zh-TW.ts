@@ -752,7 +752,10 @@ export const zhTW = {
   'agent.stopping': '正在停止任務，等待伺服器清理完成…',
   'agent.busySync': '原任務仍在執行，新請求未執行；正在恢復任務狀態。',
   'agent.recoveryTruncated': '斷線期間回覆較長，僅恢復最近部分內容。',
-  'agent.previousSessionEnded': '已建立新的 SSH 會話，原 Agent 任務無法在此繼續。',
+  'agent.previousSessionEnded': '已建立新的 SSH 會話，原執行已中止，歷史對話上下文已保留。',
+  'agent.reconnectedInterruptedNotice':
+    'SSH 連線已重新連線（新會話），以上對話與中斷狀態已保留，可繼續提問或點擊下方按鈕繼續任務。',
+  'agent.reconnectedContextNotice': 'SSH 連線已重新連線（新會話），以上對話上下文已保留。',
   'agent.thinking': '正在思考…',
   'agent.welcome': '你好！我可以幫助你診斷伺服器問題和執行運維任務。',
   'agent.notConfigured': '請先設定 AI 模型。',

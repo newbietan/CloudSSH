@@ -1,6 +1,12 @@
 // Agent panel UI — right sidebar for AI Agent interaction
 
-import { isAgentSessionState, type AgentSessionState } from '../../../src/agent-session-state';
+import {
+  boundAgentUtf8,
+  buildAgentResumeContext,
+  isAgentSessionState,
+  type AgentResumeContextMessage,
+  type AgentSessionState,
+} from '../../../src/agent-session-state';
 import DOMPurify from 'dompurify';
 import { marked, type Tokens } from 'marked';
 import {
@@ -73,6 +79,18 @@ function escapeHtml(text: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+export interface AgentReconnectCarryover {
+  githubId?: number;
+  serverId?: number;
+  messages: AgentResumeContextMessage[];
+  wasInterrupted: boolean;
+  interruptedSteps: string[];
+  partialResponse: string;
+  wasVisible: boolean;
+  unsentInput?: string;
+  pendingTerminalSelection?: TerminalSelectionContext | null;
 }
 
 /** 30 分钟断点续接窗口（与服务端 CONSECUTIVE_TASK_WINDOW_MS 连续任务合并窗口严格对齐） */
@@ -149,17 +167,20 @@ export class AgentPanel {
   private memoryBatchDeleteBtn: HTMLButtonElement | null = null;
   private revealedSecretIds: Set<number> = new Set();
   private hasConfirmedSession: boolean = false;
-  private sessionMessages: Array<{
-    role: string;
-    content: string;
-    hasTerminalSelection?: boolean;
-  }> = [];
+  private restoredUserCount: number = 0;
+  private needsResumeContext: boolean = false;
+  private pendingResumeInterrupted: boolean = false;
+  private pendingResumeSteps: string[] = [];
+  private pendingPartialResponse: string = '';
+  private lastRunInterrupted: boolean = false;
+  private sessionMessages: AgentResumeContextMessage[] = [];
 
   constructor(
     private parentEl: HTMLElement = document.body,
     private isLoggedIn: boolean = false,
     private serverId?: number,
-    private readonly githubId?: number
+    private readonly githubId?: number,
+    private initialCarryover: AgentReconnectCarryover | null = null
   ) {
     try {
       const savedMode = localStorage.getItem(AGENT_MODE_STORAGE_KEY);
@@ -218,6 +239,13 @@ export class AgentPanel {
     this.revealedSecretIds.clear();
     this.exitBatchMode();
     if (prevServerId !== serverId) {
+      this.restoredUserCount = 0;
+      this.needsResumeContext = false;
+      this.pendingResumeInterrupted = false;
+      this.pendingResumeSteps = [];
+      this.pendingPartialResponse = '';
+      this.lastRunInterrupted = false;
+      this.setConfirmedSession(false);
       this.loadSessionDraft();
     }
     if (this.isMemoryDrawerOpen) {
@@ -240,6 +268,45 @@ export class AgentPanel {
   }
 
   hasActiveTask(): boolean { return this.isAgentRunning || this.isWaitingConfirmation; }
+
+  private collectInterruptedSnapshot(): { steps: string[]; partial: string } {
+    const liveSteps = this.thinkingAllSteps
+      .map((step) => step.label)
+      .filter((label) => typeof label === 'string' && label.trim().length > 0)
+      .slice(-12);
+    const steps = liveSteps.length > 0 ? liveSteps : this.pendingResumeSteps.slice(-12);
+    const partial = boundAgentUtf8(this.streamingText.trim() || this.pendingPartialResponse, 2048);
+    return { steps, partial };
+  }
+
+  exportReconnectCarryover(): AgentReconnectCarryover {
+    const wasInterrupted = this.hasActiveTask() || this.lastRunInterrupted || this.pendingResumeInterrupted;
+    const snapshot = wasInterrupted ? this.collectInterruptedSnapshot() : { steps: [], partial: '' };
+    return {
+      githubId: this.githubId,
+      serverId: this.serverId,
+      messages: this.sessionMessages.slice(-20).map((m) => ({ ...m })),
+      wasInterrupted,
+      interruptedSteps: snapshot.steps,
+      partialResponse: snapshot.partial,
+      wasVisible: this.isVisible,
+      unsentInput: this.inputEl?.value ?? '',
+      pendingTerminalSelection: this.pendingTerminalSelection ? { ...this.pendingTerminalSelection } : null,
+    };
+  }
+
+  private setConfirmedSession(confirmed: boolean): void {
+    this.hasConfirmedSession = confirmed;
+    if (confirmed) {
+      this.needsResumeContext = false;
+      this.pendingResumeInterrupted = false;
+      this.pendingResumeSteps = [];
+      this.pendingPartialResponse = '';
+      this.messagesEl
+        ?.querySelectorAll<HTMLElement>('[data-restored-user="true"] .agent-user-edit-btn')
+        .forEach((btn) => btn.remove());
+    }
+  }
 
   suspendConnection(): void {
     if (this.disposed) return;
@@ -290,7 +357,7 @@ export class AgentPanel {
     this.activeRequestId = state.requestId;
     this.isAgentRunning = state.phase !== 'idle';
     this.isStopping = state.phase === 'stopping';
-    this.hasConfirmedSession ||= state.runId > 0;
+    if (state.runId > 0) this.setConfirmedSession(true);
     this.resolvePendingConfirmation(false, false, undefined, false);
     this.recoveredConfirmation = null;
     this.isWaitingConfirmation = false;
@@ -317,7 +384,11 @@ export class AgentPanel {
       this.endedRunId = state.runId;
       if (this.streamingEl && state.outcome !== 'completed') this.markLastActiveMessageAborted();
       this.collapseThinkingProcess();
-      if (state.runId > 0) this.saveSessionDraft(state.outcome !== 'completed');
+      this.lastRunInterrupted = state.outcome !== 'completed';
+      if (state.runId > 0) this.saveSessionDraft(this.lastRunInterrupted);
+    }
+    if (state.phase !== 'idle') {
+      this.lastRunInterrupted = true;
     }
     if (state.phase === 'waiting_confirmation' && state.confirmation) {
       this.recoveredConfirmation = state.confirmation;
@@ -472,6 +543,7 @@ export class AgentPanel {
       this.refreshCodeBlockActions();
       this.refreshResponseActions();
       this.refreshModeTooltips();
+      this.refreshSessionNotices();
       if (this.isMemoryDrawerOpen) {
         this.renderMemoryContent();
       }
@@ -500,7 +572,10 @@ export class AgentPanel {
     this.memoryBatchDeleteBtn = this.panelEl.querySelector('#agent-memory-batch-delete');
     this.bindEvents();
     this.updateInputState();
-    if (this.serverId) {
+    const carryover = this.consumeValidCarryover();
+    if (carryover) {
+      this.restoreFromCarryover(carryover);
+    } else if (this.serverId) {
       this.loadSessionDraft();
     }
   }
@@ -684,7 +759,7 @@ export class AgentPanel {
       case 'run_start':
         this.activeRunId = typeof msg.runId === 'number' ? msg.runId : this.activeRunId;
         this.isAgentRunning = true;
-        this.hasConfirmedSession = true;
+        this.setConfirmedSession(true);
         this.updateInputState();
         break;
       case 'run_end':
@@ -696,7 +771,8 @@ export class AgentPanel {
         this.isWaitingConfirmation = false;
         if (this.streamingEl) this.markLastActiveMessageAborted();
         this.collapseThinkingProcess();
-        this.saveSessionDraft(msg.outcome !== 'completed');
+        this.lastRunInterrupted = msg.outcome !== 'completed';
+        this.saveSessionDraft(this.lastRunInterrupted);
         this.updateInputState();
         break;
       case 'thinking':
@@ -798,6 +874,8 @@ export class AgentPanel {
     const outboundMessage = terminalSelection
       ? buildTerminalSelectionMessage(message, terminalSelection)
       : message;
+    const resumeContext = this.buildResumeContextPayload();
+    this.lastRunInterrupted = true;
 
     // Reset streaming + thinking process state
     this.streamingEl = null;
@@ -818,6 +896,7 @@ export class AgentPanel {
       locale: getLocale(),
       timezone,
       supersede: isSupersede ? true : undefined,
+      ...(resumeContext ? { resumeContext } : {}),
     };
     this.wsSend?.(JSON.stringify(payload));
     return true;
@@ -920,7 +999,13 @@ export class AgentPanel {
     this.isStopping = false;
     this.recoveredConfirmation = null;
     this.isWaitingConfirmation = false;
-    this.hasConfirmedSession = false;
+    this.restoredUserCount = 0;
+    this.lastRunInterrupted = false;
+    this.setConfirmedSession(false);
+    this.needsResumeContext = false;
+    this.pendingResumeInterrupted = false;
+    this.pendingResumeSteps = [];
+    this.pendingPartialResponse = '';
     this.sessionMessages = [];
     this.clearSessionDraft();
     if (this.messagesEl) {
@@ -942,13 +1027,18 @@ export class AgentPanel {
 
   private addUserMessage(text: string, hasTerminalSelection = false, userIndex?: number): void {
     this.removeResumeChip();
+    const totalUsersBefore = this.sessionMessages.filter((m) => m.role === 'user').length;
     const resolvedUserIndex =
       typeof userIndex === 'number'
         ? userIndex
-        : this.sessionMessages.filter((m) => m.role === 'user').length;
+        : Math.max(0, totalUsersBefore - this.restoredUserCount);
     this.sessionMessages.push({ role: 'user', content: text, hasTerminalSelection });
     this.saveSessionDraft(true);
-    this.appendMessage('user', text, { hasTerminalSelection, userIndex: resolvedUserIndex });
+    this.appendMessage('user', text, {
+      hasTerminalSelection,
+      userIndex: resolvedUserIndex,
+      restored: false,
+    });
   }
 
   private renderTerminalSelectionContext(): void {
@@ -1046,6 +1136,7 @@ export class AgentPanel {
           : `${tool}(${JSON.stringify(args || {})})`;
     this.addThinkingStep(tool, label);
     this.updateLivePreview(label);
+    if (this.isAgentRunning) this.saveSessionDraft(true);
   }
 
   private ensureThinkingProcess(): void {
@@ -1299,7 +1390,7 @@ export class AgentPanel {
     }
     this.collapseThinkingProcess();
     this.sessionMessages.push({ role: 'error', content: message || t('feedback.danger') });
-    this.saveSessionDraft(false);
+    this.saveSessionDraft(this.isAgentRunning || this.lastRunInterrupted || this.pendingResumeInterrupted);
     this.appendMessage('error', message || t('feedback.danger'));
   }
 
@@ -1491,7 +1582,7 @@ export class AgentPanel {
   private appendMessage(
     role: string,
     content: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number } = {}
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean } = {}
   ): void {
     const el = document.createElement('div');
     el.className = `agent-message agent-${role}`;
@@ -1528,6 +1619,9 @@ export class AgentPanel {
 
     // User messages: bubble on right. Agent/others: full width on left.
     if (isUser) {
+      if (options.restored) {
+        el.dataset.restoredUser = 'true';
+      }
       if (typeof options.userIndex === 'number') {
         el.dataset.userIndex = String(options.userIndex);
       }
@@ -1552,7 +1646,7 @@ export class AgentPanel {
   private renderUserMessageContent(
     el: HTMLElement,
     content: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number }
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
     const themeColor = 'var(--agent-user-color)';
     const roleIcon = `<span class="material-symbols-outlined text-[15px]" style="color:${themeColor};font-variation-settings:'FILL' 1;">person</span>`;
@@ -1564,6 +1658,12 @@ export class AgentPanel {
           <span>${t('agent.selectionAttachedMessage')}</span>
         </div>`
         : '';
+    const canEdit = !(options.restored && this.hasConfirmedSession);
+    const editBtnHtml = canEdit
+      ? `<button type="button" class="agent-user-action-btn agent-user-edit-btn" data-i18n-title="agent.editPrompt" title="${t('agent.editPrompt')}">
+              <span class="material-symbols-outlined text-[13px]">edit</span>
+            </button>`
+      : '';
 
     el.innerHTML = `
       <div class="flex justify-end agent-user-container group relative">
@@ -1577,9 +1677,7 @@ export class AgentPanel {
             <button type="button" class="agent-user-action-btn agent-user-copy-btn" data-i18n-title="agent.copyPrompt" title="${t('agent.copyPrompt')}">
               <span class="material-symbols-outlined text-[13px]">content_copy</span>
             </button>
-            <button type="button" class="agent-user-action-btn agent-user-edit-btn" data-i18n-title="agent.editPrompt" title="${t('agent.editPrompt')}">
-              <span class="material-symbols-outlined text-[13px]">edit</span>
-            </button>
+            ${editBtnHtml}
           </div>
         </div>
       </div>
@@ -1591,7 +1689,7 @@ export class AgentPanel {
   private bindUserMessageActions(
     el: HTMLElement,
     content: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number }
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
     const copyBtn = el.querySelector<HTMLButtonElement>('.agent-user-copy-btn');
     const editBtn = el.querySelector<HTMLButtonElement>('.agent-user-edit-btn');
@@ -1613,8 +1711,9 @@ export class AgentPanel {
   private enterInlineEditMode(
     el: HTMLElement,
     originalContent: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number }
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
+    if (options.restored && this.hasConfirmedSession) return;
     if (this.isAgentRunning) {
       this.handleStop();
     }
@@ -1652,7 +1751,11 @@ export class AgentPanel {
     };
 
     autoResize();
+    textarea.focus();
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    // 抽屉动画/重排未立即接管焦点时，仅在仍未聚焦且用户未重新选区时补聚焦
     requestAnimationFrame(() => {
+      if (!textarea.isConnected || document.activeElement === textarea) return;
       textarea.focus();
       textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     });
@@ -1702,9 +1805,10 @@ export class AgentPanel {
   private submitInlineEdit(
     el: HTMLElement,
     newText: string,
-    options: { hasTerminalSelection?: boolean; userIndex?: number }
+    options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
     if (!newText.trim() || this.disposed || this.connection !== 'online' || this.isStopping) return;
+    if (options.restored && this.hasConfirmedSession) return;
 
     const wasRunning = this.isAgentRunning;
     if (wasRunning) {
@@ -1719,8 +1823,10 @@ export class AgentPanel {
     this.streamingTextId = 0;
     this.endedRunId = null;
 
-    // 若当前会话属于离线草稿加载且尚未在当前连接产生过有效运行轮次，安全归一为第 0 轮
-    const targetUserIndex = this.hasConfirmedSession ? (options.userIndex ?? 0) : 0;
+    // 使用该消息在 DOM 用户消息中的实际顺序定位 sessionMessages，避免受已恢复旧历史计数干扰
+    const domUserOrdinal = Array.from(
+      this.messagesEl?.querySelectorAll<HTMLElement>('.agent-message.agent-user') ?? []
+    ).indexOf(el);
 
     // 1. 删除当前消息之后的所有后续节点（思考、执行、回复等全部清除，无需保留留痕）
     while (el.nextElementSibling) {
@@ -1730,22 +1836,40 @@ export class AgentPanel {
     // 2. 截断 sessionMessages 至当前用户消息轮次
     let currentUserCount = 0;
     let targetSessionIndex = -1;
-    for (let i = 0; i < this.sessionMessages.length; i++) {
-      if (this.sessionMessages[i].role === 'user') {
-        if (currentUserCount === targetUserIndex) {
-          targetSessionIndex = i;
-          break;
+    if (domUserOrdinal >= 0) {
+      for (let i = 0; i < this.sessionMessages.length; i++) {
+        if (this.sessionMessages[i].role === 'user') {
+          if (currentUserCount === domUserOrdinal) {
+            targetSessionIndex = i;
+            break;
+          }
+          currentUserCount++;
         }
-        currentUserCount++;
       }
     }
     if (targetSessionIndex !== -1) {
       this.sessionMessages = this.sessionMessages.slice(0, targetSessionIndex);
     }
 
+    let targetUserIndex: number | undefined;
+    let resumeContext: string | undefined;
+    if (this.hasConfirmedSession) {
+      targetUserIndex = options.userIndex ?? 0;
+    } else {
+      // 未在当前会话确认过运行：按新会话第 0 轮发起，仅保留此前早于编辑位置的恢复上下文
+      this.restoredUserCount = this.sessionMessages.filter((m) => m.role === 'user').length;
+      this.pendingResumeSteps = [];
+      this.pendingPartialResponse = '';
+      this.pendingResumeInterrupted = false;
+      this.needsResumeContext = this.sessionMessages.length > 0;
+      resumeContext = this.buildResumeContextPayload();
+      targetUserIndex = undefined;
+    }
+
     // 3. 移除当前编辑态 DOM，通过 addUserMessage 重建该用户消息气泡并更新草稿
     el.remove();
-    this.addUserMessage(newText, !!options.hasTerminalSelection, targetUserIndex);
+    this.lastRunInterrupted = true;
+    this.addUserMessage(newText, !!options.hasTerminalSelection, targetUserIndex ?? 0);
 
     // 4. 重置流式与思考状态
     this.streamingEl = null;
@@ -1766,7 +1890,8 @@ export class AgentPanel {
       requestId: this.activeRequestId,
       locale: getLocale(),
       timezone,
-      userIndex: targetUserIndex,
+      ...(typeof targetUserIndex === 'number' ? { userIndex: targetUserIndex } : {}),
+      ...(resumeContext ? { resumeContext } : {}),
       supersede: wasRunning ? true : undefined,
     };
     this.wsSend?.(JSON.stringify(payload));
@@ -1975,6 +2100,105 @@ export class AgentPanel {
     this.panelEl?.querySelector('#agent-resume-task-chip')?.remove();
   }
 
+  private consumeValidCarryover(): AgentReconnectCarryover | null {
+    const carryover = this.initialCarryover;
+    this.initialCarryover = null;
+    if (!carryover || !this.isLoggedIn || this.disposed) return null;
+    if (typeof this.githubId !== 'number' || carryover.githubId !== this.githubId) return null;
+    if (carryover.serverId !== this.serverId) return null;
+    const hasContent =
+      carryover.messages.length > 0 ||
+      carryover.wasInterrupted ||
+      carryover.interruptedSteps.length > 0 ||
+      Boolean(carryover.partialResponse) ||
+      Boolean(carryover.unsentInput) ||
+      Boolean(carryover.pendingTerminalSelection);
+    return hasContent ? carryover : null;
+  }
+
+  private applyRestoredHistory(
+    messages: AgentResumeContextMessage[],
+    options: { wasInterrupted: boolean; interruptedSteps: string[]; partialResponse: string }
+  ): void {
+    if (!this.messagesEl) return;
+    this.sessionMessages = messages.slice(-20).map((m) => ({ ...m }));
+    this.messagesEl.innerHTML = '';
+    for (const m of this.sessionMessages) {
+      this.appendMessage(m.role, m.content, {
+        hasTerminalSelection: m.hasTerminalSelection,
+        restored: true,
+      });
+    }
+    this.restoredUserCount = this.sessionMessages.filter((m) => m.role === 'user').length;
+    this.pendingResumeInterrupted = options.wasInterrupted;
+    this.pendingResumeSteps = options.interruptedSteps.slice(-12);
+    this.pendingPartialResponse = options.partialResponse;
+    this.lastRunInterrupted = options.wasInterrupted;
+    this.needsResumeContext =
+      this.sessionMessages.length > 0 ||
+      this.pendingResumeSteps.length > 0 ||
+      Boolean(this.pendingPartialResponse);
+  }
+
+  private restoreFromCarryover(carryover: AgentReconnectCarryover): void {
+    this.applyRestoredHistory(carryover.messages, carryover);
+
+    if (this.needsResumeContext || carryover.wasInterrupted) {
+      this.appendSessionNotice(
+        carryover.wasInterrupted
+          ? 'agent.reconnectedInterruptedNotice'
+          : 'agent.reconnectedContextNotice'
+      );
+    }
+    if (carryover.wasInterrupted) {
+      this.renderResumeChip();
+      this.saveSessionDraft(true);
+    }
+    if (carryover.unsentInput && this.inputEl) {
+      this.inputEl.value = carryover.unsentInput;
+      this.inputEl.style.height = 'auto';
+      this.inputEl.style.height = `${Math.min(this.inputEl.scrollHeight, 140)}px`;
+    }
+    if (carryover.pendingTerminalSelection) {
+      this.pendingTerminalSelection = carryover.pendingTerminalSelection;
+      this.renderTerminalSelectionContext();
+    }
+    this.updateInputState();
+  }
+
+  private appendSessionNotice(
+    key: 'agent.reconnectedInterruptedNotice' | 'agent.reconnectedContextNotice'
+  ): void {
+    if (!this.messagesEl) return;
+    const notice = document.createElement('div');
+    notice.className =
+      'agent-session-notice text-[11px] text-muted px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--bg-elevated)]/60 flex items-center gap-1.5';
+    notice.innerHTML = `
+      <span class="material-symbols-outlined text-[13px] shrink-0" aria-hidden="true">info</span>
+      <span data-i18n="${key}">${escapeHtml(t(key))}</span>
+    `;
+    this.messagesEl.appendChild(notice);
+    this.scrollToBottom();
+  }
+
+  private refreshSessionNotices(): void {
+    this.panelEl?.querySelectorAll<HTMLElement>('.agent-session-notice [data-i18n]').forEach((el) => {
+      const key = el.dataset.i18n;
+      if (key) el.textContent = t(key as any);
+    });
+  }
+
+  private buildResumeContextPayload(): string | undefined {
+    if (this.hasConfirmedSession || !this.needsResumeContext) return undefined;
+    const payload = buildAgentResumeContext({
+      messages: this.sessionMessages,
+      wasInterrupted: this.pendingResumeInterrupted,
+      interruptedSteps: this.pendingResumeSteps,
+      partialResponse: this.pendingPartialResponse,
+    });
+    return payload || undefined;
+  }
+
   private get sessionDraftKey(): string | null {
     return this.isLoggedIn && !this.disposed
       ? agentSessionDraftKey(this.githubId, this.serverId)
@@ -2005,16 +2229,13 @@ export class AgentPanel {
         localStorage.removeItem(key);
         return;
       }
-      this.sessionMessages = [...draft.messages];
-      this.messagesEl.innerHTML = '';
-      let userCounter = 0;
-      for (const m of this.sessionMessages) {
-        const uIdx = m.role === 'user' ? userCounter++ : undefined;
-        this.appendMessage(m.role, m.content, {
-          hasTerminalSelection: m.hasTerminalSelection,
-          userIndex: uIdx,
-        });
-      }
+      this.applyRestoredHistory(draft.messages, {
+        wasInterrupted: true,
+        interruptedSteps: Array.isArray(draft.interruptedSteps)
+          ? draft.interruptedSteps.filter((s: unknown): s is string => typeof s === 'string')
+          : [],
+        partialResponse: typeof draft.partialResponse === 'string' ? draft.partialResponse : '',
+      });
       this.renderResumeChip();
     } catch {
       /* ignore corrupted draft */
@@ -2030,12 +2251,15 @@ export class AgentPanel {
         localStorage.removeItem(key);
         return;
       }
+      const { steps, partial } = this.collectInterruptedSnapshot();
       const draft = {
         githubId: this.githubId,
         serverId: this.serverId,
         updatedAt: Date.now(),
         messages: this.sessionMessages.slice(-20),
         wasInterrupted: true,
+        ...(steps.length > 0 ? { interruptedSteps: steps } : {}),
+        ...(partial ? { partialResponse: partial } : {}),
       };
       localStorage.setItem(key, JSON.stringify(draft));
     } catch {
