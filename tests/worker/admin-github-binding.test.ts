@@ -139,6 +139,17 @@ describe('administrator GitHub account binding on the real Worker and SQLite Use
           expect.objectContaining({ name: 'GitHub-only' }),
         ]);
       }
+      expect(await (await f.call('/api/auth/me', 'GET', f.session(recovery))).json()).toMatchObject({
+        github_id: 42, login_method: 'password',
+      });
+      expect(await (await f.call('/api/auth/me', 'GET', f.session(oauth))).json()).toMatchObject({
+        github_id: 42, login_method: 'github',
+      });
+      // Non-password sessions (including OAuth for the bound GitHub account) have no binding/rebinding API access.
+      expect((await f.call(route, 'GET', f.session(oauth))).status).toBe(401);
+      expect((await f.call(`${route}/start`, 'POST', f.session(oauth), { key: credential().key })).status).toBe(401);
+      expect((await f.call(route, 'DELETE', f.session(oauth))).status).toBe(401);
+      expect((await f.call(route, 'GET', f.session(recovery))).status).toBe(200);
     } finally { f.close(); }
   });
 

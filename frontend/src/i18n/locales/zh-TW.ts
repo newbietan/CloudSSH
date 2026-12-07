@@ -199,7 +199,7 @@ export const zhTW = {
   'auth.adminLogin': '管理員登入',
   'auth.adminLoginTitle': '管理員登入',
   'auth.adminBinding.title': '管理員 GitHub 帳戶',
-  'auth.adminBinding.dualLogin': '使用管理員密碼或已綁定的 GitHub 帳戶登入。兩種方式使用同一份資料。',
+  'auth.adminBinding.dualLogin': '使用管理員密碼或已綁定的 GitHub 帳戶登入。',
   'auth.adminBinding.setupNote': '選用：設定 GitHub OAuth 後，以管理員密碼登入，再於使用者空間的「管理員 GitHub 帳戶」中綁定。跳過綁定會保留獨立的本機管理員帳戶。',
   'auth.adminBinding.setupRequired': '若要綁定，請先設定本站的 GitHub OAuth，再重新開啟此頁面。暫不綁定不會影響管理員密碼登入。',
   'auth.adminBinding.loading': '正在讀取綁定狀態…',

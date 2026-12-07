@@ -372,6 +372,7 @@ export async function getAuthenticatedUser(request: Request, env: Env): Promise<
     return {
       ...user,
       email,
+      login_method: 'cf_access',
     };
   }
 
@@ -382,6 +383,7 @@ export async function getAuthenticatedUser(request: Request, env: Env): Promise<
   const [routeKey] = sessionToken.split(':');
   if (!routeKey) return null;
 
+  let loginMethod: 'password' | 'github' = 'github';
   const bound = currentAdminBinding(request);
   if (bound) {
     if (!bindingAllows(request, routeKey) || !isGitHubUserAllowed(env, bound.githubId)) return null;
@@ -392,6 +394,7 @@ export async function getAuthenticatedUser(request: Request, env: Env): Promise<
     if (source !== 'oauth') {
       const fingerprint = await boundPasswordGeneration(env);
       if (!fingerprint || fingerprint !== source) return null;
+      loginMethod = 'password';
     }
   } else if (mode === 'password') {
     if (routeKey !== LOCAL_ADMIN_ROUTE_KEY) return null;
@@ -399,6 +402,7 @@ export async function getAuthenticatedUser(request: Request, env: Env): Promise<
     if (parts.length !== 3) return null;
     const fingerprint = await adminHashFingerprint(env);
     if (!fingerprint || parts[1] !== fingerprint) return null;
+    loginMethod = 'password';
   } else if (routeKey === LOCAL_ADMIN_ROUTE_KEY || sessionToken.split(':').length !== 2) {
     return null;
   }
@@ -417,9 +421,9 @@ export async function getAuthenticatedUser(request: Request, env: Env): Promise<
   if (bound && user.github_id !== bound.githubId) return null;
   // 本地管理员与 CF Access 用户不适用 GitHub 白名单（该名单仅约束 GitHub 账号）
   if (user.github_id === LOCAL_ADMIN_GITHUB_ID || user.github_id === CF_ACCESS_USER_GITHUB_ID) {
-    return user;
+    return { ...user, login_method: loginMethod };
   }
-  return isGitHubUserAllowed(env, user.github_id) ? user : null;
+  return isGitHubUserAllowed(env, user.github_id) ? { ...user, login_method: loginMethod } : null;
 }
 
 // ==================== OAuth 路由处理 ====================
@@ -788,7 +792,7 @@ export async function handlePasswordLogin(request: Request, env: Env): Promise<R
     if (!session.ok || (await session.json<{ token: string }>()).token !== token) {
       return Response.json({ error: 'Administrator session unavailable' }, { status: 503 });
     }
-    return Response.json(user, { headers: { 'Cache-Control': 'no-store', 'Set-Cookie':
+    return Response.json({ ...user, login_method: 'password' }, { headers: { 'Cache-Control': 'no-store', 'Set-Cookie':
       `session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800` } });
   }
   // Legacy standalone administrator. Binding never writes to this shard's account records.
@@ -823,7 +827,7 @@ export async function handlePasswordLogin(request: Request, env: Env): Promise<R
   }
 
   console.log('[Auth] password_login result=ok');
-  return new Response(JSON.stringify(user), {
+  return new Response(JSON.stringify({ ...user, login_method: 'password' }), {
     headers: {
       'Content-Type': 'application/json',
       'Set-Cookie': `session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800`,

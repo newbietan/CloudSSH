@@ -199,7 +199,7 @@ export const zhCN = {
   'auth.adminLogin': '管理员登录',
   'auth.adminLoginTitle': '管理员登录',
   'auth.adminBinding.title': '管理员 GitHub 账户',
-  'auth.adminBinding.dualLogin': '使用管理员密码或已绑定的 GitHub 账户登录。两种方式访问同一份数据。',
+  'auth.adminBinding.dualLogin': '使用管理员密码或已绑定的 GitHub 账户登录。',
   'auth.adminBinding.setupNote': '可选：配置 GitHub OAuth 后，以管理员密码登录，在用户空间的「管理员 GitHub 账户」中绑定。跳过绑定则保留独立的本地管理员账户。',
   'auth.adminBinding.setupRequired': '要绑定，请先为本站配置 GitHub OAuth，然后重新打开此页面。暂不绑定不会影响管理员密码登录。',
   'auth.adminBinding.loading': '正在读取绑定状态…',

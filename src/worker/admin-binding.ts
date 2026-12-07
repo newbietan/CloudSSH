@@ -34,7 +34,7 @@ async function owner(request: Request, env: Env): Promise<{ user: UserInfo; proo
   const user = await getAuthenticatedUser(request, env);
   const binding = currentAdminBinding(request);
   const token = parseCookies(request).session;
-  if (!user || !token || user.github_id !== (binding?.githubId ?? -1)) return null;
+  if (!user || user.login_method !== 'password' || !token || user.github_id !== (binding?.githubId ?? -1)) return null;
   return { user, proof: {
     owner: await bindingDigest(token), password: await bindingDigest(env.ADMIN_PASSWORD_HASH!.trim()),
     revision: binding?.revision ?? null,

@@ -16,6 +16,12 @@
   display: none;
 }
 
+/* Header/menu action buttons carry Tailwind flex and liquid-glass inline-flex rules;
+   ensure native [hidden] always suppresses unavailable entries such as admin GitHub binding. */
+.user-space-menu-action[hidden] {
+  display: none !important;
+}
+
 .app-loading-spinner {
   display: inline-block;
   width: 28px;

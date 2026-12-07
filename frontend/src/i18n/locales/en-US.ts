@@ -256,7 +256,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'auth.adminLogin': 'Admin Login',
   'auth.adminLoginTitle': 'Admin Sign In',
   'auth.adminBinding.title': 'Administrator GitHub account',
-  'auth.adminBinding.dualLogin': 'Sign in with the administrator password or the linked GitHub account. Both use the same data.',
+  'auth.adminBinding.dualLogin': 'Sign in with the administrator password or the linked GitHub account.',
   'auth.adminBinding.setupNote': 'Optional: Set up GitHub OAuth, sign in with your administrator password, then open Administrator GitHub account. If you skip linking, the standalone administrator account stays available.',
   'auth.adminBinding.setupRequired': 'Set up GitHub OAuth for this site, then reopen this dialog to link an account. You can keep using password sign-in without linking.',
   'auth.adminBinding.loading': 'Loading account link…',

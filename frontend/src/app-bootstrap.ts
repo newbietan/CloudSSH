@@ -17,11 +17,14 @@ export interface AppConfig {
   adminBoundPasswordEnabled?: boolean;
 }
 
+export type LoginMethod = 'password' | 'github' | 'cf_access';
+
 export interface InitialUser {
   id: number;
   github_id: number;
   username: string;
   avatar_url: string | null;
+  login_method?: LoginMethod;
 }
 
 export const APP_BOOTSTRAP_TIMEOUT_MS = 10_000;
@@ -46,7 +49,11 @@ export function isInitialUser(value: unknown): value is InitialUser {
     Number.isInteger(user.id) &&
     Number.isInteger(user.github_id) &&
     typeof user.username === 'string' &&
-    (user.avatar_url === null || typeof user.avatar_url === 'string')
+    (user.avatar_url === null || typeof user.avatar_url === 'string') &&
+    (user.login_method === undefined ||
+      user.login_method === 'password' ||
+      user.login_method === 'github' ||
+      user.login_method === 'cf_access')
   );
 }
 
