@@ -44,7 +44,9 @@ src/
 │   ├── share-audit-writer.ts    # 分享审计事件投递、防抖刷新与关闭留痕
 │   ├── direct-tcpip-stream.ts # RFC 4254 direct-tcpip 背压字节流，用于嵌套 SSH 跳板链
 │   ├── tunnel-stream.ts       # 出站 Cloudflare 隧道 WebSocket 全双工流适配器
-│   ├── sftp-handler.ts    # SFTP ops, bounded upload/resume/checksum, concurrent download, recursive deletion
+│   ├── sftp-handler.ts    # SFTP ops, bounded upload/resume/checksum, concurrent download, streaming ZIP archive download, recursive deletion
+│   ├── sftp-zip.ts        # O(1) 载荷内存流式 ZIP 2.0 写入器（STORE + Bit 3 数据描述符 + UTF-8 + Zip-Slip 防护）
+│   ├── sftp-archive-budget.ts # 打包下载整棵树的条目/内存/请求/深度/总字节/时间预算
 │   ├── sftp-delete-budget.ts # 整棵删除树的条目/估算内存/请求/深度/时间预算
 │   ├── user-db.ts    # UserDBDO - 用户存储与持久化记忆队列 Alarm 消费
 │   ├── server-memory-store.ts # 统一记忆存储、基本版本检查与 Alarm 后台重试
@@ -102,6 +104,7 @@ src/
 ├── agent-session-state.ts # 同一 SSH 会话内 Agent 短线恢复状态类型、32K 字符上限与前端校验
 ├── server-memory-schema.ts # Unified server memory schema for work logs and knowledge entries
 ├── share-resume-schema.ts  # One-time share session re-attach challenge and resume token schema
+├── sftp-download-policy.ts # Browser/Worker shared SFTP archive download limits, path validation, and zip naming
 ├── sftp-upload-policy.ts   # Browser/Worker shared bounded upload windows, write concurrency and progress ACK policy
 ├── terminal-output-policy.ts # Browser/Worker shared terminal output in-flight limit and receipt ACK deadlines
 ├── theme-schema.ts   # Theme V4 shared validation（外观/背景/效果/版式模块、白名单与读性遮罩下限）

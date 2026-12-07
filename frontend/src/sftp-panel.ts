@@ -1,3 +1,4 @@
+import { buildArchiveFilename, SFTP_ARCHIVE_POLICY } from '../../src/sftp-download-policy';
 import { getSFTPUploadPolicy } from '../../src/sftp-upload-policy';
 import {
   type ActiveEditorSession,
@@ -104,6 +105,8 @@ export class SFTPPanel {
   private sftpReady: boolean = false;
   private downloadChunks: Uint8Array[] = [];
   private downloadFilename: string = '';
+  private downloadIsArchive: boolean = false;
+  private downloadResolveGeneration: number = 0;
   private uploadCancelRequested: boolean = false;
   private uploadCancelConfirmed: boolean = false;
   private uploadCancelWaiter: Deferred<void> | null = null;
@@ -777,8 +780,11 @@ export class SFTPPanel {
         break;
       case 'pong':
         break;
+      case 'sftp_download_scan':
+        this.onDownloadScan(msg.filename, msg.files, msg.dirs, msg.bytes);
+        break;
       case 'sftp_download_start':
-        this.onDownloadStart(msg.filename);
+        this.onDownloadStart(msg.filename, msg.isArchive === true);
         break;
       case 'sftp_edit_start':
         this.editorCoordinator.onEditStart(
@@ -795,10 +801,19 @@ export class SFTPPanel {
         );
         break;
       case 'sftp_download_progress':
-        this.onDownloadProgress(msg.loaded, msg.total);
+        this.onDownloadProgress(
+          msg.loaded,
+          msg.total,
+          msg.isArchive === true,
+          msg.completedFiles,
+          msg.totalFiles
+        );
         break;
       case 'sftp_download_done':
-        this.onDownloadDone(msg.filename);
+        this.onDownloadDone(msg.filename, {
+          isArchive: msg.isArchive === true,
+          skippedCount: typeof msg.skippedCount === 'number' ? msg.skippedCount : 0,
+        });
         break;
       case 'sftp_download_cancelled':
         this.onDownloadCancelled();
@@ -912,7 +927,7 @@ export class SFTPPanel {
     if (this.editorCoordinator.handleBinaryData(data)) {
       return;
     }
-    if (this.downloadFilename) {
+    if (this.downloadFilename && !this.downloadCancelRequested) {
       this.downloadChunks.push(data);
     }
   }
@@ -1107,7 +1122,7 @@ export class SFTPPanel {
 
     const selected = [...this.selectedEntries.values()];
     const hasSelection = selected.length > 0;
-    downloadBtn.disabled = !selected.some((entry) => !entry.isDir);
+    downloadBtn.disabled = !hasSelection;
     editBtn.disabled = !(selected.length === 1 && !selected[0].isDir);
     deleteBtn.disabled = !hasSelection;
     renameBtn.disabled = selected.length !== 1;
@@ -1149,7 +1164,7 @@ export class SFTPPanel {
         });
       }
     }
-    if (selected.some((selectedEntry) => !selectedEntry.isDir)) {
+    if (selected.length > 0) {
       items.push({
         label: t('sftp.contextDownload'),
         icon: 'download',
@@ -1766,16 +1781,106 @@ export class SFTPPanel {
   }
 
   private downloadEntries(entries: SFTPFileEntry[]): void {
-    entries
-      .filter((entry) => !entry.isDir)
-      .forEach((entry) => {
-        const path =
-          this.currentPath === '/' ? `/${entry.name}` : `${this.currentPath}/${entry.name}`;
-        this.queueDownloadFile(path, entry.name);
+    if (entries.length === 0 || !this.visible || !this.sftpReady) return;
+
+    const basePath = this.currentPath;
+    const toPath = (entry: SFTPFileEntry): string =>
+      basePath === '/' ? `/${entry.name}` : `${basePath}/${entry.name}`;
+
+    // 选中项包含文件夹（单个/多个文件夹，或文件夹与文件混选）时，打包为单个 ZIP 流式下载
+    if (entries.some((entry) => entry.isDir)) {
+      const paths = entries.map(toPath);
+      if (paths.length > SFTP_ARCHIVE_POLICY.maxTopLevelPaths) {
+        this.showError(
+          t('sftp.archiveTooManyItems', { max: SFTP_ARCHIVE_POLICY.maxTopLevelPaths })
+        );
+        return;
+      }
+      const filename = buildArchiveFilename(
+        basePath,
+        entries.map((entry) => entry.name)
+      );
+      this.queueDownloadArchive(paths, filename);
+      return;
+    }
+
+    // 仅选中普通文件时保持直接单文件/顺序文件下载
+    if (!entries.some((entry) => entry.isLink)) {
+      entries.forEach((entry) => {
+        this.queueDownloadFile(toPath(entry), entry.name);
       });
+      return;
+    }
+
+    // 包含软链接时先解析目标类型：指向目录的软链接（单独或与文件混选）同样走打包下载
+    void this.downloadEntriesWithSymlinks(entries, basePath);
   }
 
-  private queueDownloadFile(path: string, filename: string): void {
+  private async downloadEntriesWithSymlinks(
+    entries: SFTPFileEntry[],
+    basePath: string
+  ): Promise<void> {
+    const navGen = this.navigationGeneration;
+    const resolveGen = ++this.downloadResolveGeneration;
+    const toPath = (entry: SFTPFileEntry): string =>
+      basePath === '/' ? `/${entry.name}` : `${basePath}/${entry.name}`;
+
+    let hasResolvedDir = false;
+    const validEntries: SFTPFileEntry[] = [];
+
+    for (const entry of entries) {
+      if (
+        !this.visible ||
+        !this.sftpReady ||
+        this.navigationGeneration !== navGen ||
+        this.downloadResolveGeneration !== resolveGen
+      ) {
+        return;
+      }
+      if (!entry.isLink) {
+        validEntries.push(entry);
+        continue;
+      }
+      const target = await this.linkResolver.resolve(toPath(entry));
+      if (
+        !this.visible ||
+        !this.sftpReady ||
+        this.navigationGeneration !== navGen ||
+        this.downloadResolveGeneration !== resolveGen
+      ) {
+        return;
+      }
+      if (!target) continue;
+      if (target.type === 'dir') {
+        hasResolvedDir = true;
+      }
+      validEntries.push(entry);
+    }
+
+    if (validEntries.length === 0) return;
+
+    if (hasResolvedDir) {
+      const paths = validEntries.map(toPath);
+      if (paths.length > SFTP_ARCHIVE_POLICY.maxTopLevelPaths) {
+        this.showError(
+          t('sftp.archiveTooManyItems', { max: SFTP_ARCHIVE_POLICY.maxTopLevelPaths })
+        );
+        return;
+      }
+      const filename = buildArchiveFilename(
+        basePath,
+        validEntries.map((entry) => entry.name)
+      );
+      this.queueDownloadArchive(paths, filename);
+      return;
+    }
+
+    validEntries.forEach((entry) => {
+      this.queueDownloadFile(toPath(entry), entry.name);
+    });
+  }
+
+  private enqueueDownloadTask(task: () => Promise<void>): void {
     const generation = this.downloadQueueGeneration;
     const queuedBehindExistingWork = this.downloadQueuePending > 0;
     this.downloadQueuePending++;
@@ -1791,7 +1896,7 @@ export class SFTPPanel {
         this.setQueueStatus();
       }
       if (generation !== this.downloadQueueGeneration || !this.visible) return;
-      await this.downloadFile(path, filename);
+      await task();
     });
 
     this.downloadQueueTail = run
@@ -1809,11 +1914,22 @@ export class SFTPPanel {
     void this.downloadQueueTail;
   }
 
+  private queueDownloadFile(path: string, filename: string): void {
+    this.enqueueDownloadTask(() => this.downloadFile(path, filename));
+  }
+
+  private queueDownloadArchive(paths: string[], filename: string): void {
+    this.enqueueDownloadTask(() => this.downloadArchive(paths, filename));
+  }
+
   private resetDownloadQueue(): void {
     this.downloadQueueGeneration++;
+    this.downloadResolveGeneration++;
+    this.linkResolver.cancel();
     this.downloadQueuePending = 0;
     this.downloadQueuedFiles = 0;
     this.downloadActive = false;
+    this.downloadIsArchive = false;
     this.downloadCancelRequested = false;
     this.downloadQueueTail = Promise.resolve();
     this.rejectDownloadWaiter(t('sftp.downloadCancelled'));
@@ -1821,6 +1937,7 @@ export class SFTPPanel {
 
   private async downloadFile(path: string, filename: string): Promise<void> {
     this.downloadActive = true;
+    this.downloadIsArchive = false;
     this.downloadCancelRequested = false;
     this.setQueueStatus();
     this.downloadWaiter = new Deferred<void>();
@@ -1834,27 +1951,122 @@ export class SFTPPanel {
       // The triggering SFTP error/close handler already updated the UI.
     } finally {
       this.downloadActive = false;
+      this.downloadIsArchive = false;
       this.downloadCancelRequested = false;
       this.downloadChunks = [];
       this.downloadFilename = '';
     }
   }
 
-  private onDownloadStart(filename: string): void {
-    this.downloadFilename = filename;
+  private async downloadArchive(paths: string[], filename: string): Promise<void> {
+    this.downloadActive = true;
+    this.downloadIsArchive = true;
+    this.downloadCancelRequested = false;
+    this.setQueueStatus();
+    this.downloadWaiter = new Deferred<void>();
     this.downloadChunks = [];
-    this.showProgress(t('sftp.downloading', { name: filename }), 0);
+    this.downloadFilename = filename;
+    this.sendJSON({ type: 'sftp_download_archive', paths, filename });
+    this.showProgress(t('sftp.archiveScanning', { name: filename }), 0);
+    try {
+      await this.downloadWaiter.promise;
+    } catch {
+      // The triggering SFTP error/close handler already updated the UI.
+    } finally {
+      this.downloadActive = false;
+      this.downloadIsArchive = false;
+      this.downloadCancelRequested = false;
+      this.downloadChunks = [];
+      this.downloadFilename = '';
+    }
   }
 
-  private onDownloadProgress(loaded: number, total: number): void {
+  private onDownloadScan(
+    filename: string | undefined,
+    files: number,
+    dirs: number,
+    bytes: number
+  ): void {
+    if (!this.downloadActive || this.downloadCancelRequested) return;
+    if (typeof filename === 'string' && filename) {
+      this.downloadFilename = filename;
+    }
+    const safeFiles = Number.isFinite(files) ? Math.max(0, Math.floor(files)) : 0;
+    const safeDirs = Number.isFinite(dirs) ? Math.max(0, Math.floor(dirs)) : 0;
+    const safeBytes = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
+    if (safeFiles === 0 && safeDirs === 0) {
+      this.showProgress(t('sftp.archiveScanning', { name: this.downloadFilename }), 0);
+      return;
+    }
+    this.showProgress(
+      t('sftp.archiveScanningProgress', {
+        files: safeFiles,
+        dirs: safeDirs,
+        size: this.formatSize(safeBytes),
+      }),
+      0
+    );
+  }
+
+  private onDownloadStart(filename: string, isArchive = false): void {
+    if (this.downloadCancelRequested) return;
+    this.downloadFilename = filename;
+    this.downloadIsArchive = isArchive;
+    this.downloadChunks = [];
+    this.showProgress(
+      t(isArchive ? 'sftp.archiving' : 'sftp.downloading', { name: filename }),
+      0
+    );
+  }
+
+  private onDownloadProgress(
+    loaded: number,
+    total: number,
+    isArchive = false,
+    completedFiles?: number,
+    totalFiles?: number
+  ): void {
+    if (this.downloadCancelRequested) return;
+    if (isArchive || this.downloadIsArchive) {
+      const percent = total > 0 ? Math.min(100, (loaded / total) * 100) : 0;
+      const progressPercent = this.container.querySelector('#sftp-progress-percent')!;
+      const progressBar = this.container.querySelector('#sftp-progress-bar')! as HTMLElement;
+      const progressText = this.container.querySelector('#sftp-progress-text')!;
+
+      progressPercent.textContent = Math.round(percent) + '%';
+      progressBar.style.width = percent + '%';
+
+      const loadedStr = this.formatSize(loaded);
+      const totalStr = this.formatSize(total);
+      if (
+        typeof completedFiles === 'number' &&
+        typeof totalFiles === 'number' &&
+        totalFiles > 0
+      ) {
+        progressText.textContent = t('sftp.archiveProgress', {
+          name: this.downloadFilename,
+          completed: completedFiles,
+          total: totalFiles,
+          loaded: loadedStr,
+          totalSize: totalStr,
+        });
+      } else {
+        progressText.textContent = `${t('sftp.archiving', { name: this.downloadFilename })} (${loadedStr} / ${totalStr})`;
+      }
+      return;
+    }
     this.updateProgress(loaded, total);
   }
 
-  private onDownloadDone(filename: string): void {
+  private onDownloadDone(
+    filename: string,
+    options: { isArchive?: boolean; skippedCount?: number } = {}
+  ): void {
     if (this.downloadCancelRequested || !this.downloadWaiter) {
       this.downloadChunks = [];
       this.downloadFilename = '';
       this.downloadActive = false;
+      this.downloadIsArchive = false;
       this.downloadCancelRequested = false;
       this.hideProgress();
       this.setIdleStatus(t('sftp.downloadCancelled'));
@@ -1862,7 +2074,10 @@ export class SFTPPanel {
       return;
     }
 
-    const blob = new Blob(this.downloadChunks, { type: 'application/octet-stream' });
+    const isArchive = options.isArchive === true || this.downloadIsArchive;
+    const blob = new Blob(this.downloadChunks, {
+      type: isArchive ? 'application/zip' : 'application/octet-stream',
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -1875,8 +2090,14 @@ export class SFTPPanel {
     this.downloadChunks = [];
     this.downloadFilename = '';
     this.downloadActive = false;
+    this.downloadIsArchive = false;
     this.hideProgress();
     this.setIdleStatus(this.getItemsStatus());
+    if (options.skippedCount && options.skippedCount > 0) {
+      notify(t('sftp.archiveSkippedNotice', { name: filename, skipped: options.skippedCount }), {
+        variant: 'warning',
+      });
+    }
     this.resolveDownloadWaiter();
   }
 
@@ -1884,6 +2105,7 @@ export class SFTPPanel {
     this.downloadChunks = [];
     this.downloadFilename = '';
     this.downloadActive = false;
+    this.downloadIsArchive = false;
     this.downloadCancelRequested = false;
     this.hideProgress();
     this.setIdleStatus(t('sftp.downloadCancelled'));

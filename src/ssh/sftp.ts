@@ -360,16 +360,16 @@ export class SFTPClient {
   }
 
   // SSH_FXP_STAT
-  async stat(path: string): Promise<Uint8Array> {
+  async stat(path: string, options?: SFTPRequestOptions): Promise<Uint8Array> {
     const reqId = this.nextRequestId();
     const pathBytes = encodeString(path);
     const payload = new Uint8Array(pathBytes.length);
     payload.set(pathBytes);
-    return this.sendRequest(reqId, SSH_FXP_STAT, payload);
+    return this.sendRequest(reqId, SSH_FXP_STAT, payload, options);
   }
 
-  async lstat(path: string): Promise<Uint8Array> {
-    return this.sendRequest(this.nextRequestId(), 7, encodeString(path));
+  async lstat(path: string, options?: SFTPRequestOptions): Promise<Uint8Array> {
+    return this.sendRequest(this.nextRequestId(), 7, encodeString(path), options);
   }
 
   async setPermissions(path: string, permissions: number): Promise<Uint8Array> {
@@ -382,7 +382,12 @@ export class SFTPClient {
   }
 
   // SSH_FXP_OPEN
-  async openFile(path: string, flags: number, permissions?: number): Promise<Uint8Array> {
+  async openFile(
+    path: string,
+    flags: number,
+    permissions?: number,
+    options?: SFTPRequestOptions
+  ): Promise<Uint8Array> {
     const reqId = this.nextRequestId();
     const pathBytes = encodeString(path);
     // pflags(4) + attribute flags(4) + optional creation permissions(4).
@@ -394,11 +399,16 @@ export class SFTPClient {
     offset += 4;
     writeUint32(payload, offset, permissions === undefined ? 0 : SSH_FILEXFER_ATTR_PERMISSIONS);
     if (permissions !== undefined) writeUint32(payload, offset + 4, permissions);
-    return this.sendRequest(reqId, SSH_FXP_OPEN, payload);
+    return this.sendRequest(reqId, SSH_FXP_OPEN, payload, options);
   }
 
   // SSH_FXP_READ
-  async readFile(handle: Uint8Array, offset: number, length: number): Promise<Uint8Array> {
+  async readFile(
+    handle: Uint8Array,
+    offset: number,
+    length: number,
+    options?: SFTPRequestOptions
+  ): Promise<Uint8Array> {
     const reqId = this.nextRequestId();
     const payload = new Uint8Array(4 + handle.length + 8 + 4);
     let pos = 0;
@@ -412,7 +422,7 @@ export class SFTPClient {
     writeUint32(payload, pos, offset);
     pos += 4;
     writeUint32(payload, pos, length);
-    return this.sendRequest(reqId, SSH_FXP_READ, payload);
+    return this.sendRequest(reqId, SSH_FXP_READ, payload, options);
   }
 
   // SSH_FXP_WRITE

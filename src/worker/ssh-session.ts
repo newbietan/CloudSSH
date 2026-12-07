@@ -2357,6 +2357,9 @@ export class SSHSession {
       case 'sftp_download':
         await this.sftpHandler.downloadFile(msg.path);
         break;
+      case 'sftp_download_archive':
+        await this.sftpHandler.downloadArchive(msg.paths, msg.filename);
+        break;
       case 'sftp_edit_read':
         await this.sftpHandler.editReadFile(msg.path);
         break;
@@ -2477,6 +2480,7 @@ export class SSHSession {
       case 'sftp_stat':
         return 'stat';
       case 'sftp_download':
+      case 'sftp_download_archive':
       case 'sftp_download_cancel':
         return 'download';
       case 'sftp_edit_read':
@@ -2507,6 +2511,18 @@ export class SSHSession {
 
     const details: Record<string, unknown> = { operation };
     if (typeof msg.path === 'string') details.path = msg.path.slice(0, 4096);
+    if (msg.type === 'sftp_download_archive') {
+      details.archive = true;
+      if (typeof msg.filename === 'string') details.filename = msg.filename.slice(0, 255);
+      if (Array.isArray(msg.paths)) {
+        const stringPaths = msg.paths.filter((p): p is string => typeof p === 'string');
+        details.pathCount = stringPaths.length;
+        if (stringPaths.length > 0) {
+          details.path = stringPaths[0].slice(0, 4096);
+          details.paths = stringPaths.slice(0, 20).map((p) => p.slice(0, 512));
+        }
+      }
+    }
     if (typeof msg.oldPath === 'string') details.oldPath = msg.oldPath.slice(0, 4096);
     if (typeof msg.newPath === 'string') details.newPath = msg.newPath.slice(0, 4096);
     if (typeof msg.size === 'number' && Number.isFinite(msg.size))
