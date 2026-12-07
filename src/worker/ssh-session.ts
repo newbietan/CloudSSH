@@ -2271,7 +2271,7 @@ export class SSHSession {
 
       this.recordUserActivity();
 
-      if (!parsed?.type || !parsed.type.startsWith('sftp_')) {
+      if (typeof parsed?.type !== 'string' || !parsed.type.startsWith('sftp_')) {
         this.sendSFTPError('protocol', 'Invalid SFTP message type');
         return;
       }
@@ -2282,14 +2282,16 @@ export class SSHSession {
         return;
       }
 
-      if (parsed.type === 'sftp_upload_cancel') {
+      if (parsed.type === 'sftp_upload_cancel' && parsed.requestId === undefined) {
         if (!(await this.auditSFTPRequest(parsed))) return;
         void this.sftpHandler?.uploadCancel();
         return;
       }
 
+      const requestId = this.getSFTPRequestId(parsed);
+      // A batch cancellation is ordered after any pending OPEN/END, unlike the legacy cancel.
       this.enqueueSFTPTask(this.getSFTPOperation(parsed.type), () =>
-        this.handleSFTPMessage(parsed)
+        this.handleSFTPMessage(parsed, requestId), requestId
       );
       return;
     }
@@ -2307,14 +2309,19 @@ export class SSHSession {
     });
   }
 
-  private async handleSFTPMessage(msg: any): Promise<void> {
-    const requestId =
-      msg.type === 'sftp_stat' &&
-      typeof msg.requestId === 'string' &&
-      msg.requestId.length > 0 &&
-      msg.requestId.length <= 64
-        ? msg.requestId
-        : undefined;
+  private getSFTPRequestId(msg: any): string | undefined {
+    const tagged = msg.type === 'sftp_stat' || msg.type === 'sftp_upload_cancel' ||
+      (msg.type === 'sftp_mkdir' && msg.ensureDirectory === true);
+    return tagged && typeof msg.requestId === 'string' && msg.requestId.length > 0 &&
+      msg.requestId.length <= 64 ? msg.requestId : undefined;
+  }
+
+  private async handleSFTPMessage(msg: any, requestId = this.getSFTPRequestId(msg)): Promise<void> {
+    if (!requestId && ((msg.type === 'sftp_mkdir' && msg.ensureDirectory === true) ||
+        (msg.type === 'sftp_upload_cancel' && msg.requestId !== undefined))) {
+      this.sendSFTPError(this.getSFTPOperation(msg.type), 'Invalid SFTP request ID');
+      return;
+    }
     if (this.state !== 'ready') {
       this.sendSFTPError(this.getSFTPOperation(msg.type), 'SSH 连接未就绪', requestId);
       return;
@@ -2367,7 +2374,7 @@ export class SSHSession {
         );
         break;
       case 'sftp_upload_cancel':
-        await this.sftpHandler.uploadCancel(msg.deletePartial === true);
+        await this.sftpHandler.uploadCancel(!requestId && msg.deletePartial === true, requestId);
         break;
       case 'sftp_delete':
         await this.sftpHandler.deletePath(msg.path);
@@ -2376,7 +2383,11 @@ export class SSHSession {
         await this.sftpHandler.renamePath(msg.oldPath, msg.newPath);
         break;
       case 'sftp_mkdir':
-        await this.sftpHandler.makeDirectory(msg.path);
+        if (msg.ensureDirectory === true && requestId) {
+          await this.sftpHandler.ensureUploadDirectory(msg.path, requestId);
+        } else if (msg.ensureDirectory !== true) {
+          await this.sftpHandler.makeDirectory(msg.path);
+        }
         break;
       case 'sftp_rmdir':
         await this.sftpHandler.removeDirectory(msg.path);
@@ -2431,7 +2442,7 @@ export class SSHSession {
     );
   }
 
-  private enqueueSFTPTask(operation: string, task: () => Promise<void> | void): void {
+  private enqueueSFTPTask(operation: string, task: () => Promise<void> | void, requestId?: string): void {
     const run = this.sftpTaskQueue.then(async () => {
       await task();
     });
@@ -2439,7 +2450,7 @@ export class SSHSession {
     this.sftpTaskQueue = run.catch((error) => {
       const errMsg = error instanceof Error ? error.message : String(error);
       this.sendDebug(`SFTP task ERROR: ${errMsg}`);
-      this.sendSFTPError(operation, `SFTP 操作失败: ${errMsg}`);
+      this.sendSFTPError(operation, `SFTP 操作失败: ${errMsg}`, requestId);
     });
   }
 

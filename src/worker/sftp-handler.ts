@@ -1,3 +1,4 @@
+import { isSFTPDropDirectoryPath } from '../sftp-drop-policy';
 import { getSFTPUploadPolicy } from '../sftp-upload-policy';
 import type { SSHChannel } from '../ssh/channel';
 import { estimateSFTPEntryBytes, SFTPClient } from '../ssh/sftp';
@@ -22,6 +23,7 @@ import {
   SSH_FXP_HANDLE,
   SSH_FXP_NAME,
   SSH_FXP_STATUS,
+  SSH_S_IFMT,
 } from '../ssh/sftp-types';
 
 const DOWNLOAD_CHUNK_SIZE = 128 * 1024;
@@ -941,7 +943,7 @@ export class SFTPHandler {
   }
 
   // Cancel upload
-  async uploadCancel(deletePartial: boolean = false): Promise<void> {
+  async uploadCancel(deletePartial: boolean = false, requestId?: string): Promise<void> {
     try {
       await this.drainUploadWrites();
       await this.closeUploadHandle();
@@ -956,7 +958,7 @@ export class SFTPHandler {
 
     this.resetUploadState();
 
-    this.sendJSON({ type: 'sftp_upload_cancelled' });
+    this.sendJSON({ type: 'sftp_upload_cancelled', ...(requestId ? { requestId } : {}) });
   }
 
   // Delete file
@@ -1032,6 +1034,48 @@ export class SFTPHandler {
     } catch (e) {
       this.sendError('mkdir', '创建目录失败: ' + (e instanceof Error ? e.message : String(e)));
     }
+  }
+
+  /** Merge only a real directory at this component. SFTP v3 cannot pin ancestors against remote races. */
+  async ensureUploadDirectory(path: unknown, requestId: string): Promise<void> {
+    if (!this.ready || !isSFTPDropDirectoryPath(path)) {
+      this.sendError('mkdir', 'Upload directory is unavailable', undefined, requestId);
+      return;
+    }
+
+    const readKind = async () => {
+      const response = await this.sftp.lstat(path);
+      if (response[0] === SSH_FXP_ATTRS) {
+        const { permissions } = this.sftp.parseAttrsResponse(response);
+        if (permissions === undefined || (permissions & SSH_S_IFMT) === 0) return 'unknown';
+        return getFileTypeFromPermissions(permissions);
+      }
+      if (response[0] === SSH_FXP_STATUS &&
+          this.sftp.parseStatusResponse(response).code === SSH_FX_NO_SUCH_FILE) return 'missing';
+      return 'unknown';
+    };
+
+    try {
+      let kind = await readKind();
+      if (kind === 'missing') {
+        const response = await this.sftp.mkdir(path);
+        // Some servers return a generic failure if another client created it after LSTAT.
+        kind = response[0] === SSH_FXP_STATUS && this.sftp.parseStatusResponse(response).code === SSH_FX_OK
+          ? 'dir'
+          : await readKind();
+      }
+      if (kind === 'dir') {
+        this.sendJSON({ type: 'sftp_mkdir_result', path, success: true, requestId });
+        return;
+      }
+      if (kind === 'file' || kind === 'link') {
+        this.sendError('mkdir', 'Upload path is not a regular directory', 'not_directory', requestId);
+        return;
+      }
+    } catch {
+      // Return a fixed, correlated error. Do not forward arbitrary server text.
+    }
+    this.sendError('mkdir', 'Could not prepare upload directory', undefined, requestId);
   }
 
   /**
