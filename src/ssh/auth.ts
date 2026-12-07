@@ -292,6 +292,34 @@ export class SSHAuth {
   }
 
   /**
+   * 解析并校验私钥（可附带 OpenSSH 用户证书），返回算法类型与标准 SHA-256 公钥指纹。
+   * 用于凭据库保存/轮换时提前校验格式，并生成可供运维核对的公开元数据。
+   */
+  static async inspectPrivateKey(rawInput: string): Promise<{
+    keyType: string;
+    fingerprint: string;
+    hasCertificate: boolean;
+  }> {
+    const { privateKey, certificate } = extractPrivateKeyAndCertificate(rawInput);
+    const { publicKeyBlob, keyType } = await SSHAuth.parsePrivateKey(privateKey);
+
+    if (certificate) {
+      const certInfo = parseOpenSshUserCertificate(certificate);
+      if (!SSHAuth.bytesEqual(publicKeyBlob, certInfo.publicKeyBlob)) {
+        throw new Error('私钥与证书不匹配：证书公钥与私钥不一致');
+      }
+    }
+
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', publicKeyBlob));
+    const fingerprint = `SHA256:${btoa(String.fromCharCode(...hash)).replace(/=+$/, '')}`;
+    return {
+      keyType,
+      fingerprint,
+      hasCertificate: Boolean(certificate),
+    };
+  }
+
+  /**
    * Build a public key auth request for any supported key type (RFC 4252 §7).
    * Automatically detects key type from the private key PEM.
    *

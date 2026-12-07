@@ -90,6 +90,7 @@ class FakeSql {
         cf_access_client_id: values[13],
         cf_access_client_secret: values[14],
         cf_ssh_ca_team: values[15],
+        credential_id: values[16] ?? null,
         created_at: '2026-05-18T00:00:00.000Z',
         updated_at: '2026-05-18T00:00:00.000Z',
       };
@@ -98,10 +99,13 @@ class FakeSql {
     if (query.includes('SELECT id FROM servers WHERE jump_server_id = ?')) {
       return { toArray: () => (this.referencedAsJump ? [{ id: 99 }] : []) };
     }
-    if (query.includes('FROM servers WHERE user_id = ? ORDER BY id DESC LIMIT 1')) {
+    if (
+      query.includes('WHERE s.user_id = ? ORDER BY s.id DESC LIMIT 1') ||
+      query.includes('FROM servers WHERE user_id = ? ORDER BY id DESC LIMIT 1')
+    ) {
       return { toArray: () => (this.storedServer ? [this.storedServer] : []) };
     }
-    if (query.includes('FROM servers WHERE id = ?')) {
+    if (query.includes('FROM servers WHERE id = ?') || query.includes('WHERE s.id = ?')) {
       return { toArray: () => (this.storedServer ? [this.storedServer] : []) };
     }
     return { toArray: () => [] };
