@@ -16,6 +16,12 @@
   display: none;
 }
 
+/* Header/menu action buttons carry Tailwind flex and liquid-glass inline-flex rules;
+   ensure native [hidden] always suppresses unavailable entries such as admin GitHub binding. */
+.user-space-menu-action[hidden] {
+  display: none !important;
+}
+
 .app-loading-spinner {
   display: inline-block;
   width: 28px;
@@ -3196,8 +3202,8 @@ html[data-theme="standard-light"] .drawer-segmented-lens {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
 
-/* 桌面端悬浮玻璃灵动岛（Glass Dynamic Island） */
-@media (min-width: 768px) {
+/* 桌面端悬浮玻璃灵动岛（Glass Dynamic Island）；触屏平板（<=1180px 且 pointer: coarse）使用移动菜单 */
+@media (min-width: 1181px), (min-width: 768px) and (pointer: fine) {
   .user-space-header-actions #user-theme-selector {
     position: absolute;
     width: 1px;
@@ -3765,7 +3771,9 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   .server-card,
   .cyber-button,
   .connect-btn,
-  .tab-item {
+  .terminal-input,
+  .tab-item,
+  .app-dialog__panel {
     transition: none !important;
   }
 }
@@ -4714,6 +4722,12 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     .user-space-header-actions
   ) {
     background: var(--bg-elevated);
+  }
+
+  /* 移动端弹窗面板已是纯白不透明底色，内部控件无需再对纯白背景做软件 backdrop blur */
+  html[data-theme="liquid-glass"] body .app-modal__panel :is(.terminal-input, .cyber-button:not(.text-error)) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .mobile-only:not(.hidden) {

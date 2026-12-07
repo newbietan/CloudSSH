@@ -1,7 +1,25 @@
+import {
+  buildArchiveFilename,
+  getSFTPPathLeaf,
+  getSFTPPathParent,
+  isValidSFTPArchivePath,
+  isValidSFTPChildName,
+  MAX_SFTP_ARCHIVE_PATH_BYTES,
+  sanitizeArchiveFilename,
+  utf8ByteLength,
+} from '../sftp-download-policy';
+import { isSFTPDropDirectoryPath } from '../sftp-drop-policy';
 import { getSFTPUploadPolicy } from '../sftp-upload-policy';
 import type { SSHChannel } from '../ssh/channel';
 import { estimateSFTPEntryBytes, SFTPClient } from '../ssh/sftp';
+import { SFTPArchiveBudget, type SFTPArchiveBudgetPolicy } from './sftp-archive-budget';
 import { SFTPDeleteBudget } from './sftp-delete-budget';
+import {
+  estimateZipArchiveSize,
+  estimateZipDirectoryBytes,
+  estimateZipFileBytes,
+  StreamingZipWriter,
+} from './sftp-zip';
 import {
   formatFileSize,
   formatPermissions,
@@ -12,6 +30,7 @@ import {
   SSH_FX_FAILURE,
   SSH_FX_NO_SUCH_FILE,
   SSH_FX_OK,
+  SSH_FX_PERMISSION_DENIED,
   SSH_FXF_CREAT,
   SSH_FXF_EXCL,
   SSH_FXF_READ,
@@ -22,11 +41,34 @@ import {
   SSH_FXP_HANDLE,
   SSH_FXP_NAME,
   SSH_FXP_STATUS,
+  SSH_S_IFDIR,
+  SSH_S_IFLNK,
+  SSH_S_IFMT,
+  SSH_S_IFREG,
 } from '../ssh/sftp-types';
 
 const DOWNLOAD_CHUNK_SIZE = 128 * 1024;
 const DOWNLOAD_CONCURRENCY = 8;
 const DOWNLOAD_PROGRESS_CHUNKS = 8;
+const ARCHIVE_SCAN_PROGRESS_INTERVAL_MS = 250;
+const ARCHIVE_DOWNLOAD_PROGRESS_INTERVAL_MS = 200;
+
+type PlannedArchiveEntry =
+  | {
+      kind: 'dir';
+      remotePath: string;
+      zipPath: string;
+      mtime: number;
+      permissions?: number;
+    }
+  | {
+      kind: 'file';
+      remotePath: string;
+      zipPath: string;
+      size: number;
+      mtime: number;
+      permissions?: number;
+    };
 // Count limits remain independent: tunnel writes use 32KiB chunks (512KiB total),
 // while direct writes retain 128KiB chunks (2MiB total).
 export const MAX_IN_FLIGHT_TUNNEL_WRITES = getSFTPUploadPolicy(true).maxInFlightWrites;
@@ -601,6 +643,541 @@ export class SFTPHandler {
     this.downloadCancelled = true;
   }
 
+  /**
+   * 打包下载选中的文件夹及/或文件（两阶段有界扫描 + 流式 STORE ZIP 输出）。
+   * - 仅允许 depth=0 显式选中的顶层软链接解引用一次；子目录中的软链接与特殊文件（FIFO/Socket/设备）一律跳过。
+   * - 整棵树共享条目、深度、请求数、总字节数与超时预算，超过上限在开始传输前快速失败。
+   * - 文件正文不缓存在 DO 内存中，逐块流式写入浏览器二进制通道。
+   */
+  async downloadArchive(
+    pathsInput: unknown,
+    filenameInput?: unknown,
+    budgetPolicy?: Partial<SFTPArchiveBudgetPolicy>
+  ): Promise<void> {
+    if (!this.ready) {
+      this.sendError('download', 'SFTP 未就绪');
+      return;
+    }
+
+    const budget = new SFTPArchiveBudget(budgetPolicy);
+
+    if (!Array.isArray(pathsInput) || pathsInput.length === 0) {
+      this.sendError('download', '未选择可打包下载的项目');
+      return;
+    }
+    if (pathsInput.length > budget.policy.maxTopLevelPaths) {
+      this.sendError(
+        'download',
+        `单次最多选择 ${budget.policy.maxTopLevelPaths} 个顶层项目打包下载`
+      );
+      return;
+    }
+
+    const uniquePaths: Array<{ remotePath: string; leaf: string }> = [];
+    const seenPaths = new Set<string>();
+    const seenTopLevelNames = new Set<string>();
+    for (const rawPath of pathsInput) {
+      if (!isValidSFTPArchivePath(rawPath)) {
+        this.sendError('download', '打包下载包含无效路径');
+        return;
+      }
+      if (seenPaths.has(rawPath)) continue;
+      seenPaths.add(rawPath);
+
+      const leaf = getSFTPPathLeaf(rawPath);
+      if (!isValidSFTPChildName(leaf)) {
+        this.sendError('download', '打包下载包含无效文件名');
+        return;
+      }
+      if (seenTopLevelNames.has(leaf)) {
+        this.sendError('download', `打包下载包含重名顶层项目：${leaf}`);
+        return;
+      }
+      seenTopLevelNames.add(leaf);
+      uniquePaths.push({ remotePath: rawPath, leaf });
+    }
+
+    const fallbackFilename =
+      uniquePaths.length === 1
+        ? buildArchiveFilename('/', [uniquePaths[0].leaf])
+        : buildArchiveFilename(
+            getSFTPPathParent(uniquePaths[0].remotePath),
+            uniquePaths.map((item) => item.leaf)
+          );
+    const archiveFilename = sanitizeArchiveFilename(filenameInput, fallbackFilename);
+
+    this.downloadCancelled = false;
+
+    try {
+      const plan: PlannedArchiveEntry[] = [];
+      let plannedFiles = 0;
+      let plannedDirs = 0;
+      let plannedFileBytes = 0;
+      let skippedCount = 0;
+      let lastScanReportAt = 0;
+
+      const emitScanProgress = (force = false): void => {
+        const now = Date.now();
+        if (!force && now - lastScanReportAt < ARCHIVE_SCAN_PROGRESS_INTERVAL_MS) return;
+        lastScanReportAt = now;
+        this.sendJSON({
+          type: 'sftp_download_scan',
+          filename: archiveFilename,
+          files: plannedFiles,
+          dirs: plannedDirs,
+          bytes: plannedFileBytes,
+        });
+      };
+
+      const scanArchiveDirectory = async (
+        dirPath: string,
+        zipPrefix: string,
+        depth: number,
+        dirMtime: number,
+        dirPermissions: number | undefined,
+        failOnAccessError: boolean
+      ): Promise<void> => {
+        this.throwIfDownloadCancelled();
+        budget.checkDepth(depth);
+        budget.takeRequests(2); // Reserve OPENDIR + mandatory cleanup CLOSE.
+
+        const openResp = await this.sftp.openDir(dirPath, { deadline: budget.deadline });
+        this.throwIfDownloadCancelled();
+        const openType = openResp[0];
+        if (openType === SSH_FXP_STATUS) {
+          const status = this.sftp.parseStatusResponse(openResp);
+          if (
+            !failOnAccessError &&
+            (status.code === SSH_FX_NO_SUCH_FILE || status.code === SSH_FX_PERMISSION_DENIED)
+          ) {
+            skippedCount++;
+            return;
+          }
+          throw new Error(status.message);
+        }
+        if (openType !== SSH_FXP_HANDLE) {
+          throw new Error('打开目录失败');
+        }
+
+        const handle = this.sftp.parseHandleResponse(openResp);
+        let entries: SFTPFileEntry[] = [];
+        try {
+          const result = await this.sftp.listAllEntries(
+            handle,
+            budget.policy.maxDirectoryEntries,
+            {
+              deadline: budget.deadline,
+              beforeRequest: () => {
+                this.throwIfDownloadCancelled();
+                budget.takeRequests();
+              },
+            }
+          );
+          if (result.isTruncated) {
+            throw new Error('目录条目过多，超出单目录扫描上限');
+          }
+          entries = result.entries;
+          budget.takeListingBytes(
+            entries.reduce((bytes, entry) => bytes + estimateSFTPEntryBytes(entry), 0)
+          );
+        } finally {
+          await this.sftp
+            .closeHandle(handle, {
+              deadline: Math.min(budget.deadline + 5000, Date.now() + 5000),
+            })
+            .catch(() => {});
+        }
+
+        const dirZipPath = `${zipPrefix}/`;
+        budget.takeEntries(1);
+        budget.takeArchiveBytes(estimateZipDirectoryBytes(dirZipPath));
+        plan.push({
+          kind: 'dir',
+          remotePath: dirPath,
+          zipPath: dirZipPath,
+          mtime: dirMtime,
+          permissions: dirPermissions,
+        });
+        plannedDirs++;
+        emitScanProgress();
+
+        entries.sort((a, b) =>
+          a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0
+        );
+
+        for (const entry of entries) {
+          this.throwIfDownloadCancelled();
+          if (entry.filename === '.' || entry.filename === '..') continue;
+          if (!isValidSFTPChildName(entry.filename)) {
+            throw new Error('Invalid SFTP directory entry name');
+          }
+
+          const childPath =
+            dirPath === '/' ? `/${entry.filename}` : `${dirPath}/${entry.filename}`;
+          if (utf8ByteLength(childPath) > MAX_SFTP_ARCHIVE_PATH_BYTES) {
+            throw new Error('打包文件路径超过长度上限');
+          }
+          const childZipPath = `${zipPrefix}/${entry.filename}`;
+
+          let attrs = entry.attrs;
+          if (attrs.permissions === undefined) {
+            budget.takeRequests();
+            const lstatResp = await this.sftp.lstat(childPath, { deadline: budget.deadline });
+            this.throwIfDownloadCancelled();
+            if (lstatResp[0] !== SSH_FXP_ATTRS) {
+              skippedCount++;
+              continue;
+            }
+            attrs = this.sftp.parseAttrsResponse(lstatResp);
+          }
+
+          const mode = attrs.permissions;
+          const typeBits = mode !== undefined ? mode & SSH_S_IFMT : 0;
+          if (typeBits === SSH_S_IFDIR) {
+            await scanArchiveDirectory(
+              childPath,
+              childZipPath,
+              depth + 1,
+              attrs.mtime ?? 0,
+              mode,
+              false
+            );
+          } else if (typeBits === SSH_S_IFREG) {
+            const size = attrs.size ?? 0;
+            budget.takeEntries(1);
+            budget.takeArchiveBytes(estimateZipFileBytes(childZipPath, size));
+            plan.push({
+              kind: 'file',
+              remotePath: childPath,
+              zipPath: childZipPath,
+              size,
+              mtime: attrs.mtime ?? 0,
+              permissions: mode,
+            });
+            plannedFiles++;
+            plannedFileBytes += size;
+            emitScanProgress();
+          } else {
+            // Skip nested symlinks (prevent loops/escapes) and special files (FIFO/socket/device).
+            skippedCount++;
+          }
+        }
+      };
+
+      emitScanProgress(true);
+
+      const singleTopLevel = uniquePaths.length === 1;
+      for (const { remotePath, leaf } of uniquePaths) {
+        this.throwIfDownloadCancelled();
+        budget.takeRequests();
+        const lstatResp = await this.sftp.lstat(remotePath, { deadline: budget.deadline });
+        this.throwIfDownloadCancelled();
+
+        if (lstatResp[0] === SSH_FXP_STATUS) {
+          const status = this.sftp.parseStatusResponse(lstatResp);
+          if (
+            !singleTopLevel &&
+            (status.code === SSH_FX_NO_SUCH_FILE || status.code === SSH_FX_PERMISSION_DENIED)
+          ) {
+            skippedCount++;
+            continue;
+          }
+          throw new Error(status.message);
+        }
+        if (lstatResp[0] !== SSH_FXP_ATTRS) {
+          throw new Error('获取文件信息失败');
+        }
+
+        let attrs = this.sftp.parseAttrsResponse(lstatResp);
+        let mode = attrs.permissions;
+        let typeBits = mode !== undefined ? mode & SSH_S_IFMT : SSH_S_IFREG;
+
+        // Only top-level explicitly selected symlinks may be dereferenced once.
+        if (typeBits === SSH_S_IFLNK) {
+          budget.takeRequests();
+          const statResp = await this.sftp.stat(remotePath, { deadline: budget.deadline });
+          this.throwIfDownloadCancelled();
+          if (statResp[0] === SSH_FXP_STATUS) {
+            const status = this.sftp.parseStatusResponse(statResp);
+            if (!singleTopLevel) {
+              skippedCount++;
+              continue;
+            }
+            throw new Error(status.message);
+          }
+          if (statResp[0] !== SSH_FXP_ATTRS) {
+            throw new Error('解析符号链接目标失败');
+          }
+          attrs = this.sftp.parseAttrsResponse(statResp);
+          mode = attrs.permissions;
+          typeBits = mode !== undefined ? mode & SSH_S_IFMT : SSH_S_IFREG;
+        }
+
+        if (typeBits === SSH_S_IFDIR) {
+          await scanArchiveDirectory(
+            remotePath,
+            leaf,
+            1,
+            attrs.mtime ?? 0,
+            mode,
+            singleTopLevel
+          );
+        } else if (mode === undefined || typeBits === SSH_S_IFREG) {
+          const size = attrs.size ?? 0;
+          budget.takeEntries(1);
+          budget.takeArchiveBytes(estimateZipFileBytes(leaf, size));
+          plan.push({
+            kind: 'file',
+            remotePath,
+            zipPath: leaf,
+            size,
+            mtime: attrs.mtime ?? 0,
+            permissions: mode,
+          });
+          plannedFiles++;
+          plannedFileBytes += size;
+          emitScanProgress();
+        } else {
+          skippedCount++;
+        }
+      }
+
+      this.throwIfDownloadCancelled();
+      if (plan.length === 0) {
+        this.sendError('download', '没有可下载的文件或文件夹');
+        return;
+      }
+
+      const estimatedArchiveSize = estimateZipArchiveSize(plan);
+      if (estimatedArchiveSize > budget.policy.maxTotalBytes) {
+        this.sendError(
+          'download',
+          `打包总大小 (${formatFileSize(estimatedArchiveSize)}) 超过上限，最大支持 ${formatFileSize(budget.policy.maxTotalBytes)}`
+        );
+        return;
+      }
+
+      this.sendJSON({
+        type: 'sftp_download_start',
+        filename: archiveFilename,
+        size: estimatedArchiveSize,
+        isArchive: true,
+        totalFiles: plannedFiles,
+        totalDirs: plannedDirs,
+        skippedCount,
+      });
+
+      let streamedBytes = 0;
+      let completedFiles = 0;
+      let bytesSinceProgress = 0;
+      let lastProgressAt = 0;
+
+      const emitDownloadProgress = (force = false): void => {
+        const now = Date.now();
+        if (
+          !force &&
+          bytesSinceProgress < DOWNLOAD_CHUNK_SIZE * DOWNLOAD_PROGRESS_CHUNKS &&
+          now - lastProgressAt < ARCHIVE_DOWNLOAD_PROGRESS_INTERVAL_MS
+        ) {
+          return;
+        }
+        bytesSinceProgress = 0;
+        lastProgressAt = now;
+        this.sendJSON({
+          type: 'sftp_download_progress',
+          loaded: streamedBytes,
+          total: Math.max(estimatedArchiveSize, streamedBytes),
+          isArchive: true,
+          completedFiles,
+          totalFiles: plannedFiles,
+        });
+      };
+
+      const zip = new StreamingZipWriter({
+        maxArchiveBytes: budget.policy.maxTotalBytes,
+        emit: (chunk) => {
+          this.sendBinary(chunk);
+          streamedBytes += chunk.length;
+          bytesSinceProgress += chunk.length;
+        },
+      });
+
+      for (const item of plan) {
+        this.throwIfDownloadCancelled();
+        budget.checkTime();
+
+        if (item.kind === 'dir') {
+          zip.addDirectory(item.zipPath, { mtime: item.mtime, mode: item.permissions });
+          emitDownloadProgress();
+          continue;
+        }
+
+        budget.takeRequests(2); // Reserve OPEN + mandatory cleanup CLOSE.
+        const openResp = await this.sftp.openFile(item.remotePath, SSH_FXF_READ, undefined, {
+          deadline: budget.deadline,
+        });
+        this.throwIfDownloadCancelled();
+
+        const openType = openResp[0];
+        if (openType === SSH_FXP_STATUS) {
+          const status = this.sftp.parseStatusResponse(openResp);
+          if (status.code === SSH_FX_NO_SUCH_FILE || status.code === SSH_FX_PERMISSION_DENIED) {
+            // File disappeared or became unreadable before emitting Local File Header; skip cleanly.
+            skippedCount++;
+            continue;
+          }
+          throw new Error(status.message);
+        }
+        if (openType !== SSH_FXP_HANDLE) {
+          throw new Error('打开文件失败');
+        }
+
+        const handle = this.sftp.parseHandleResponse(openResp);
+        try {
+          this.throwIfDownloadCancelled();
+          zip.beginFile(item.zipPath, { mtime: item.mtime, mode: item.permissions });
+          if (item.size > 0) {
+            await this.streamArchiveFileKnownSize(
+              handle,
+              item.size,
+              zip,
+              budget,
+              () => emitDownloadProgress()
+            );
+          } else {
+            await this.streamArchiveFileUntilEOF(handle, zip, budget, () => emitDownloadProgress());
+          }
+          this.throwIfDownloadCancelled();
+          zip.endFile();
+          completedFiles++;
+          emitDownloadProgress();
+        } finally {
+          await this.sftp
+            .closeHandle(handle, {
+              deadline: Math.min(budget.deadline + 5000, Date.now() + 5000),
+            })
+            .catch(() => {});
+        }
+      }
+
+      this.throwIfDownloadCancelled();
+      if (zip.entryCount === 0) {
+        this.sendError('download', '没有可下载的文件或文件夹');
+        return;
+      }
+
+      zip.finish();
+      emitDownloadProgress(true);
+
+      this.sendJSON({
+        type: 'sftp_download_done',
+        filename: archiveFilename,
+        size: streamedBytes,
+        isArchive: true,
+        totalFiles: completedFiles,
+        totalDirs: plannedDirs,
+        skippedCount,
+      });
+    } catch (e) {
+      if (this.downloadCancelled) {
+        this.sendJSON({ type: 'sftp_download_cancelled' });
+        return;
+      }
+      this.sendError('download', '打包下载失败: ' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      this.downloadCancelled = false;
+    }
+  }
+
+  private async streamArchiveFileKnownSize(
+    handle: Uint8Array,
+    fileSize: number,
+    zip: StreamingZipWriter,
+    budget: SFTPArchiveBudget,
+    onProgress: () => void
+  ): Promise<void> {
+    let nextReadOffset = 0;
+    let nextWriteOffset = 0;
+    const inFlight = new Map<number, { length: number; promise: Promise<Uint8Array> }>();
+    const readOptions = {
+      deadline: budget.deadline,
+      onRequest: () => budget.takeRequests(),
+    };
+
+    const scheduleReads = (): void => {
+      while (
+        !this.downloadCancelled &&
+        inFlight.size < DOWNLOAD_CONCURRENCY &&
+        nextReadOffset < fileSize
+      ) {
+        const length = Math.min(DOWNLOAD_CHUNK_SIZE, fileSize - nextReadOffset);
+        const offset = nextReadOffset;
+        inFlight.set(offset, {
+          length,
+          promise: this.readBlock(handle, offset, length, readOptions),
+        });
+        nextReadOffset += length;
+      }
+    };
+
+    scheduleReads();
+
+    try {
+      while (inFlight.size > 0) {
+        this.throwIfDownloadCancelled();
+        budget.checkTime();
+        const current = inFlight.get(nextWriteOffset);
+        if (!current) break;
+
+        const chunkData = await current.promise;
+        inFlight.delete(nextWriteOffset);
+        this.throwIfDownloadCancelled();
+
+        if (chunkData.length > 0) {
+          zip.writeFileChunk(chunkData);
+          onProgress();
+        }
+
+        // Hit EOF earlier than scanned size (file shrank on disk).
+        if (chunkData.length < current.length) {
+          break;
+        }
+
+        nextWriteOffset += current.length;
+        scheduleReads();
+      }
+    } finally {
+      if (inFlight.size > 0) {
+        await Promise.allSettled(Array.from(inFlight.values(), ({ promise }) => promise));
+      }
+    }
+  }
+
+  private async streamArchiveFileUntilEOF(
+    handle: Uint8Array,
+    zip: StreamingZipWriter,
+    budget: SFTPArchiveBudget,
+    onProgress: () => void
+  ): Promise<void> {
+    let offset = 0;
+    const readOptions = {
+      deadline: budget.deadline,
+      onRequest: () => budget.takeRequests(),
+    };
+
+    while (true) {
+      this.throwIfDownloadCancelled();
+      budget.checkTime();
+      const chunkData = await this.readBlock(handle, offset, DOWNLOAD_CHUNK_SIZE, readOptions);
+      this.throwIfDownloadCancelled();
+      if (chunkData.length === 0) break;
+
+      zip.writeFileChunk(chunkData);
+      offset += chunkData.length;
+      onProgress();
+    }
+  }
+
   private throwIfDownloadCancelled(): void {
     if (this.downloadCancelled) {
       throw new Error('Download cancelled');
@@ -690,13 +1267,24 @@ export class SFTPHandler {
     }
   }
 
-  private async readBlock(handle: Uint8Array, offset: number, length: number): Promise<Uint8Array> {
+  private async readBlock(
+    handle: Uint8Array,
+    offset: number,
+    length: number,
+    options?: { deadline?: number; onRequest?: () => void }
+  ): Promise<Uint8Array> {
     const chunks: Uint8Array[] = [];
     let loaded = 0;
 
     while (loaded < length) {
       this.throwIfDownloadCancelled();
-      const readResp = await this.sftp.readFile(handle, offset + loaded, length - loaded);
+      options?.onRequest?.();
+      const readResp =
+        options?.deadline !== undefined
+          ? await this.sftp.readFile(handle, offset + loaded, length - loaded, {
+              deadline: options.deadline,
+            })
+          : await this.sftp.readFile(handle, offset + loaded, length - loaded);
       this.throwIfDownloadCancelled();
       const readType = readResp[0];
 
@@ -941,7 +1529,7 @@ export class SFTPHandler {
   }
 
   // Cancel upload
-  async uploadCancel(deletePartial: boolean = false): Promise<void> {
+  async uploadCancel(deletePartial: boolean = false, requestId?: string): Promise<void> {
     try {
       await this.drainUploadWrites();
       await this.closeUploadHandle();
@@ -956,7 +1544,7 @@ export class SFTPHandler {
 
     this.resetUploadState();
 
-    this.sendJSON({ type: 'sftp_upload_cancelled' });
+    this.sendJSON({ type: 'sftp_upload_cancelled', ...(requestId ? { requestId } : {}) });
   }
 
   // Delete file
@@ -1032,6 +1620,48 @@ export class SFTPHandler {
     } catch (e) {
       this.sendError('mkdir', '创建目录失败: ' + (e instanceof Error ? e.message : String(e)));
     }
+  }
+
+  /** Merge only a real directory at this component. SFTP v3 cannot pin ancestors against remote races. */
+  async ensureUploadDirectory(path: unknown, requestId: string): Promise<void> {
+    if (!this.ready || !isSFTPDropDirectoryPath(path)) {
+      this.sendError('mkdir', 'Upload directory is unavailable', undefined, requestId);
+      return;
+    }
+
+    const readKind = async () => {
+      const response = await this.sftp.lstat(path);
+      if (response[0] === SSH_FXP_ATTRS) {
+        const { permissions } = this.sftp.parseAttrsResponse(response);
+        if (permissions === undefined || (permissions & SSH_S_IFMT) === 0) return 'unknown';
+        return getFileTypeFromPermissions(permissions);
+      }
+      if (response[0] === SSH_FXP_STATUS &&
+          this.sftp.parseStatusResponse(response).code === SSH_FX_NO_SUCH_FILE) return 'missing';
+      return 'unknown';
+    };
+
+    try {
+      let kind = await readKind();
+      if (kind === 'missing') {
+        const response = await this.sftp.mkdir(path);
+        // Some servers return a generic failure if another client created it after LSTAT.
+        kind = response[0] === SSH_FXP_STATUS && this.sftp.parseStatusResponse(response).code === SSH_FX_OK
+          ? 'dir'
+          : await readKind();
+      }
+      if (kind === 'dir') {
+        this.sendJSON({ type: 'sftp_mkdir_result', path, success: true, requestId });
+        return;
+      }
+      if (kind === 'file' || kind === 'link') {
+        this.sendError('mkdir', 'Upload path is not a regular directory', 'not_directory', requestId);
+        return;
+      }
+    } catch {
+      // Return a fixed, correlated error. Do not forward arbitrary server text.
+    }
+    this.sendError('mkdir', 'Could not prepare upload directory', undefined, requestId);
   }
 
   /**

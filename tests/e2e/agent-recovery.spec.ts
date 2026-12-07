@@ -355,3 +355,132 @@ test('busy 自愈同步；同步失败仍能停止当前任务，而不是必须
   await page.locator('#agent-input').fill('next task');
   await expect(page.locator('#agent-send-btn')).toBeEnabled();
 });
+
+test('远端关闭 (1011) 后回退新会话销毁旧面板，交接前序对话、步骤与续接上下文并保持编辑索引对齐', async ({ page }) => {
+  await mount(page, true);
+  await page.evaluate(() => {
+    const { panel, sent, tab } = (window as any).__recovery;
+    panel.sendMessage('配置 xray');
+    const r1 = sent.at(-1).requestId;
+    panel.handleAgentFrame({ subType: 'run_start', runId: 1, requestId: r1 });
+    panel.handleAgentFrame({ subType: 'stream_end', runId: 1, requestId: r1, content: '配置已完成，需要测速吗？' });
+    panel.handleAgentFrame({ subType: 'run_end', runId: 1, requestId: r1, outcome: 'completed' });
+
+    panel.sendMessage('用speedtest进行测速，看一下国际互联速度和国内三网速度');
+    const r2 = sent.at(-1).requestId;
+    panel.handleAgentFrame({ subType: 'run_start', runId: 2, requestId: r2 });
+    panel.handleAgentFrame({ subType: 'executing', runId: 2, requestId: r2, tool: 'execute_command', args: { command: 'command -v speedtest' } });
+    panel.handleAgentFrame({ subType: 'stream_chunk', runId: 2, requestId: r2, content: '正在执行测速' });
+
+    // 模拟 SSH 断开（willReconnect=true）后 tryResume 404 -> 回退重连新会话（resumed=false）
+    tab.terminal.onSessionClosed(new CloseEvent('close', { code: 1011 }), true);
+    tab.terminal.onSessionReady(false);
+    (window as any).__recovery.newPanel = tab.agentPanel;
+    (window as any).__recovery.oldPanel = panel;
+  });
+
+  const switched = await page.evaluate(() => {
+    const { oldPanel, newPanel } = (window as any).__recovery;
+    return {
+      replaced: newPanel !== oldPanel,
+      oldDisposed: oldPanel.disposed,
+      newVisible: newPanel.isOpen,
+    };
+  });
+  expect(switched).toEqual({ replaced: true, oldDisposed: true, newVisible: true });
+  await expect(page.locator('#agent-messages')).toContainText('配置已完成，需要测速吗？');
+  await expect(page.locator('#agent-messages')).toContainText('用speedtest进行测速');
+  await expect(page.locator('.agent-session-notice')).toContainText('SSH 连接已重连');
+  await expect(page.locator('#agent-resume-task-chip')).toBeVisible();
+
+  await page.locator('#agent-input').fill('继续');
+  await page.locator('#agent-send-btn').click();
+
+  const firstNewStart = await page.evaluate(() => (window as any).__recovery.sent.at(-1));
+  expect(firstNewStart).toMatchObject({ type: 'agent_start', message: '继续' });
+  expect(firstNewStart.resumeContext).toContain('配置已完成，需要测速吗？');
+  expect(firstNewStart.resumeContext).toContain('用speedtest进行测速');
+  expect(firstNewStart.resumeContext).toContain('$ command -v speedtest');
+  expect(firstNewStart.resumeContext).toContain('正在执行测速');
+
+  await page.evaluate(() => {
+    const { newPanel, sent } = (window as any).__recovery;
+    const reqId = sent.at(-1).requestId;
+    newPanel.handleAgentFrame({ subType: 'run_start', runId: 1, requestId: reqId });
+    newPanel.handleAgentFrame({ subType: 'stream_end', runId: 1, requestId: reqId, content: '已接续执行测速。' });
+    newPanel.handleAgentFrame({ subType: 'run_end', runId: 1, requestId: reqId, outcome: 'completed' });
+  });
+
+  // 已确认新会话后，旧历史用户消息隐藏编辑按钮；新会话第 0 条用户消息可正常编辑且 userIndex=0
+  await expect(page.locator('[data-restored-user="true"] .agent-user-edit-btn')).toHaveCount(0);
+  const currentUserMsg = page.locator('.agent-message.agent-user:not([data-restored-user="true"])').first();
+  await currentUserMsg.locator('.agent-user-edit-btn').click({ force: true });
+  const editTextarea = currentUserMsg.locator('.agent-user-edit-textarea');
+  await expect(editTextarea).toBeFocused();
+  await editTextarea.fill('改为只测国际互联');
+  await expect(currentUserMsg.locator('.agent-user-edit-save')).toBeEnabled();
+  await currentUserMsg.locator('.agent-user-edit-save').click();
+
+  const editedStart = await page.evaluate(() => (window as any).__recovery.sent.at(-1));
+  expect(editedStart).toMatchObject({ type: 'agent_start', message: '改为只测国际互联', userIndex: 0 });
+  expect(editedStart.resumeContext).toBeUndefined();
+});
+
+test('已完成对话在同标签页重连 (resumed=false) 后保留上下文与界面，不误报任务中断也不留本地草稿', async ({ page }) => {
+  await mount(page, true);
+  await page.evaluate(() => {
+    const { panel, sent, tab } = (window as any).__recovery;
+    panel.sendMessage('检查服务状态');
+    const reqId = sent.at(-1).requestId;
+    panel.handleAgentFrame({ subType: 'run_start', runId: 1, requestId: reqId });
+    panel.handleAgentFrame({ subType: 'stream_end', runId: 1, requestId: reqId, content: '服务运行正常。' });
+    panel.handleAgentFrame({ subType: 'run_end', runId: 1, requestId: reqId, outcome: 'completed' });
+    tab.terminal.onSessionClosed(new CloseEvent('close', { code: 1011 }), true);
+    tab.terminal.onSessionReady(false);
+  });
+
+  await expect(page.locator('#agent-messages')).toContainText('检查服务状态');
+  await expect(page.locator('#agent-messages')).toContainText('服务运行正常。');
+  await expect(page.locator('#agent-resume-task-chip')).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('cloudssh_agent_draft_42_1'))).toBeNull();
+
+  await page.locator('#agent-input').fill('重启 nginx 后再检查');
+  await page.locator('#agent-send-btn').click();
+  const nextStart = await page.evaluate(() => (window as any).__recovery.sent.at(-1));
+  expect(nextStart.resumeContext).toContain('检查服务状态');
+  expect(nextStart.resumeContext).toContain('服务运行正常。');
+});
+
+test('本地中断草稿恢复与跨账号隔离：拒绝错误归属的 carryover，草稿首轮也附带上下文', async ({ page }) => {
+  await mount(page);
+  const crossAccountText = await page.evaluate(async () => {
+    const { AgentPanel } = await (window as any).eval("import('/src/agent/agent-panel.ts')");
+    const { panel } = (window as any).__recovery;
+    panel.sendMessage('ACCOUNT_42_SECRET');
+    const carryover = panel.exportReconnectCarryover();
+    panel.dispose();
+
+    const wrongOwner = new AgentPanel(document.body, true, 1, 99, carryover);
+    wrongOwner.render();
+    const leaked = document.getElementById('agent-messages')?.textContent || '';
+    wrongOwner.dispose();
+    return leaked;
+  });
+  expect(crossAccountText).not.toContain('ACCOUNT_42_SECRET');
+
+  await page.evaluate(async () => {
+    const { AgentPanel } = await (window as any).eval("import('/src/agent/agent-panel.ts')");
+    const sent: any[] = [];
+    const resumed = new AgentPanel(document.body, true, 1, 42);
+    resumed.render();
+    resumed.show();
+    resumed.setWebSocketSend((data: string) => sent.push(JSON.parse(data)));
+    (window as any).__draftRecovery = { resumed, sent };
+  });
+
+  await expect(page.locator('#agent-messages')).toContainText('ACCOUNT_42_SECRET');
+  await page.locator('#agent-resume-task-chip').click();
+  const draftStart = await page.evaluate(() => (window as any).__draftRecovery.sent.at(-1));
+  expect(draftStart.type).toBe('agent_start');
+  expect(draftStart.resumeContext).toContain('ACCOUNT_42_SECRET');
+});

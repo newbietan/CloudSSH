@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
-  emptyAgentSessionState, isAgentSessionState, MAX_AGENT_RECOVERY_TEXT_CHARS,
+  boundAgentUtf8,
+  buildAgentResumeContext,
+  emptyAgentSessionState,
+  isAgentSessionState,
+  MAX_AGENT_RECOVERY_TEXT_CHARS,
+  MAX_AGENT_RESUME_CLIENT_BYTES,
 } from '../src/agent-session-state';
 
 describe('Agent recovery state wire contract', () => {
@@ -22,5 +27,59 @@ describe('Agent recovery state wire contract', () => {
     } },
   ])('rejects malformed state without adopting its task: %j', state => {
     expect(isAgentSessionState(state)).toBe(false);
+  });
+});
+
+describe('Agent reconnect resume context builder', () => {
+  const encoder = new TextEncoder();
+
+  it('returns empty string when there is no conversation or interrupted execution data', () => {
+    expect(buildAgentResumeContext({
+      messages: [],
+      wasInterrupted: false,
+      interruptedSteps: [],
+      partialResponse: '   ',
+    })).toBe('');
+  });
+
+  it('formats conversation turns, interrupted steps, and partial assistant output', () => {
+    const context = buildAgentResumeContext({
+      messages: [
+        { role: 'response', content: 'Configuration updated.' },
+        { role: 'user', content: 'Run speedtest and reboot if needed', hasTerminalSelection: true },
+        { role: 'error', content: 'Connection dropped' },
+      ],
+      wasInterrupted: true,
+      interruptedSteps: ['$ speedtest --accept-license'],
+      partialResponse: 'Testing international node...',
+    });
+
+    expect(context).toContain('interrupted');
+    expect(context).toContain('Assistant: Configuration updated.');
+    expect(context).toContain('User (attached terminal selection): Run speedtest and reboot if needed');
+    expect(context).toContain('System Error: Connection dropped');
+    expect(context).toContain('$ speedtest --accept-license');
+    expect(context).toContain('Testing international node...');
+  });
+
+  it('keeps the newest turn and stays within the UTF-8 byte budget for large CJK histories', () => {
+    const messages = Array.from({ length: 12 }, (_, index) => ({
+      role: index % 2 === 0 ? 'user' : 'response',
+      content: `第${index}轮：${'测试输出'.repeat(600)}`,
+    }));
+    messages.push({ role: 'user', content: '用speedtest进行测速，看一下国际互联速度和国内三网速度' });
+
+    const context = buildAgentResumeContext({
+      messages,
+      wasInterrupted: true,
+      interruptedSteps: ['$ command -v speedtest'],
+    });
+
+    expect(encoder.encode(context).length).toBeLessThanOrEqual(MAX_AGENT_RESUME_CLIENT_BYTES);
+    expect(context).toContain('用speedtest进行测速，看一下国际互联速度和国内三网速度');
+    expect(context).toContain('$ command -v speedtest');
+    expect(context).toContain('earlier messages omitted');
+    expect(boundAgentUtf8('测'.repeat(5000), 1024)).not.toBe('');
+    expect(encoder.encode(boundAgentUtf8('测'.repeat(5000), 1024)).length).toBeLessThanOrEqual(1024);
   });
 });

@@ -1,6 +1,7 @@
 import { RDP_CLIENT_REVISION, RDP_CONNECT_KEY_HEADER, RDP_CONNECT_REVISION, RDP_WS_PROTOCOL, isRdpId, readRdpJson, rdpConnectorSetupFilename, type RdpProfile } from '../rdp-schema';
 import type { Env } from '../types';
 import { getAuthenticatedUser, hasVerifiedAccessContext, resolveAuthMode, userDbRouteKey } from './auth';
+import { currentAdminBinding, readAdminBinding } from './admin-binding-state';
 import { createHtmlResponse } from './html-cache';
 import { parseIdleTimeout } from './idle-timeout';
 import { type RdpLease, rdpDigest, rdpJson } from './rdp-store';
@@ -113,6 +114,7 @@ export async function handleRdp(
   const user = await getAuthenticatedUser(request, env);
   if (!user) return rdpJson({ code: 'authentication_required' }, 401);
   const routeKey = await userDbRouteKey(user);
+  const adminRevision = resolveAuthMode(env, request) === 'cf_access' ? null : currentAdminBinding(request)?.revision ?? '-';
   const db = env.USER_DB.get(env.USER_DB.idFromName(routeKey));
   function call(path: string, method = 'GET', data?: unknown) {
     return db.fetch(new Request(`https://internal/internal/rdp/${path}?user_id=${user?.id}`, {
@@ -127,6 +129,7 @@ export async function handleRdp(
     return db.fetch(new Request(`https://internal/internal/rdp/peer-browser?user_id=${user.id}`, { headers: {
       Upgrade: 'websocket', 'Sec-WebSocket-Protocol': PEER_PROTOCOL, 'X-RDP-Binding': await binding(request, key),
       'X-RDP-Idle': String(parseIdleTimeout(env.IDLE_TIMEOUT)), 'X-RDP-Origin': url.origin,
+      ...(adminRevision ? { 'X-RDP-Admin-Revision': `${routeKey}:${adminRevision}` } : {}),
     } }));
   }
   if (path === API + 'session' && request.method === 'GET') {
@@ -139,6 +142,11 @@ export async function handleRdp(
       idleMs: parseIdleTimeout(env.IDLE_TIMEOUT),
       waitUntil: typeof ctx?.waitUntil === 'function' ? ctx.waitUntil.bind(ctx) : undefined,
       async claim(ticket) {
+        if (adminRevision) {
+          const latest = await readAdminBinding(env).catch(() => undefined);
+          if (latest === undefined || (latest?.revision ?? '-') !== adminRevision ||
+              (latest && String(latest.githubId) !== routeKey)) return null;
+        }
         const response = await call('claim', 'POST', { ticket, binding: digest, supportsDirectPort: true });
         return response.ok ? response.json<RdpLease>() : null;
       },

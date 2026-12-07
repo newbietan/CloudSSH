@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { RDP_CLIENT_REVISION, RDP_CONNECT_KEY_HEADER, RDP_CONNECT_REVISION } from '../../src/rdp-schema';
 import type { RdpConnectGrant } from '../../src/worker/rdp-connect-crypto';
 import { openTestRdpEnvelope, testRdpConnectKey, testRdpGrant } from '../fixtures/rdp-connect';
-import worker from '../../src/worker/index';
+import app from '../../src/worker/index';
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+const worker = withUnboundAdmin(app);
 import { handleRdp, type RdpAssets } from '../../src/worker/rdp-routes';
 import type { Env } from '../../src/types';
 

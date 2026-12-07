@@ -15,7 +15,9 @@ import {
   resolveAuthMode,
 } from '../../src/worker/auth';
 import { UserDBDO } from '../../src/worker/user-db';
-import worker from '../../src/worker/index';
+import app from '../../src/worker/index';
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+const worker = withUnboundAdmin(app);
 
 class FakeAccessSql {
   users: Array<{ id: number; github_id: number; username: string; avatar_url: string | null }> = [];

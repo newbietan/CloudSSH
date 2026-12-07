@@ -1,4 +1,4 @@
-import { emptyAgentSessionState } from '../agent-session-state';
+import { emptyAgentSessionState, MAX_AGENT_RESUME_CLIENT_BYTES } from '../agent-session-state';
 import { MCP_CONTEXT_TTL_MS } from '../mcp-schema';
 import {
   getCipherSpec,
@@ -2232,7 +2232,10 @@ export class SSHSession {
             parsed.timezone,
             parsed.supersede === true,
             typeof parsed.userIndex === 'number' ? parsed.userIndex : undefined,
-            typeof parsed.requestId === 'string' && parsed.requestId.length <= 64 ? parsed.requestId : undefined
+            typeof parsed.requestId === 'string' && parsed.requestId.length <= 64 ? parsed.requestId : undefined,
+            typeof parsed.resumeContext === 'string'
+              ? parsed.resumeContext.slice(0, MAX_AGENT_RESUME_CLIENT_BYTES * 4)
+              : undefined
           );
           return;
         }
@@ -2271,7 +2274,7 @@ export class SSHSession {
 
       this.recordUserActivity();
 
-      if (!parsed?.type || !parsed.type.startsWith('sftp_')) {
+      if (typeof parsed?.type !== 'string' || !parsed.type.startsWith('sftp_')) {
         this.sendSFTPError('protocol', 'Invalid SFTP message type');
         return;
       }
@@ -2282,14 +2285,16 @@ export class SSHSession {
         return;
       }
 
-      if (parsed.type === 'sftp_upload_cancel') {
+      if (parsed.type === 'sftp_upload_cancel' && parsed.requestId === undefined) {
         if (!(await this.auditSFTPRequest(parsed))) return;
         void this.sftpHandler?.uploadCancel();
         return;
       }
 
+      const requestId = this.getSFTPRequestId(parsed);
+      // A batch cancellation is ordered after any pending OPEN/END, unlike the legacy cancel.
       this.enqueueSFTPTask(this.getSFTPOperation(parsed.type), () =>
-        this.handleSFTPMessage(parsed)
+        this.handleSFTPMessage(parsed, requestId), requestId
       );
       return;
     }
@@ -2307,14 +2312,19 @@ export class SSHSession {
     });
   }
 
-  private async handleSFTPMessage(msg: any): Promise<void> {
-    const requestId =
-      msg.type === 'sftp_stat' &&
-      typeof msg.requestId === 'string' &&
-      msg.requestId.length > 0 &&
-      msg.requestId.length <= 64
-        ? msg.requestId
-        : undefined;
+  private getSFTPRequestId(msg: any): string | undefined {
+    const tagged = msg.type === 'sftp_stat' || msg.type === 'sftp_upload_cancel' ||
+      (msg.type === 'sftp_mkdir' && msg.ensureDirectory === true);
+    return tagged && typeof msg.requestId === 'string' && msg.requestId.length > 0 &&
+      msg.requestId.length <= 64 ? msg.requestId : undefined;
+  }
+
+  private async handleSFTPMessage(msg: any, requestId = this.getSFTPRequestId(msg)): Promise<void> {
+    if (!requestId && ((msg.type === 'sftp_mkdir' && msg.ensureDirectory === true) ||
+        (msg.type === 'sftp_upload_cancel' && msg.requestId !== undefined))) {
+      this.sendSFTPError(this.getSFTPOperation(msg.type), 'Invalid SFTP request ID');
+      return;
+    }
     if (this.state !== 'ready') {
       this.sendSFTPError(this.getSFTPOperation(msg.type), 'SSH 连接未就绪', requestId);
       return;
@@ -2347,6 +2357,9 @@ export class SSHSession {
       case 'sftp_download':
         await this.sftpHandler.downloadFile(msg.path);
         break;
+      case 'sftp_download_archive':
+        await this.sftpHandler.downloadArchive(msg.paths, msg.filename);
+        break;
       case 'sftp_edit_read':
         await this.sftpHandler.editReadFile(msg.path);
         break;
@@ -2367,7 +2380,7 @@ export class SSHSession {
         );
         break;
       case 'sftp_upload_cancel':
-        await this.sftpHandler.uploadCancel(msg.deletePartial === true);
+        await this.sftpHandler.uploadCancel(!requestId && msg.deletePartial === true, requestId);
         break;
       case 'sftp_delete':
         await this.sftpHandler.deletePath(msg.path);
@@ -2376,7 +2389,11 @@ export class SSHSession {
         await this.sftpHandler.renamePath(msg.oldPath, msg.newPath);
         break;
       case 'sftp_mkdir':
-        await this.sftpHandler.makeDirectory(msg.path);
+        if (msg.ensureDirectory === true && requestId) {
+          await this.sftpHandler.ensureUploadDirectory(msg.path, requestId);
+        } else if (msg.ensureDirectory !== true) {
+          await this.sftpHandler.makeDirectory(msg.path);
+        }
         break;
       case 'sftp_rmdir':
         await this.sftpHandler.removeDirectory(msg.path);
@@ -2431,7 +2448,7 @@ export class SSHSession {
     );
   }
 
-  private enqueueSFTPTask(operation: string, task: () => Promise<void> | void): void {
+  private enqueueSFTPTask(operation: string, task: () => Promise<void> | void, requestId?: string): void {
     const run = this.sftpTaskQueue.then(async () => {
       await task();
     });
@@ -2439,7 +2456,7 @@ export class SSHSession {
     this.sftpTaskQueue = run.catch((error) => {
       const errMsg = error instanceof Error ? error.message : String(error);
       this.sendDebug(`SFTP task ERROR: ${errMsg}`);
-      this.sendSFTPError(operation, `SFTP 操作失败: ${errMsg}`);
+      this.sendSFTPError(operation, `SFTP 操作失败: ${errMsg}`, requestId);
     });
   }
 
@@ -2463,6 +2480,7 @@ export class SSHSession {
       case 'sftp_stat':
         return 'stat';
       case 'sftp_download':
+      case 'sftp_download_archive':
       case 'sftp_download_cancel':
         return 'download';
       case 'sftp_edit_read':
@@ -2493,6 +2511,18 @@ export class SSHSession {
 
     const details: Record<string, unknown> = { operation };
     if (typeof msg.path === 'string') details.path = msg.path.slice(0, 4096);
+    if (msg.type === 'sftp_download_archive') {
+      details.archive = true;
+      if (typeof msg.filename === 'string') details.filename = msg.filename.slice(0, 255);
+      if (Array.isArray(msg.paths)) {
+        const stringPaths = msg.paths.filter((p): p is string => typeof p === 'string');
+        details.pathCount = stringPaths.length;
+        if (stringPaths.length > 0) {
+          details.path = stringPaths[0].slice(0, 4096);
+          details.paths = stringPaths.slice(0, 20).map((p) => p.slice(0, 512));
+        }
+      }
+    }
     if (typeof msg.oldPath === 'string') details.oldPath = msg.oldPath.slice(0, 4096);
     if (typeof msg.newPath === 'string') details.newPath = msg.newPath.slice(0, 4096);
     if (typeof msg.size === 'number' && Number.isFinite(msg.size))
@@ -2954,7 +2984,8 @@ export class SSHSession {
     requestedTimezone?: string,
     supersede = false,
     userIndex?: number,
-    requestId?: string
+    requestId?: string,
+    resumeContext?: string
   ): Promise<void> {
     if (this.config.sessionPolicy?.source === 'share') {
       this.sendAgentFrame({
@@ -3043,7 +3074,15 @@ export class SSHSession {
       requestedTimezone.length <= 64
         ? requestedTimezone
         : undefined;
-    void this.agentCore.handleAgentStart(effectiveUserId, userMessage, locale, timezone, userIndex, requestId);
+    void this.agentCore.handleAgentStart(
+      effectiveUserId,
+      userMessage,
+      locale,
+      timezone,
+      userIndex,
+      requestId,
+      resumeContext
+    );
   }
 
   private sendAgentState(syncId: unknown): void {
@@ -3373,6 +3412,17 @@ export class SSHSession {
   }
 
   /** 分享会话策略（非分享会话返回 null）；供 DO 层在恢复时做过期与绑定校验。 */
+  public allowsAdminAttachment(scope: string | null): boolean {
+    const [account, digest] = scope?.split(':') ?? [];
+    if (this.config.sessionPolicy?.source === 'share') {
+      return !scope || account === String(this.config.githubId);
+    }
+    if (this.config.adminSessionDigest) {
+      return account === String(this.config.githubId) && digest === this.config.adminSessionDigest;
+    }
+    return !scope || !this.config.userId; // Anonymous SSH remains independent from account binding.
+  }
+
   public getSessionPolicy(): SSHSessionPolicy | null {
     return this.config.sessionPolicy ?? null;
   }

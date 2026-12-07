@@ -112,6 +112,24 @@ test.describe('响应式断点边界', () => {
   });
 });
 
+test.describe('768px 触屏液态玻璃菜单隔离', () => {
+  test.use({ viewport: { width: 768, height: 1024 }, hasTouch: true });
+
+  test('768px 粗指针设备在液态玻璃主题下保留折叠菜单而非叠加桌面灵动岛', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('cloudssh_theme_selection', 'liquid-glass'));
+    await page.goto('/?lang=zh-CN');
+
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'liquid-glass');
+    await expect(page.locator('#user-space-more-btn')).toBeVisible();
+    await expect(page.locator('#user-space-header-actions')).toBeHidden();
+
+    await page.locator('#user-space-more-btn').click();
+    await expect(page.locator('#user-space-header-actions')).toBeVisible();
+    await expect(page.locator('#user-theme-selector')).toBeVisible();
+    await expect(page.locator('#user-theme-selector')).toHaveCSS('pointer-events', 'auto');
+  });
+});
+
 test('移动端服务器卡片不会被长文本撑宽且表单弹窗在视口内滚动', async ({ page }) => {
   await page.goto('/?lang=zh-CN');
   await expect(page.locator('.server-card')).toHaveCount(3);

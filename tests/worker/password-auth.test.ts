@@ -24,9 +24,11 @@ import {
 // DO stub 与 global.fetch 用 vi.fn() mock（同 security.test.ts 模式）。
 // =====================================================================
 
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+
 async function loadWorker() {
   const mod = await import('../../src/worker/index');
-  return mod.default;
+  return withUnboundAdmin(mod.default);
 }
 
 // ---------- 密码哈希/密钥构造（与 scripts/hash-password.mjs 同口径） ----------

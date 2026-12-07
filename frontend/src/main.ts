@@ -1,5 +1,6 @@
 import { AIConfigPanel } from './ai-config';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
+import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
 import { ConnectionForm } from './auth-form';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
@@ -291,6 +292,12 @@ function deactivateTerminalView(): void {
 }
 
 function showAuthSection(): boolean {
+  closeAdminGitHubBinding();
+  const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement | null;
+  if (bindingButton) {
+    bindingButton.hidden = true;
+    bindingButton.onclick = null;
+  }
   mcpManager.setIdentity(null);
   mobileDevicesManager.setIdentity(null);
   if (!appConfig) return false;
@@ -325,6 +332,12 @@ function showAuthSection(): boolean {
 
 function showUserSpace(user: InitialUser, config: AppConfig): void {
   deactivateTerminalView();
+  const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement;
+  const canManageAdminBinding =
+    user.login_method === 'password' &&
+    (config.adminGitHubBindingEnabled === true || config.authMode === 'password');
+  bindingButton.hidden = !canManageAdminBinding;
+  bindingButton.onclick = canManageAdminBinding ? () => void openAdminGitHubBinding(config) : null;
   mcpManager.setIdentity(serverOwnerKey(user), config.authMode);
   mobileDevicesManager.setIdentity(config.mobilePairingEnabled === true ? `${serverOwnerKey(user)}:${user.id}` : null);
   const previousGithubId = currentGithubId;
@@ -1185,6 +1198,7 @@ async function init(): Promise<void> {
         void restoreCloudTheme(initialThemeSelection, themeSelectionRevision);
       } else if (!showAuthSection()) return;
       finishAppLoading();
+      consumeAdminGitHubReturn(state.config, state.user?.login_method === 'password');
     } catch {
       // Unknown configuration/authentication is not permission to show an anonymous form.
       loadingStatus.classList.add('hidden');

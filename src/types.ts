@@ -57,6 +57,8 @@ export interface SSHConnectionConfig {
   knownHostIdentity?: string;
   userId?: string;
   githubId?: string;
+  /** Worker-only scope for saved SSH sessions opened through a bound administrator login. */
+  adminSessionDigest?: string;
   /**
    * UserDBDO 路由键。GitHub / 管理员与 githubId 相同；
    * Access 用户是邮箱路由键，不能用哨兵 githubId `-2`。
@@ -213,6 +215,8 @@ export interface PasswordAuthParams {
   salt: string; // base64url
 }
 
+export type LoginMethod = 'password' | 'github' | 'cf_access';
+
 export interface UserInfo {
   id: number;
   github_id: number;
@@ -221,6 +225,8 @@ export interface UserInfo {
   avatar_url: string | null;
   /** Cloudflare Access 模式下的已验证邮箱 */
   email?: string | null;
+  /** 当前会话实际使用的登录方式（用于门控仅限密码会话可用的管理员入口） */
+  login_method?: LoginMethod;
 }
 
 export interface ServerConfig {

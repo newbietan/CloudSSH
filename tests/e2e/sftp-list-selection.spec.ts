@@ -59,6 +59,17 @@ test('nested row targets preserve single, Ctrl/Cmd, Shift and context-menu selec
   expect(await page.evaluate(() => (window as any).__listOpened)).toEqual(['file-0005.txt']);
 });
 
+test('Shift-click on actual filename text selects rows, not browser text', async ({ page }) => {
+  await mountList(page);
+  const firstName = row(page, 0).locator('span[title]');
+  const lastName = row(page, 2).locator('span[title]');
+  await firstName.click({ position: { x: 16, y: 7 } });
+  await lastName.click({ position: { x: 38, y: 7 }, modifiers: ['Shift'] });
+  expect(await selectedNames(page)).toEqual(['file-0000.txt', 'file-0001.txt', 'file-0002.txt']);
+  expect(await page.evaluate(() => window.getSelection()?.toString())).toBe('');
+  expect(await lastName.evaluate((el) => getComputedStyle(el).userSelect)).not.toBe('none');
+});
+
 test('sort and refresh keep highlights aligned and open the current row exactly once', async ({ page }) => {
   await mountList(page);
   await row(page, 2).click();

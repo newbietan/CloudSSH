@@ -93,6 +93,11 @@ export function openAdminHashGeneratorDialog(): void {
   steps.setAttribute('role', 'note');
   steps.textContent = t('auth.adminHashGenSteps');
   steps.style.display = 'none';
+  const bindingNote = document.createElement('p');
+  bindingNote.className = 'auth-challenge-dialog__description';
+  bindingNote.dataset.i18n = 'auth.adminBinding.setupNote';
+  bindingNote.textContent = t('auth.adminBinding.setupNote');
+  bindingNote.hidden = true;
 
   const copyButton = document.createElement('button');
   copyButton.type = 'button';
@@ -119,6 +124,7 @@ export function openAdminHashGeneratorDialog(): void {
     resultLabel,
     resultInput,
     steps,
+    bindingNote,
     copyButton,
     actions
   );
@@ -157,6 +163,7 @@ export function openAdminHashGeneratorDialog(): void {
       // 浏览器本地 PBKDF2（默认 60 万次迭代约需数百毫秒，一次性设置成本可接受）
       const hash = await buildAdminPasswordHash(password);
       resultInput.value = hash;
+      bindingNote.hidden = false;
       resultLabel.style.display = '';
       resultInput.style.display = '';
       steps.style.display = '';

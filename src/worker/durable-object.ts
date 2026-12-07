@@ -298,6 +298,8 @@ export class SSHSessionDO {
       const config = msg as SSHConnectionConfig;
       // Strip userId from client-supplied config (anonymous flow — userId only set via trusted token flow)
       delete config.userId;
+      delete config.githubId;
+      delete config.adminSessionDigest;
       // Jump chains are resolved only from authenticated saved-server tokens.
       delete config.jumpHosts;
       delete config.knownHostIdentity;
@@ -432,6 +434,9 @@ export class SSHSessionDO {
       return resumeReject(404, 'Session expired or not found');
     }
 
+    if (!detached.session.allowsAdminAttachment(request.headers.get('x-ssh-admin-binding'))) {
+      return resumeReject(403, 'Session no longer belongs to this login');
+    }
     const policy = detached.session.getSessionPolicy();
     if (request.headers.get('x-ssh-share-resume-only') === 'true' && policy?.source !== 'share') {
       return resumeReject(401, 'Authentication required');
@@ -939,10 +944,10 @@ export class SSHSessionDO {
     if (size) this.pendingTerminalSizes.set(ws, size);
   }
 
-  private handleSFTPAttach(_request: Request, url: URL): Response {
+  private handleSFTPAttach(request: Request, url: URL): Response {
     const token = url.searchParams.get('token');
     const session = token ? this.sftpAttachTokens.get(token) : null;
-    if (!session) {
+    if (!session || !session.allowsAdminAttachment(request.headers.get('x-ssh-admin-binding'))) {
       return new Response('Invalid SFTP attach token', { status: 403 });
     }
 

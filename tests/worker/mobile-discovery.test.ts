@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../src/types';
-import worker from '../../src/worker/index';
+import app from '../../src/worker/index';
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+const worker = withUnboundAdmin(app);
 
 const path = '/api/mobile/v1/capabilities';
 const origin = 'https://cloudssh.example';

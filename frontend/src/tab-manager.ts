@@ -1,4 +1,4 @@
-import { AgentPanel } from './agent/agent-panel';
+import { AgentPanel, type AgentReconnectCarryover } from './agent/agent-panel';
 import { copyTextToClipboard } from './clipboard';
 import { maskIPAddress } from './host-display';
 import { t } from './i18n';
@@ -149,7 +149,9 @@ export class TabManager {
     terminal.setSessionReadyHandler((resumed = false) => {
       const tab = this.tabs.get(id);
       if (tab) {
+        let carryover: AgentReconnectCarryover | null = null;
         if (!resumed && tab.agentPanel) {
+          carryover = tab.agentPanel.exportReconnectCarryover();
           if (tab.agentPanel.hasActiveTask()) {
             notify(t('agent.previousSessionEnded'), { variant: 'warning' });
           }
@@ -172,7 +174,7 @@ export class TabManager {
         // 初始化 Agent 面板（仅登录用户）
         if (this.githubId !== null && !tab.agentPanel) {
           tab.agentPanel = new AgentPanel(
-            document.body, true, tab.hostInfo?.serverId, this.githubId
+            document.body, true, tab.hostInfo?.serverId, this.githubId, carryover
           );
           tab.agentPanel.render();
           tab.agentPanel.setWebSocketSend((data: string) =>
@@ -199,6 +201,12 @@ export class TabManager {
           // AgentPanel 展开/收起时触发终端重新适配尺寸
           tab.agentPanel.setLayoutChangeHandler(() => tab.terminal.fit());
           this.updateSelectionAction(tab);
+          const terminalVisible = !(
+            document.getElementById('terminal-section')?.classList.contains('hidden') ?? true
+          );
+          if (carryover?.wasVisible && this.activeTabId === tab.id && terminalVisible) {
+            tab.agentPanel.show();
+          }
         }
         if (resumed) tab.agentPanel?.resumeConnection();
       }

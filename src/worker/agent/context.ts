@@ -1,6 +1,7 @@
 import { ResponsesError } from './responses-client';
-import { boundedToolOutput, bytes, estimateTokens,
+import { boundedToolOutput, boundedUtf8, bytes, estimateTokens,
   MAX_CONTEXT_BYTES, MAX_RETAINED_BYTES, MAX_TOOL_RESULT_BYTES } from './context-limits';
+import { MAX_AGENT_RESUME_CONTEXT_BYTES } from '../../agent-session-state';
 import type { ModelResponse, ResponseFunctionCall, ResponseInput } from './types';
 
 export { boundedText } from './context-limits';
@@ -31,6 +32,16 @@ export class AgentContext {
   get earliestEditableTurn(): number { return this.turns.keys().next().value ?? this.nextTurn; }
   get canCheckpoint(): boolean { return this.history.length > 0 && !this.openCalls.size; }
   get lastInputTokens(): number { return this.reportedInputTokens; }
+
+  /** Seed summary only for a fresh session before any turns exist; never overwrites live history. */
+  seedSummary(summary: string): boolean {
+    const trimmed = summary.trim();
+    if (!trimmed || this.history.length || this.summary || this.turns.size || this.openCalls.size) {
+      return false;
+    }
+    this.summary = boundedUtf8(trimmed, MAX_AGENT_RESUME_CONTEXT_BYTES);
+    return true;
+  }
 
   beginTurn(message: string, userIndex?: number): void {
     if (this.openCalls.size) throw new ResponsesError('responses_invalid');

@@ -1,4 +1,5 @@
 import type { Env, PasswordAuthParams, UserInfo } from '../types';
+import { bindingAllows, bindingDigest, currentAdminBinding, validGitHubId, type AdminGitHubBinding } from './admin-binding-state';
 
 /**
  * GitHub OAuth 流程处理 + Session 中间件 + 单管理员密码认证
@@ -6,7 +7,7 @@ import type { Env, PasswordAuthParams, UserInfo } from '../types';
 
 // ==================== Cookie 工具 ====================
 
-function parseCookies(request: Request): Record<string, string> {
+export function parseCookies(request: Request): Record<string, string> {
   const cookieHeader = request.headers.get('Cookie') || '';
   const cookies: Record<string, string> = {};
   for (const part of cookieHeader.split(';')) {
@@ -16,7 +17,7 @@ function parseCookies(request: Request): Record<string, string> {
   return cookies;
 }
 
-function getBaseUrl(env: Env, request: Request): string {
+export function getBaseUrl(env: Env, request: Request): string {
   if (env.BASE_URL) return env.BASE_URL.replace(/\/$/, '');
   // request.url 由 Workers 运行时保证为合法绝对 URL；防御性兜底避免抛错。
   try {
@@ -29,7 +30,7 @@ function getBaseUrl(env: Env, request: Request): string {
 
 // ==================== 获取 UserDBDO stub ====================
 
-function getUserDBStub(env: Env, githubId: string | number): DurableObjectStub {
+export function getUserDBStub(env: Env, githubId: string | number): DurableObjectStub {
   const id = env.USER_DB.idFromName(githubId.toString());
   return env.USER_DB.get(id);
 }
@@ -165,6 +166,9 @@ export function isConnectTokenRouteAllowed(mode: AuthMode, routeKey: string): bo
  */
 export function resolveAuthMode(env: Env, request?: Request): AuthMode {
   const hash = env.ADMIN_PASSWORD_HASH;
+  if (currentAdminBinding(request)) {
+    return (request && accessIdentities.has(request)) || env.CF_ACCESS === 'true' ? 'cf_access' : 'github';
+  }
   if (hash !== undefined && hash.trim() !== '') return 'password';
   if ((request && accessIdentities.has(request)) || env.CF_ACCESS === 'true') {
     return 'cf_access';
@@ -238,7 +242,7 @@ function bytesToB64url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-function randomHex(byteCount: number): string {
+export function randomHex(byteCount: number): string {
   const buf = new Uint8Array(byteCount);
   crypto.getRandomValues(buf);
   return Array.from(buf)
@@ -303,7 +307,7 @@ function getGitHubAccessPolicy(env: Env): GitHubAccessPolicy {
   return { restricted: true, valid: true, allowedIds };
 }
 
-function isGitHubUserAllowed(env: Env, githubId: string | number): boolean {
+export function isGitHubUserAllowed(env: Env, githubId: string | number): boolean {
   const policy = getGitHubAccessPolicy(env);
   if (!policy.valid) return false;
   return !policy.restricted || policy.allowedIds.has(String(githubId));
@@ -368,6 +372,7 @@ export async function getAuthenticatedUser(request: Request, env: Env): Promise<
     return {
       ...user,
       email,
+      login_method: 'cf_access',
     };
   }
 
@@ -378,13 +383,27 @@ export async function getAuthenticatedUser(request: Request, env: Env): Promise<
   const [routeKey] = sessionToken.split(':');
   if (!routeKey) return null;
 
-  if (mode === 'password') {
+  let loginMethod: 'password' | 'github' = 'github';
+  const bound = currentAdminBinding(request);
+  if (bound) {
+    if (!bindingAllows(request, routeKey) || !isGitHubUserAllowed(env, bound.githubId)) return null;
+    const parts = sessionToken.split(':');
+    if (parts.length !== 5 || parts[1] !== 'a1' || parts[2] !== bound.revision ||
+        !/^[0-9a-f]{64}$/.test(parts[4])) return null;
+    const source = parts[3];
+    if (source !== 'oauth') {
+      const fingerprint = await boundPasswordGeneration(env);
+      if (!fingerprint || fingerprint !== source) return null;
+      loginMethod = 'password';
+    }
+  } else if (mode === 'password') {
     if (routeKey !== LOCAL_ADMIN_ROUTE_KEY) return null;
     const parts = sessionToken.split(':');
     if (parts.length !== 3) return null;
     const fingerprint = await adminHashFingerprint(env);
     if (!fingerprint || parts[1] !== fingerprint) return null;
-  } else if (routeKey === LOCAL_ADMIN_ROUTE_KEY) {
+    loginMethod = 'password';
+  } else if (routeKey === LOCAL_ADMIN_ROUTE_KEY || sessionToken.split(':').length !== 2) {
     return null;
   }
 
@@ -399,11 +418,12 @@ export async function getAuthenticatedUser(request: Request, env: Env): Promise<
 
   if (!res.ok) return null;
   const user = await res.json<UserInfo>();
+  if (bound && user.github_id !== bound.githubId) return null;
   // 本地管理员与 CF Access 用户不适用 GitHub 白名单（该名单仅约束 GitHub 账号）
   if (user.github_id === LOCAL_ADMIN_GITHUB_ID || user.github_id === CF_ACCESS_USER_GITHUB_ID) {
-    return user;
+    return { ...user, login_method: loginMethod };
   }
-  return isGitHubUserAllowed(env, user.github_id) ? user : null;
+  return isGitHubUserAllowed(env, user.github_id) ? { ...user, login_method: loginMethod } : null;
 }
 
 // ==================== OAuth 路由处理 ====================
@@ -523,7 +543,8 @@ export async function handleGitHubCallback(request: Request, env: Env): Promise<
   if (!accessPolicy.valid) {
     return oauthFailure('GitHub access allowlist is invalid', 503);
   }
-  if (accessPolicy.restricted && !accessPolicy.allowedIds.has(String(githubUser.id))) {
+  if (!validGitHubId(githubUser.id) || !bindingAllows(request, githubUser.id) ||
+      (accessPolicy.restricted && !accessPolicy.allowedIds.has(String(githubUser.id)))) {
     return oauthFailure('This GitHub account is not allowed to access CloudSSH', 403);
   }
 
@@ -536,23 +557,29 @@ export async function handleGitHubCallback(request: Request, env: Env): Promise<
       body: JSON.stringify({
         github_id: githubUser.id,
         username: githubUser.login,
-        avatar_url: githubUser.avatar_url,
+        avatar_url: typeof githubUser.avatar_url === 'string' ? githubUser.avatar_url : null,
       }),
     })
   );
 
+  if (!userDbRes.ok) return oauthFailure('GitHub account unavailable', 503);
   const user = await userDbRes.json<UserInfo>();
+  const bound = currentAdminBinding(request);
+  if (bound && user.github_id !== bound.githubId) return oauthFailure('GitHub account unavailable', 503);
+  const issued = bound ? boundSessionToken(bound, 'oauth') : undefined;
 
   // 5. 创建 session
   const sessionRes = await stub.fetch(
     new Request('http://internal/internal/session/create', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: user.id }),
+      body: JSON.stringify({ user_id: user.id, ...(issued ? { token: issued } : {}) }),
     })
   );
 
+  if (!sessionRes.ok) return oauthFailure('GitHub session unavailable', 503);
   const sessionData = await sessionRes.json<{ token: string }>();
+  if (issued && issued !== sessionData.token) return oauthFailure('GitHub session unavailable', 503);
 
   // 6. Set-Cookie + 重定向到首页
   const responseHeaders = new Headers();
@@ -639,7 +666,7 @@ export async function handleGetMe(request: Request, env: Env): Promise<Response>
  * 本端仅做一次 SHA-256 + 恒时比对。防线：同源 Origin 校验 → Turnstile（已配置
  * 时）→ 哨兵 DO 持久化节流（跨 isolate，指数退避封顶 15 分钟）→ 恒时比对。
  */
-export async function handlePasswordLogin(request: Request, env: Env): Promise<Response> {
+export async function verifyAdminPassword(request: Request, env: Env): Promise<Response | null> {
   const parsedHash = parseAdminPasswordHash(env.ADMIN_PASSWORD_HASH);
   if (parsedHash === null) {
     return Response.json({ error: 'Password auth not enabled' }, { status: 501 });
@@ -728,8 +755,48 @@ export async function handlePasswordLogin(request: Request, env: Env): Promise<R
     return Response.json({ error: 'Invalid password' }, { status: 401 });
   }
 
-  // 登录成功：节流已重置 → upsert 本地管理员 → 创建会话
+  return null;
+}
 
+async function boundPasswordGeneration(env: Env): Promise<string | null> {
+  const hash = env.ADMIN_PASSWORD_HASH?.trim();
+  const parsed = parseAdminPasswordHash(hash);
+  return hash && parsed && parsed !== 'invalid' ? bindingDigest(hash) : null;
+}
+
+export function boundSessionToken(binding: AdminGitHubBinding, source: string): string {
+  return `${binding.githubId}:a1:${binding.revision}:${source}:${randomHex(32)}`;
+}
+
+export async function handlePasswordLogin(request: Request, env: Env): Promise<Response> {
+  const bound = currentAdminBinding(request);
+  if (bound && (resolveAuthMode(env, request) !== 'github' || !isGitHubUserAllowed(env, bound.githubId))) {
+    return Response.json({ error: 'Administrator account unavailable' }, { status: 403 });
+  }
+  const failure = await verifyAdminPassword(request, env);
+  if (failure) return failure;
+  if (bound) {
+    const fingerprint = await boundPasswordGeneration(env);
+    if (!fingerprint) return Response.json({ error: 'Password configuration unavailable' }, { status: 503 });
+    const db = getUserDBStub(env, bound.githubId);
+    const account = await db.fetch(`https://internal/internal/oauth-user?github_id=${bound.githubId}`);
+    if (!account.ok) return Response.json({ error: 'Administrator account unavailable' }, { status: 503 });
+    const user = await account.json<UserInfo>();
+    if (user.github_id !== bound.githubId || !Number.isSafeInteger(user.id) || user.id < 1) {
+      return Response.json({ error: 'Administrator account unavailable' }, { status: 503 });
+    }
+    const token = boundSessionToken(bound, fingerprint);
+    const session = await db.fetch('https://internal/internal/session/create', {
+      method: 'POST', body: JSON.stringify({ user_id: user.id, token }),
+    });
+    if (!session.ok || (await session.json<{ token: string }>()).token !== token) {
+      return Response.json({ error: 'Administrator session unavailable' }, { status: 503 });
+    }
+    return Response.json({ ...user, login_method: 'password' }, { headers: { 'Cache-Control': 'no-store', 'Set-Cookie':
+      `session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800` } });
+  }
+  // Legacy standalone administrator. Binding never writes to this shard's account records.
+  const stub = getUserDBStub(env, LOCAL_ADMIN_GITHUB_ID);
   const userRes = await stub.fetch(
     new Request('http://internal/internal/local-admin-user', {
       method: 'POST',
@@ -759,8 +826,8 @@ export async function handlePasswordLogin(request: Request, env: Env): Promise<R
     return Response.json({ error: 'Failed to create session' }, { status: 500 });
   }
 
-  console.log(`[Auth] password_login result=ok ip=${clientIP}`);
-  return new Response(JSON.stringify(user), {
+  console.log('[Auth] password_login result=ok');
+  return new Response(JSON.stringify({ ...user, login_method: 'password' }), {
     headers: {
       'Content-Type': 'application/json',
       'Set-Cookie': `session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800`,

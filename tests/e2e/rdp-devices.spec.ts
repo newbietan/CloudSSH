@@ -556,6 +556,8 @@ test('the themed workspace stays in the current tab and a saved login is release
   });
   await test.step('latency details stay accessible on narrow screens without resizing the desktop', async () => {
     await page.setViewportSize({ width: 320, height: 700 });
+    // Wait for the client frame's debounced viewport layout so #canvas stops shrinking mid-click.
+    await expect.poll(() => stage.evaluate(e => getComputedStyle(e).getPropertyValue('--desktop-width').trim())).toBe('320px');
     const viewport = workspace.locator('.rdp-viewport');
     const before = (await viewport.boundingBox())!;
     await meter.press('Enter');
@@ -572,7 +574,10 @@ test('the themed workspace stays in the current tab and a saved login is release
     await expect(metrics).toBeHidden();
     await meter.click();
     await expect(metrics).toBeVisible();
-    await canvas.click({ position: { x: 12, y: 500 } });
+    const canvasBox = (await canvas.boundingBox())!;
+    const clickOffsetY = Math.max(1, Math.floor(canvasBox.height - 12));
+    expect(canvasBox.y + clickOffsetY).toBeGreaterThan(panel.y + panel.height);
+    await canvas.click({ position: { x: 12, y: clickOffsetY } });
     await expect(metrics).toBeHidden();
     await page.setViewportSize({ width: 960, height: 700 });
     await expect.poll(() => stage.evaluate(e => e.clientWidth)).toBe(960);

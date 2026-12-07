@@ -71,6 +71,7 @@ export class RdpStore {
     private readonly encrypt: (value: string, userId: number) => Promise<string>,
     private readonly decrypt: (value: string, userId: number) => Promise<string>,
     private readonly state?: DurableObjectState,
+    private readonly authorizeAdminTicket?: (route: string, revision: string) => Promise<boolean>,
   ) {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS rdp_profiles (
       id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, revision INTEGER NOT NULL, name TEXT NOT NULL,
@@ -207,8 +208,14 @@ export class RdpStore {
     if (route === 'peer-browser') {
       if (request.method !== 'GET' || request.headers.get('Upgrade') !== 'websocket' || !origin) return error(400, 'invalid_request');
       const digest = request.headers.get('X-RDP-Binding'), idleMs = Number(request.headers.get('X-RDP-Idle'));
+      const scope = request.headers.get('X-RDP-Admin-Revision');
+      const [route, revision] = scope?.split(':') ?? [];
+      if (scope && (!/^(?:-1|[1-9]\d{0,15})$/.test(route) || !/^(?:-|[a-f0-9]{32})$/.test(revision) || !this.authorizeAdminTicket)) {
+        return error(403, 'forbidden');
+      }
+      const authorize = scope ? () => this.authorizeAdminTicket!(route, revision) : undefined;
       return digestPattern(digest) && Number.isSafeInteger(idleMs) && idleMs >= 0
-        ? this.peers.browser(userId, digest, idleMs, origin) : error(400, 'invalid_request');
+        ? this.peers.browser(userId, digest, idleMs, origin, authorize) : error(400, 'invalid_request');
     }
     if (route === 'mobile-login' && request.method === 'POST' && isMobileOrigin(origin)) {
       return this.mobileLogin(userId, origin, await readRdpJson(request));
