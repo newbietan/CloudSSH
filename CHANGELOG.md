@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.5] - 2026-12-07
+
+### Added
+
+- **管理员绑定与换绑 GitHub 账户**：在保留未绑定时独立密码模式的前提下，管理员使用密码登录后可将本地管理员绑定至指定 GitHub 账户，通过管理员密码或已绑定的 GitHub 账户登录同一份数据；换绑经二次认证与明确确认后仅更新登录映射，不迁移、合并或删除 GitHub 账户数据。绑定/换绑入口与接口仅对管理员密码登录会话开放。关联 Issue：[#228](https://github.com/newbietan/CloudSSH/issues/228)。
+- **SFTP 文件夹与文件混合流式打包下载**：选中单个/多个文件夹、文件夹与文件混选或指向目录的软链接时，工具栏与右键下载自动启用，并将全部选中项流式打包为单个标准 ZIP 2.0（STORE + Bit 3 Data Descriptor + UTF-8）下载，保留目录层级与空目录；纯文件选区保持直接下载。Worker 采用两阶段有界扫描与 O(1) 载荷内存推流（总大小 ≤ 500 MiB、条目 ≤ 5,000、深度 ≤ 32、超时 5 分钟），内置 Zip-Slip 防护、子目录软链接与特殊文件安全跳过、取消清理及分享会话审计。
+
+### Fixed
+
+- **SFTP 范围选择与混合拖放上传**：修复列表范围选择体验并支持文件与文件夹混合拖放上传，保留拖入目录层级与空目录，隔离路径冲突分支并绑定建目录与取消确认。关联 Issue：[#229](https://github.com/newbietan/CloudSSH/issues/229)。
+- **SSH 重连新会话时 AI Agent 上下文丢失**：SSH 会话异常断开并回退新建同标签页会话时，自动将旧面板对话历史、部分流式输出、步骤与草稿交接至新面板，避免清空与错误态误删草稿；首轮继续交互时携带紧凑续接摘要至后端，对齐内联编辑索引并避免自动聚焦覆盖选区。关联 Issue：[#230](https://github.com/newbietan/CloudSSH/issues/230)。
+- **移动端菜单与窄屏 RDP 回归**：修复 768px 触屏液态玻璃菜单泄露与不透明弹窗控件冗余滤镜，修复窄屏 RDP 重排点击竞态。
+
 ## [2.14.4] - 2026-12-05
 
 ### Fixed
