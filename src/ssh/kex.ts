@@ -8,7 +8,7 @@ import {
 import { concat } from './utils';
 
 export class KEXInitBuilder {
-  static build(): Uint8Array {
+  static build(hostKeyAlgorithms: readonly string[] = SUPPORTED_HOST_KEY_ALGORITHMS): Uint8Array {
     const parts: Uint8Array[] = [];
 
     parts.push(new Uint8Array([SSH_MSG_KEXINIT]));
@@ -21,7 +21,7 @@ export class KEXInitBuilder {
       // RFC 8301 §2.1: ext-info-c 作为伪算法名插入到 kex_algorithms 列表的最前面，
       // 通知服务器客户端愿意接收 SSH_MSG_EXT_INFO（用于 server-sig-algs 协商）
       ['ext-info-c', ...SUPPORTED_KEX_ALGORITHMS].join(','),
-      SUPPORTED_HOST_KEY_ALGORITHMS.join(','),
+      hostKeyAlgorithms.join(','),
       SUPPORTED_ENCRYPTION_ALGORITHMS.join(','),
       SUPPORTED_ENCRYPTION_ALGORITHMS.join(','),
       SUPPORTED_MAC_ALGORITHMS.join(','),

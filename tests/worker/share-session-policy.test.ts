@@ -74,7 +74,7 @@ describe('分享 SSH 会话能力策略', () => {
     expect((session as any).finalizeHostKeyTrust()).toBe(false);
     const messages = sent.map((value) => JSON.parse(String(value)) as { type?: string });
     expect(messages).not.toContainEqual(expect.objectContaining({ type: 'host_key_changed' }));
-    expect(sent.map(String).join('\n')).toContain('主机密钥指纹变更');
+    expect(sent.map(String).join('\n')).toContain('本次主机密钥指纹与已保存的指纹不符');
     expect(sent.map(String).join('\n')).toContain('分享会话不允许替换');
   });
 

@@ -5,6 +5,8 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
 import { TrzszFilter } from 'trzsz';
 import '@xterm/xterm/css/xterm.css';
+import type { LegacyRsaRetry } from '../../src/known-hosts-schema';
+import { rawHostKeyType } from '../../src/ssh/algorithms';
 import { AuthChallengeDialog, type AuthChallengeSubmission } from './auth-challenge-dialog';
 import { copyTextToClipboard } from './clipboard';
 import { createResumeChallengeParams, hasDeviceBindingSupport } from './device-identity';
@@ -14,7 +16,7 @@ import {
   type ChangedHostKeyMessage,
   normalizeChangedHostKeyMessage,
   normalizeVerifiedHostKeyMessage,
-  saveKnownFingerprint,
+  saveKnownHost,
 } from './known-hosts';
 import {
   applyMobileModifier,
@@ -33,7 +35,7 @@ import { localizedSSHMessage } from './terminal-status';
 import { TerminalOutputAck } from './terminal-output-ack';
 import { centerTerminalText } from './terminal-text';
 import { getActiveTerminalTheme, onTerminalThemeChange } from './theme';
-import { confirmAction, notify } from './ui-feedback';
+import { chooseConfirmAction, notify } from './ui-feedback';
 
 const TRZSZ_MAX_DATA_CHUNK_SIZE = 2 * 1024 * 1024;
 const NON_RETRIABLE_AUTH_EVENTS = new Set([
@@ -52,6 +54,7 @@ const NON_RETRIABLE_AUTH_EVENTS = new Set([
   'packet_error',
   'algorithm_error',
   'host_key_invalid',
+  'host_key_changed',
 ]);
 const RTT_HEARTBEAT_INTERVAL_MS = 5000;
 const HEARTBEAT_RESPONSE_TIMEOUT_MS = 10_000;
@@ -66,7 +69,7 @@ export interface SSHHostInfo {
   cfSshCaTeam?: string | null;
 }
 
-export type ReconnectWebSocketFactory = () => Promise<WebSocket>;
+export type ReconnectWebSocketFactory = (legacyRsaRetry?: LegacyRsaRetry) => Promise<WebSocket>;
 
 export interface SSHConnectionConfig {
   host: string;
@@ -77,6 +80,7 @@ export interface SSHConnectionConfig {
   privateKey?: string;
   certificate?: string;
   expectedFingerprint?: string;
+  expectedHostKeyType?: string;
   /** 匿名路径手动覆盖的区域偏好（保存服务器路径不使用此字段） */
   locationHint?: string;
 }
@@ -115,6 +119,7 @@ const RESUME_FINAL_ATTEMPT_MARGIN_MS = 3000;
 
 interface ConnectOptions {
   resetDisplay?: boolean;
+  verifyLegacyRsa?: boolean;
 }
 
 interface WebSocketConnectOptions extends ConnectOptions {
@@ -889,10 +894,17 @@ export class SSHTerminal {
 
   private async handleVerifiedHostKey(message: unknown): Promise<void> {
     const hostKey = normalizeVerifiedHostKeyMessage(message);
-    if (!hostKey) return;
-    const requireCloud = Boolean(this.lastHostInfo?.serverId);
+    if (!hostKey || this.resumeOnlyMode) return;
+    const previous = hostKey.firstSeen ? null : hostKey.fingerprint;
+    const config = this.lastConfig;
+    if (config) {
+      if (config.host !== hostKey.host || config.port !== hostKey.port ||
+          (config.expectedFingerprint ?? null) !== previous) return;
+      // Reconnecting this tab must keep the verified fingerprint even if storage is unavailable.
+      this.lastConfig = { ...config, expectedFingerprint: hostKey.fingerprint, expectedHostKeyType: hostKey.keyType };
+    }
     try {
-      await saveKnownFingerprint(hostKey.host, hostKey.port, hostKey.fingerprint, requireCloud);
+      await saveKnownHost(hostKey, previous, Boolean(this.lastHostInfo?.serverId));
     } catch {
       notify(t('terminal.hostKeySaveFailed'), {
         title: t('terminal.hostKeySaveTitle'),
@@ -903,30 +915,49 @@ export class SSHTerminal {
 
   private async handleChangedHostKey(socket: WebSocket, message: unknown): Promise<void> {
     const hostKey = normalizeChangedHostKeyMessage(message);
-    if (!hostKey || this.pendingHostKeyChangeSocket) return;
+    if (!hostKey || this.resumeOnlyMode || socket !== this.ws || this.pendingHostKeyChangeSocket === socket) return;
 
     this.canReconnect = false;
     this.clearReconnectTimeout();
     this.pendingHostKeyChangeSocket = socket;
     try {
-      const trusted = await confirmAction({
+      const config = this.lastConfig;
+      const canRetry = hostKey.canRetryWithRsa && (this.reconnectWebSocketFactory ||
+        (config?.host === hostKey.host && config.port === hostKey.port &&
+          config.expectedFingerprint === hostKey.expectedFingerprint && !config.expectedHostKeyType));
+      const knownType = hostKey.expectedKeyType;
+      const keyTypeDiffers = knownType && rawHostKeyType(knownType) !== rawHostKeyType(hostKey.keyType);
+      const message = t('terminal.hostKeyChangeMessage', {
+        host: hostKey.displayHost,
+        port: hostKey.port,
+        known: hostKey.expectedFingerprint,
+        actual: hostKey.fingerprint,
+        keyType: hostKey.keyType,
+      });
+      const choice = await chooseConfirmAction({
         title: t('terminal.hostKeyChangeTitle'),
-        message: t('terminal.hostKeyChangeMessage', {
-          host: hostKey.displayHost,
-          port: hostKey.port,
-          known: hostKey.expectedFingerprint,
-          actual: hostKey.fingerprint,
-          keyType: hostKey.keyType,
-        }),
+        message: keyTypeDiffers
+          ? `${message}\n\n${t('terminal.hostKeyTypeDiffers', { keyType: knownType })}`
+          : message,
         confirmText: t('terminal.hostKeyTrustAndReconnect'),
         cancelText: t('terminal.hostKeyCancel'),
+        alternativeText: canRetry ? t('terminal.hostKeyRetryWithRsa') : undefined,
         variant: 'danger',
       });
-      if (!trusted || socket !== this.ws) return;
+      if (!choice || socket !== this.ws) return;
+      if (choice === 'alternative') {
+        try {
+          await this.reconnectAfterHostKeyDecision(socket, hostKey, true);
+        } catch {
+          if (this.pendingHostKeyChangeSocket === socket) {
+            notify(t('terminal.hostKeyRsaRetryFailed'), { variant: 'danger' });
+          }
+        }
+        return;
+      }
 
-      const requireCloud = Boolean(this.lastHostInfo?.serverId);
       try {
-        await saveKnownFingerprint(hostKey.host, hostKey.port, hostKey.fingerprint, requireCloud);
+        await saveKnownHost(hostKey, hostKey.expectedFingerprint, Boolean(this.lastHostInfo?.serverId));
       } catch {
         notify(t('terminal.hostKeyTrustFailed'), {
           title: t('terminal.hostKeyChangeTitle'),
@@ -936,7 +967,7 @@ export class SSHTerminal {
       }
 
       try {
-        await this.reconnectAfterHostKeyTrust(hostKey);
+        await this.reconnectAfterHostKeyDecision(socket, hostKey);
       } catch {
         notify(t('terminal.hostKeyReconnectFailed'), {
           title: t('terminal.hostKeyChangeTitle'),
@@ -950,30 +981,32 @@ export class SSHTerminal {
     }
   }
 
-  private async reconnectAfterHostKeyTrust(hostKey: ChangedHostKeyMessage): Promise<void> {
+  private async reconnectAfterHostKeyDecision(
+    previousSocket: WebSocket, hostKey: ChangedHostKeyMessage, verifyLegacyRsa = false
+  ): Promise<void> {
+    if (this.ws !== previousSocket) return;
     this.reconnectAttempts = 0;
+    const options = { resetDisplay: false, verifyLegacyRsa };
     if (this.lastConfig) {
-      const config = { ...this.lastConfig, expectedFingerprint: hostKey.fingerprint };
+      if (verifyLegacyRsa && this.lastConfig.expectedFingerprint !== hostKey.expectedFingerprint) return;
+      const config = verifyLegacyRsa ? this.lastConfig : { ...this.lastConfig,
+        expectedFingerprint: hostKey.fingerprint, expectedHostKeyType: hostKey.keyType };
       this.terminal.writeln(`\x1b[32m[+] ${t('terminal.reconnecting')}\x1b[0m`);
-      await this.connect(config, { resetDisplay: false });
+      await this.connect(config, options);
       return;
     }
 
     const reconnectFactory = this.reconnectWebSocketFactory;
     if (reconnectFactory) {
       this.terminal.writeln(`\x1b[32m[+] ${t('terminal.reconnecting')}\x1b[0m`);
-      const socket = await reconnectFactory();
-      if (
-        this.reconnectWebSocketFactory !== reconnectFactory ||
-        this.ws !== this.pendingHostKeyChangeSocket
-      ) {
+      const socket = await reconnectFactory(verifyLegacyRsa ? {
+        host: hostKey.host, port: hostKey.port, fingerprint: hostKey.expectedFingerprint,
+      } : undefined);
+      if (this.reconnectWebSocketFactory !== reconnectFactory || this.ws !== previousSocket) {
         socket.close(1000);
         return;
       }
-      this.connectWithWebSocket(socket, this.lastHostInfo ?? undefined, {
-        resetDisplay: false,
-        reconnectFactory,
-      });
+      this.connectWithWebSocket(socket, this.lastHostInfo ?? undefined, { ...options, reconnectFactory });
       return;
     }
 
@@ -989,7 +1022,7 @@ export class SSHTerminal {
     this.lastConfig = config;
     this.lastHostInfo = null;
     this.reconnectWebSocketFactory = null;
-    this.canReconnect = true;
+    this.canReconnect = !options.verifyLegacyRsa;
     this.sessionReady = false;
     if (options.resetDisplay !== false) {
       this.showConnectingBanner();
@@ -1035,6 +1068,8 @@ export class SSHTerminal {
             privateKey: config.privateKey,
             certificate: config.certificate,
             expectedFingerprint: config.expectedFingerprint,
+            expectedHostKeyType: config.expectedHostKeyType,
+            verifyLegacyRsa: options.verifyLegacyRsa || undefined,
             ...this.getTerminalSize(),
           })
         );
@@ -1047,7 +1082,7 @@ export class SSHTerminal {
         reject(new Error(t('terminal.wsFailed')));
       };
 
-      this.setupWebSocketHandlers(reject);
+      this.setupWebSocketHandlers(reject, options.verifyLegacyRsa);
     });
   }
 
@@ -1065,7 +1100,7 @@ export class SSHTerminal {
     this.shareResumeDeadline = null;
     this.shareResumeChallengeMissing = false;
     this.sessionRequiresDeviceSig = false;
-    this.canReconnect = Boolean(this.reconnectWebSocketFactory);
+    this.canReconnect = Boolean(this.reconnectWebSocketFactory) && !options.verifyLegacyRsa;
     this.sessionReady = false;
     this.ws = ws;
     ws.binaryType = 'arraybuffer';
@@ -1088,14 +1123,14 @@ export class SSHTerminal {
       this.startHeartbeat();
     };
     ws.onopen = handleOpen;
-    this.setupWebSocketHandlers();
+    this.setupWebSocketHandlers(undefined, options.verifyLegacyRsa);
 
     if (ws.readyState === WebSocket.OPEN) {
       handleOpen();
     }
   }
 
-  private setupWebSocketHandlers(rejectFn?: (reason?: any) => void): void {
+  private setupWebSocketHandlers(rejectFn?: (reason?: any) => void, verifyLegacyRsa = false): void {
     if (!this.ws) return;
     const socket = this.ws;
     this.terminalOutputAck?.dispose();
@@ -1214,6 +1249,7 @@ export class SSHTerminal {
                 this.sessionReady = true;
                 this.reconnectAttempts = 0;
                 if (!wasReady) {
+                  if (verifyLegacyRsa) this.canReconnect = Boolean(this.lastConfig || this.reconnectWebSocketFactory);
                   this.enableRemoteCopy(socket);
                   this.onSessionReady?.(false);
                 }
@@ -1237,7 +1273,8 @@ export class SSHTerminal {
               this.terminal.writeln(`\x1b[90m[DEBUG] ${msg.message}\x1b[0m`);
               break;
             case 'host_key_verified':
-              void this.handleVerifiedHostKey(msg);
+            case 'host_key_type_learned':
+              if (msg.firstSeen === (msg.type === 'host_key_verified')) void this.handleVerifiedHostKey(msg);
               break;
             case 'host_key_changed':
               void this.handleChangedHostKey(socket, msg).catch(() => {

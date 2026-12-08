@@ -520,13 +520,15 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'share.auditPurgeFailed': 'Failed to purge audit log',
   'terminal.shareResumeEnded':
     'Connection lost and could not be resumed. This shared session has ended.',
-  'terminal.hostKeyChangeTitle': 'SSH host fingerprint changed',
+  'terminal.hostKeyChangeTitle': 'SSH host fingerprint mismatch',
   'terminal.hostKeyChangeMessage':
-    'Target host: {host}:{port}\n\nKnown fingerprint: {known}\nNew fingerprint: {actual} ({keyType})\n\nThis may be caused by a server reinstall or host-key rotation, but it can also indicate interception. Verify the new fingerprint through a trusted channel first.',
+    'Target host: {host}:{port}\n\nSaved fingerprint: {known}\nPresented fingerprint: {actual} ({keyType})\n\nThe server may have selected a different host key, rotated its key, or the connection may have been intercepted. Verify the presented fingerprint through a trusted channel before accepting it.',
+  'terminal.hostKeyTypeDiffers': 'The saved key is {keyType}; this connection negotiated a different key type.',
+  'terminal.hostKeyRetryWithRsa': 'Verify saved fingerprint with RSA-SHA2',
+  'terminal.hostKeyRsaRetryFailed': 'Could not start RSA-SHA2 verification. No trust record was changed. Start the connection again.',
   'terminal.hostKeyTrustAndReconnect': 'Trust and reconnect',
   'terminal.hostKeyCancel': 'Cancel connection',
-  'terminal.hostKeySaveFailed':
-    'The host fingerprint was verified but the trust record could not be saved. The next connection will be treated as a first connection.',
+  'terminal.hostKeySaveFailed': 'The host fingerprint was verified, but the trust record could not be saved.',
   'terminal.hostKeyTrustFailed':
     'Could not update the host fingerprint, so the connection was not restored. Check your login or network and try again.',
   'terminal.hostKeyReconnectFailed':
@@ -570,7 +572,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'terminal.status.hostKeyFirstSeen':
     'Server fingerprint: {fingerprint} ({keyType}, first connection, verified)',
   'terminal.status.hostKeyChanged':
-    'The host key fingerprint changed. Verify that this is expected.',
+    'The presented host key fingerprint does not match the saved fingerprint. Connection blocked.',
   'terminal.status.hostKeyKnown': 'Known fingerprint: {fingerprint}',
   'terminal.status.hostKeyActual': 'Actual fingerprint: {fingerprint} ({keyType})',
   'terminal.status.hostKeyTrustInstruction':

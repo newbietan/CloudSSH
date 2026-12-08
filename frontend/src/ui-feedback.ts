@@ -16,6 +16,12 @@ export interface ConfirmOptions {
   variant?: FeedbackVariant;
 }
 
+interface ConfirmChoiceOptions extends ConfirmOptions {
+  alternativeText?: string;
+}
+
+type ConfirmChoice = boolean | 'alternative';
+
 export interface PromptOptions extends ConfirmOptions {
   label?: string;
   defaultValue?: string;
@@ -29,8 +35,8 @@ export interface PromptOptions extends ConfirmOptions {
 type DialogRequest =
   | {
       kind: 'confirm';
-      options: ConfirmOptions;
-      resolve: (value: boolean) => void;
+      options: ConfirmChoiceOptions;
+      resolve: (value: ConfirmChoice) => void;
       previousFocus: HTMLElement | null;
     }
   | {
@@ -152,8 +158,9 @@ class DialogManager {
   private inputError: HTMLElement | null = null;
   private confirmButton: HTMLButtonElement | null = null;
   private cancelButton: HTMLButtonElement | null = null;
+  private alternativeButton: HTMLButtonElement | null = null;
 
-  enqueueConfirm(options: ConfirmOptions): Promise<boolean> {
+  enqueueConfirm(options: ConfirmChoiceOptions): Promise<ConfirmChoice> {
     return new Promise((resolve) => {
       this.queue.push({ kind: 'confirm', options, resolve, previousFocus: null });
       this.showNext();
@@ -188,6 +195,7 @@ class DialogManager {
         </div>
         <div class="app-dialog__actions">
           <button class="app-dialog__button app-dialog__button--cancel" type="button"></button>
+          <button class="app-dialog__button app-dialog__button--alternative" type="button" hidden></button>
           <button class="app-dialog__button app-dialog__button--confirm" type="submit"></button>
         </div>
       </form>
@@ -203,12 +211,18 @@ class DialogManager {
     this.inputError = dialog.querySelector('.app-dialog__error');
     this.confirmButton = dialog.querySelector('.app-dialog__button--confirm');
     this.cancelButton = dialog.querySelector('.app-dialog__button--cancel');
+    this.alternativeButton = dialog.querySelector('.app-dialog__button--alternative');
 
     dialog.querySelector('form')?.addEventListener('submit', (event) => {
       event.preventDefault();
       this.submit();
     });
     this.cancelButton?.addEventListener('click', () => this.cancel());
+    this.alternativeButton?.addEventListener('click', () => {
+      if (this.active?.kind === 'confirm' && this.active.options.alternativeText) {
+        this.settle('alternative');
+      }
+    });
     dialog.addEventListener('cancel', (event) => {
       event.preventDefault();
       this.cancel();
@@ -263,6 +277,9 @@ class DialogManager {
     this.iconEl!.textContent = ICONS[variant];
     this.confirmButton!.textContent = options.confirmText ?? t('common.confirm');
     this.cancelButton!.textContent = options.cancelText ?? t('common.cancel');
+    const alternative = request.kind === 'confirm' ? request.options.alternativeText : undefined;
+    this.alternativeButton!.textContent = alternative ?? '';
+    this.alternativeButton!.hidden = !alternative;
     this.clearInputError();
 
     if (request.kind === 'prompt') {
@@ -344,7 +361,7 @@ class DialogManager {
     this.dialog?.close();
 
     if (request.kind === 'confirm') {
-      request.resolve(value === true);
+      request.resolve(value === 'alternative' ? value : value === true);
     } else {
       request.resolve(typeof value === 'string' ? value : null);
     }
@@ -359,7 +376,11 @@ class DialogManager {
 
 const dialogManager = new DialogManager();
 
-export function confirmAction(options: ConfirmOptions): Promise<boolean> {
+export async function confirmAction(options: ConfirmOptions): Promise<boolean> {
+  return (await dialogManager.enqueueConfirm(options)) === true;
+}
+
+export function chooseConfirmAction(options: ConfirmChoiceOptions): Promise<ConfirmChoice> {
   return dialogManager.enqueueConfirm(options);
 }
 

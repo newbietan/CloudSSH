@@ -473,13 +473,16 @@ export const zhTW = {
   'share.auditRemovalHint': '已清除的明細不可恢復，此處僅保留清理操作的記錄。',
   'share.auditPurgeFailed': '清除審計失敗',
   'terminal.shareResumeEnded': '連線已斷開且無法恢復，本次分享會話已結束。',
-  'terminal.hostKeyChangeTitle': 'SSH 主機指紋已變更',
+  'terminal.hostKeyChangeTitle': 'SSH 主機指紋不符',
   'terminal.hostKeySaveTitle': '無法記錄 SSH 主機指紋',
   'terminal.hostKeyChangeMessage':
-    '目標主機：{host}:{port}\n\n已知指紋：{known}\n新指紋：{actual}（{keyType}）\n\n這可能是伺服器重灌或主機金鑰輪換，也可能表示連線遭到劫持。請先通過可信渠道核對新指紋。',
+    '目標主機：{host}:{port}\n\n已儲存指紋：{known}\n本次指紋：{actual}（{keyType}）\n\n伺服器可能選用了另一把主機金鑰，也可能發生金鑰變更或連線遭到劫持。信任本次指紋前，請透過可信管道核對。',
+  'terminal.hostKeyTypeDiffers': '已儲存金鑰的類型為 {keyType}；本次協商使用了另一種類型。',
+  'terminal.hostKeyRetryWithRsa': '用 RSA-SHA2 驗證原指紋',
+  'terminal.hostKeyRsaRetryFailed': '無法發起 RSA-SHA2 驗證，信任記錄未變更。請重新發起連線。',
   'terminal.hostKeyTrustAndReconnect': '信任新指紋並重連',
   'terminal.hostKeyCancel': '取消連線',
-  'terminal.hostKeySaveFailed': '主機指紋已驗證，但無法儲存信任記錄；下次連線仍會按首次連線處理。',
+  'terminal.hostKeySaveFailed': '主機指紋已驗證，但未能儲存信任記錄。',
   'terminal.hostKeyTrustFailed': '無法更新主機指紋，連線未恢復。請檢查登入狀態或網路後重試。',
   'terminal.hostKeyReconnectFailed': '新指紋已儲存，但重新連線失敗。請手動重新發起連線。',
   'terminal.hostKeyTrustedReconnectManually': '新指紋已儲存，請手動重新發起連線。',
@@ -529,7 +532,7 @@ export const zhTW = {
   'terminal.status.hostKeyCertificateTofu':
     '主機憑證簽章已檢查；主機身分按底層公鑰指紋（TOFU）驗證，未信任簽發 CA。',
   'terminal.status.hostKeyFirstSeen': '伺服器指紋：{fingerprint}（{keyType}，首次連線，驗證通過）',
-  'terminal.status.hostKeyChanged': '主機金鑰指紋發生變化，請確認是否符合預期。',
+  'terminal.status.hostKeyChanged': '本次主機金鑰指紋與已儲存的指紋不符，連線已阻斷。',
   'terminal.status.hostKeyKnown': '已知指紋：{fingerprint}',
   'terminal.status.hostKeyActual': '實際指紋：{fingerprint}（{keyType}）',
   'terminal.status.hostKeyTrustInstruction':

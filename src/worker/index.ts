@@ -1,5 +1,6 @@
 import { normalizeAIBaseUrl } from '../ai-endpoint';
 import { readProviderModelLimits } from '../ai-model-policy';
+import { type LegacyRsaRetry, parseLegacyRsaRetry } from '../known-hosts-schema';
 import {
   normalizeMobileShortcutsPayload,
   SHORTCUTS_MAX_BYTES,
@@ -712,10 +713,16 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
   if (connectMatch && request.method === 'POST') {
     const serverId = connectMatch[1];
     let ephemeralCredential: string | undefined;
+    let legacyRsaRetry: LegacyRsaRetry | undefined;
     try {
-      const connectBody = await request.json<{ ephemeralCredential?: string }>();
-      if (typeof connectBody.ephemeralCredential === 'string' && connectBody.ephemeralCredential.length <= 64 * 1024) {
+      const connectBody = await request.json<{ ephemeralCredential?: string; legacyRsaRetry?: unknown }>();
+      if (typeof connectBody?.ephemeralCredential === 'string' && connectBody.ephemeralCredential.length <= 64 * 1024) {
         ephemeralCredential = connectBody.ephemeralCredential;
+      }
+      if (connectBody?.legacyRsaRetry !== undefined) {
+        const retry = parseLegacyRsaRetry(connectBody.legacyRsaRetry);
+        if (!retry) return Response.json({ error: 'Invalid RSA verification request' }, { status: 400 });
+        legacyRsaRetry = retry;
       }
     } catch {
       /* 请求不带 JSON 正文属正常常规连接 */
@@ -728,6 +735,7 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
         body: JSON.stringify({
           user_id: user.id,
           ephemeralCredential,
+          legacyRsaRetry,
           routeKey: await userDbRouteKey(user),
           ...(currentAdminBinding(request) && resolveAuthMode(env, request) !== 'cf_access'
             ? { adminSessionDigest: await bindingDigest(parseCookies(request).session) } : {}),
@@ -737,10 +745,13 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
 
     if (!tokenRes.ok) return tokenRes;
 
-    const { token } = await tokenRes.json<{ token: string }>();
+    const { token, verifyLegacyRsa } = await tokenRes.json<{ token: string; verifyLegacyRsa?: boolean }>();
+    if (legacyRsaRetry && verifyLegacyRsa !== true) {
+      return Response.json({ error: 'RSA verification unavailable' }, { status: 409 });
+    }
     const wsUrl = `wss://${url.host}/api/ssh?token=${token}`;
 
-    return Response.json({ wsUrl });
+    return Response.json({ wsUrl, verifyLegacyRsa });
   }
 
   // /api/servers/:id
@@ -971,13 +982,13 @@ async function handleKnownHostsRoute(request: Request, url: URL, env: Env): Prom
     );
   }
 
-  // POST /api/known-hosts  → 存储/更新主机指纹
-  if (request.method === 'POST') {
+  // POST 兼容旧客户端；PUT 按原指纹条件更新（旧 Worker 不会误当作无条件写入）。
+  if (request.method === 'POST' || request.method === 'PUT') {
     const body = await request.json<Record<string, unknown>>();
     body.user_id = user.id;
     return stub.fetch(
       new Request('http://internal/internal/known-hosts', {
-        method: 'POST',
+        method: request.method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })

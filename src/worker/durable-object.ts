@@ -821,6 +821,7 @@ export class SSHSessionDO {
             openShellOnAuth: false,
             ownsWebSocket: false,
             allowKeyboardInteractive: false,
+            allowHostKeyMutation: config.sessionPolicy?.allowHostKeyMutation,
             waitUntil: (promise) => this.state.waitUntil(promise),
           }
         );

@@ -2058,6 +2058,10 @@ html[data-ui-motion='none'] .auth-aurora::after {
   margin-top: 20px;
 }
 
+.app-dialog__actions:has(.app-dialog__button--alternative:not([hidden])) {
+  flex-wrap: wrap;
+}
+
 .app-dialog__button {
   min-width: 86px;
   padding: 9px 16px;
@@ -2078,13 +2082,15 @@ html[data-ui-motion='none'] .auth-aurora::after {
   outline-offset: 2px;
 }
 
-.app-dialog__button--cancel {
+.app-dialog__button--cancel,
+.app-dialog__button--alternative {
   color: var(--text-muted);
   background: transparent;
   border: 1px solid var(--border-strong);
 }
 
-.app-dialog__button--cancel:hover {
+.app-dialog__button--cancel:hover,
+.app-dialog__button--alternative:hover {
   color: var(--on-surface);
   border-color: var(--text-muted);
 }

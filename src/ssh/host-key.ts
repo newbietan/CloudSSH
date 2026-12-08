@@ -1,4 +1,4 @@
-import { HOST_CERTIFICATE_ALGORITHMS } from './algorithms';
+import { HOST_CERTIFICATE_ALGORITHMS, hostKeyTypeForAlgorithm, rawHostKeyType } from './algorithms';
 import { base64UrlEncodeUnsigned } from './crypto';
 import { concat, encodeString } from './utils';
 
@@ -120,11 +120,8 @@ export function assertHostKeyAlgorithm(
   const signatureType = parseSignature(signatureBlob).type;
   const certificate = Object.hasOwn(HOST_CERTIFICATE_ALGORITHMS, algorithm)
     ? HOST_CERTIFICATE_ALGORITHMS[algorithm] : undefined;
-  const expectedKeyType = certificate?.keyType ?? (
-    algorithm === 'rsa-sha2-256' || algorithm === 'rsa-sha2-512' ? 'ssh-rsa' : algorithm
-  );
   const expectedSignatureType = certificate?.signatureType ?? algorithm;
-  if (keyType !== expectedKeyType || signatureType !== expectedSignatureType) {
+  if (keyType !== hostKeyTypeForAlgorithm(algorithm) || signatureType !== expectedSignatureType) {
     throw new Error('SSH host key or signature does not match the negotiated algorithm');
   }
 }
@@ -226,7 +223,7 @@ export async function parsePresentedHostKey(
 
   reader.string(1024); // nonce
   const subjectStart = reader.offset;
-  const rawType = certificate.signatureType.startsWith('rsa-') ? 'ssh-rsa' : certificate.signatureType;
+  const rawType = rawHostKeyType(keyType);
   if (rawType === 'ssh-ed25519') {
     if (reader.string(32).length !== 32) throw new Error('Invalid certificate Ed25519 key length');
   } else if (rawType === 'ssh-rsa') {

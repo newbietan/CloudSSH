@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.7] - 2026-12-08
+
+### Fixed
+
+- **SSH 主机指纹误报**：协商时优先使用已知主机密钥类型。已保存的 RSA 密钥仍可用时，即使服务器新增 Ed25519，也会优先用 RSA-SHA2 验证原指纹。实际指纹不匹配仍会阻断，不自动替换信任记录。关联 Issue：[#234](https://github.com/newbietan/CloudSSH/issues/234)。
+- **旧指纹兼容**：保留存量指纹，验签且与原指纹匹配后自动补记类型。已经遇到该误报的旧 RSA 记录可在原确认弹窗中选择「用 RSA-SHA2 验证原指纹」，只补记类型，不改变信任的指纹。
+
 ## [2.14.6] - 2026-12-08
 
 ### Added
