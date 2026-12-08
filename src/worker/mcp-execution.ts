@@ -392,6 +392,7 @@ export class MCPExecutionDO {
           openShellOnAuth: false,
           ownsWebSocket: false,
           allowKeyboardInteractive: false,
+          allowHostKeyMutation: false,
           idleTimeoutMs: 120_000,
         }
       );

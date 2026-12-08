@@ -64,8 +64,9 @@ describe('SSHSession 主机密钥 TOFU', () => {
     expect(ws.close).toHaveBeenCalledWith(1000);
   });
 
-  it('已知指纹匹配时不重复写入信任记录', () => {
+  it('已有密钥类型的指纹匹配时不重复写入信任记录', () => {
     const { session, ws } = createSession(NEW_FINGERPRINT);
+    (session as any).config.expectedHostKeyType = 'ssh-ed25519';
 
     expect((session as any).finalizeHostKeyTrust()).toBe(true);
 

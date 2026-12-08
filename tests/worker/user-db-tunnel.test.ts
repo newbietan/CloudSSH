@@ -43,7 +43,7 @@ class FakeSql {
     if (query.includes('SELECT github_id FROM users WHERE id = ?')) {
       return { toArray: () => [{ github_id: 12345 }] };
     }
-    if (query.includes('SELECT fingerprint FROM known_hosts WHERE')) {
+    if (query.includes('FROM known_hosts WHERE')) {
       return { toArray: () => [{ fingerprint: 'SHA256:trustedfingerprint' }] };
     }
     if (query.startsWith('INSERT INTO servers')) {

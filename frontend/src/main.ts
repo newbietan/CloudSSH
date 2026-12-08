@@ -1,3 +1,4 @@
+import type { LegacyRsaRetry } from '../../src/known-hosts-schema';
 import { AIConfigPanel } from './ai-config';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
@@ -16,7 +17,7 @@ import {
 } from './share-session';
 import { SnippetManager } from './snippet-manager';
 import { TabManager } from './tab-manager';
-import type { SSHHostInfo, SSHTerminal } from './terminal';
+import type { ReconnectWebSocketFactory, SSHHostInfo, SSHTerminal } from './terminal';
 import {
   applyBuiltInTheme,
   applyImportedTheme,
@@ -134,7 +135,8 @@ function getTabManager(): TabManager {
         getTabManager().runAfterTransferConfirmation(() => {
           const { terminal } = showTerminalWithNewTab(tab.label, tab.hostInfo);
           terminal.mount();
-          const reconnectFactory = () => requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam);
+          const reconnectFactory: ReconnectWebSocketFactory = (retry) =>
+            requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam, retry);
           terminal.connectWithWebSocket(ws, tab.hostInfo, { reconnectFactory });
         }, undefined, () => ws.close(1000));
       } catch (e) {
@@ -489,8 +491,8 @@ function showTerminalFromServer(wsUrl: string, serverName: string, hostInfo?: SS
   const ws = new WebSocket(wsUrl);
   ws.binaryType = 'arraybuffer';
   const serverId = hostInfo?.serverId;
-  const reconnectFactory = serverId
-    ? () => requestSavedServerWebSocket(serverId, hostInfo?.cfSshCaTeam)
+  const reconnectFactory: ReconnectWebSocketFactory | undefined = serverId
+    ? (retry) => requestSavedServerWebSocket(serverId, hostInfo?.cfSshCaTeam, retry)
     : undefined;
   terminal.connectWithWebSocket(ws, hostInfo, { reconnectFactory });
 }
@@ -520,7 +522,8 @@ function showSharedTerminal(claim: ClaimedShare): void {
 
 async function requestSavedServerWebSocket(
   serverId: number,
-  cfSshCaTeam?: string | null
+  cfSshCaTeam?: string | null,
+  legacyRsaRetry?: LegacyRsaRetry
 ): Promise<WebSocket> {
   let ephemeralCredential: string | undefined;
   if (cfSshCaTeam) {
@@ -528,10 +531,12 @@ async function requestSavedServerWebSocket(
     ephemeralCredential = `${creds.privateKey}\n${creds.certificate}`;
   }
 
+  const body = ephemeralCredential || legacyRsaRetry
+    ? JSON.stringify({ ephemeralCredential, legacyRsaRetry }) : undefined;
   const response = await fetch(`/api/servers/${serverId}/connect`, {
     method: 'POST',
-    headers: ephemeralCredential ? { 'Content-Type': 'application/json' } : undefined,
-    body: ephemeralCredential ? JSON.stringify({ ephemeralCredential }) : undefined,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body,
   });
   if (!response.ok) {
     const contentType = response.headers.get('content-type') || '';
@@ -541,7 +546,8 @@ async function requestSavedServerWebSocket(
     throw new Error(message || `Connection failed (${response.status})`);
   }
 
-  const { wsUrl } = (await response.json()) as { wsUrl?: unknown };
+  const { wsUrl, verifyLegacyRsa } = (await response.json()) as { wsUrl?: unknown; verifyLegacyRsa?: unknown };
+  if (legacyRsaRetry && verifyLegacyRsa !== true) throw new Error(t('terminal.hostKeyRsaRetryFailed'));
   if (typeof wsUrl !== 'string' || !validateWsUrl(wsUrl)) {
     throw new Error(t('server.invalidWs'));
   }

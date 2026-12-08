@@ -174,6 +174,7 @@ CI=true pnpm exec playwright test --workers=2
 - 主机密钥信任：首见指纹确认、更换指纹阻断与路由作用域隔离
 - `ssh/host-key.test.ts`：Ed25519/RSA-SHA2/ECDSA 主机证书（含真实 ssh-keygen 公共夹具）、Ed25519/RSA-SHA2/ECDSA CA 签名、裸主机密钥签名、算法绑定、证书续签稳定指纹、生命周期及有界畸形报文；证书 CA 签名完整性不等于信任该 CA。
 - `worker/host-certificate-session.test.ts`：证书 KEX → NEWKEYS → none 认证、完整证书交换哈希、错误签名失败关闭、首见/已知/变更指纹、分享禁止替换、重协商续签/换钥及异步关闭边界；`e2e/none-auth.spec.ts` 验证算法/主机密钥错误不触发自动重连。
+- #234：`worker/host-certificate-session.test.ts` 覆盖原 RSA 与新增 Ed25519 共存、rekey 与真实换钥；`worker/known-hosts.test.ts` 覆盖 SQLite 旧记录迁移、条件补写与逐跳票据；`e2e/connection-recovery.spec.ts` 验证用户主动重试前后均不覆盖原指纹。
 - `worker/password-factor.test.ts`：公钥后 password 的 partial_success、空响应、挑战/会话绑定、超时/取消/关闭清理和分享/中间跳板门控。
 - `private-key-unlock.test.ts` 与 `e2e/private-key-import.spec.ts`：真实 ssh-keygen/openssl 加密私钥解锁、签名、错误口令及 KDF/DER 预算；匿名不持久化、保存需独立同意、关闭编辑器后的迟到解锁结果不提交。公共加密夹具口令为 `cloudssh-fixture-passphrase`，不能用于真实账户。
 - 键盘交互认证、OS 检测、跳板链、SFTP 上传冲突、分享会话策略

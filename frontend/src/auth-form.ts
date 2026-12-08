@@ -2,7 +2,7 @@
 import type { AppConfig } from './app-bootstrap';
 import { onLocaleChange, t, translateDocument } from './i18n';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
-import { loadKnownFingerprint } from './known-hosts';
+import { loadKnownHost } from './known-hosts';
 import { parsePort } from './port';
 import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
 import { stretchAdminPassword } from './password-stretch';
@@ -1043,7 +1043,7 @@ export class ConnectionForm {
 
     try {
       // 加载已知主机指纹（TOFU 验证）
-      const expectedFingerprint = await loadKnownFingerprint(host, port);
+      const knownHost = await loadKnownHost(host, port);
 
       await terminal.connect({
         host,
@@ -1053,7 +1053,8 @@ export class ConnectionForm {
         authMethod,
         privateKey: selectedPrivateKey,
         certificate,
-        expectedFingerprint: expectedFingerprint || undefined,
+        expectedFingerprint: knownHost?.fingerprint,
+        expectedHostKeyType: knownHost?.keyType,
         locationHint: regionValue || undefined,
       });
 

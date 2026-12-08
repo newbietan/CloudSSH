@@ -1,4 +1,6 @@
 import { normalizeAIBaseUrl } from '../ai-endpoint';
+import { isHostKeyFingerprint, type LegacyRsaRetry, MAX_KNOWN_HOST_IDENTITY_LENGTH } from '../known-hosts-schema';
+import { normalizeHostKeyType } from '../ssh/algorithms';
 import { ADMIN_BINDING_KEY, ADMIN_BINDING_PATH, handleAdminBindingStore, readAdminBinding, validGitHubId } from './admin-binding-state';
 import { McpConfigError, McpStore } from './mcp-store';
 import { RdpStore } from './rdp-store';
@@ -185,6 +187,7 @@ function formatCredentialResponse(
 type ShareMetaRow = { user_id: number; server_id: number; share_ref: string; status: string };
 type ThemeRow = { theme_data: string };
 type FingerprintRow = { fingerprint: string };
+type KnownHostRow = FingerprintRow & { key_type: string | null };
 type AIBudgetRow = { context_window?: number | null; max_output_tokens?: number | null; budget_source?: string | null };
 type AIConfigRow = AIBudgetRow & { base_url: string; model: string; api_key_last4: string; updated_at: string };
 type AIConfigSecretRow = AIBudgetRow & { base_url: string; model: string; api_key_enc: string };
@@ -382,6 +385,7 @@ export class UserDBDO {
         host        TEXT NOT NULL,
         port        INTEGER NOT NULL,
         fingerprint TEXT NOT NULL,
+        key_type    TEXT,
         created_at  TEXT DEFAULT (datetime('now')),
         updated_at  TEXT DEFAULT (datetime('now')),
         UNIQUE(user_id, host, port)
@@ -463,6 +467,11 @@ export class UserDBDO {
         last_fail_at  INTEGER NOT NULL DEFAULT 0
       );
     `);
+
+    const knownHostCols = this.query<{ name: string }>('PRAGMA table_info(known_hosts)');
+    if (!knownHostCols.some(column => column.name === 'key_type')) {
+      this.db.exec('ALTER TABLE known_hosts ADD COLUMN key_type TEXT');
+    }
 
     const aiColumns = this.db.exec('PRAGMA table_info(ai_configs)').toArray();
     if (!aiColumns.some((column: any) => column.name === 'context_window')) {
@@ -813,7 +822,7 @@ export class UserDBDO {
           url.searchParams.get('port')
         );
       }
-      if (path === '/internal/known-hosts' && request.method === 'POST') {
+      if (path === '/internal/known-hosts' && (request.method === 'POST' || request.method === 'PUT')) {
         return this.handleUpsertKnownHost(request);
       }
       if (path === '/internal/known-hosts' && request.method === 'DELETE') {
@@ -2492,7 +2501,13 @@ export class UserDBDO {
   // ==================== One-time-token 连接 ====================
 
   private async handleConnectServer(serverId: number, request: Request, configOnly = false): Promise<Response> {
-    const body = await request.json<{ user_id: number; ephemeralCredential?: string; routeKey?: string; adminSessionDigest?: string }>();
+    const body = await request.json<{
+      user_id: number;
+      ephemeralCredential?: string;
+      routeKey?: string;
+      adminSessionDigest?: string;
+      legacyRsaRetry?: LegacyRsaRetry;
+    }>();
 
     // Resolve the saved relation into one bounded, immutable outer-to-target chain.
     const reversed: StoredServerRow[] = [];
@@ -2560,30 +2575,12 @@ export class UserDBDO {
         const effectiveAuthMethod =
           server.credential_id !== null ? server.resolved_credential_kind! : server.auth_method;
         const credential = await decryptServerSecret(server);
-        const khRows = this.query<FingerprintRow>(
-          'SELECT fingerprint FROM known_hosts WHERE user_id = ? AND host = ? AND port = ?',
-          body.user_id,
-          identity,
-          server.port
-        );
-        return {
-          server,
-          effectiveAuthMethod,
-          identity,
-          credential,
-          expectedFingerprint:
-            khRows.length > 0 ? khRows[0].fingerprint : undefined,
-        };
+        return { server, effectiveAuthMethod, identity, credential };
       })
     );
 
-    if (configOnly && resolved.some(node => !node.expectedFingerprint)) {
-      return Response.json({ error: 'host_verification_required' }, { status: 409 });
-    }
     const outermost = chain[0];
     const locationHint = outermost.region || outermost.inferred_hint || undefined;
-
-    if (!configOnly) this.db.exec('UPDATE servers SET last_connected_at = ? WHERE id = ?', Date.now(), serverId);
 
     const userRows = this.db
       .exec('SELECT github_id FROM users WHERE id = ?', body.user_id)
@@ -2626,7 +2623,6 @@ export class UserDBDO {
         authMethod: hopAuthMethod,
         privateKey: keyCert ? keyCert.privateKey : '',
         certificate: keyCert?.certificate,
-        expectedFingerprint: node.expectedFingerprint,
         knownHostIdentity: node.identity,
       };
     });
@@ -2659,7 +2655,6 @@ export class UserDBDO {
       authMethod: targetAuthMethod,
       privateKey: targetKeyCert ? targetKeyCert.privateKey : '',
       certificate: targetKeyCert?.certificate,
-      expectedFingerprint: targetNode.expectedFingerprint,
       knownHostIdentity: targetNode.identity,
       userId: String(body.user_id),
       githubId: String(github_id),
@@ -2698,7 +2693,27 @@ export class UserDBDO {
         }
       }
     }
-    if (configOnly) return Response.json(config);
+    const nodes = [...jumpHosts, config];
+    for (const node of nodes) {
+      const pin = this.getKnownHost(body.user_id, node.knownHostIdentity || node.host, node.port);
+      node.expectedFingerprint = pin?.fingerprint;
+      node.expectedHostKeyType = normalizeHostKeyType(pin?.key_type);
+    }
+    if (configOnly) {
+      if (nodes.some(node => !node.expectedFingerprint)) {
+        return Response.json({ error: 'host_verification_required' }, { status: 409 });
+      }
+      return Response.json(config);
+    }
+
+    const retry = body.legacyRsaRetry;
+    if (retry) {
+      const node = nodes.find(node => node.knownHostIdentity === retry.host && node.port === retry.port);
+      if (!node || node.expectedFingerprint !== retry.fingerprint || node.expectedHostKeyType) {
+        return Response.json({ error: 'Known host record changed' }, { status: 409 });
+      }
+      node.verifyLegacyRsa = true;
+    }
 
     // 防止 token 数量无限增长
     if (this.connectTokens.size >= UserDBDO.MAX_CONNECT_TOKENS) {
@@ -2708,13 +2723,14 @@ export class UserDBDO {
       }
     }
 
+    this.db.exec('UPDATE servers SET last_connected_at = ? WHERE id = ?', Date.now(), serverId);
     // 存入内存，60 秒过期
     this.connectTokens.set(token, {
       config,
       expiresAt: Date.now() + 60_000,
     });
 
-    return Response.json({ token });
+    return Response.json({ token, verifyLegacyRsa: retry ? true : undefined });
   }
 
   private async invalidateMcpPool(pool: { routeKey: string; id: string }, serverId?: number): Promise<void> {
@@ -2908,27 +2924,27 @@ export class UserDBDO {
 
   // ==================== known_hosts 管理 ====================
 
+  private getKnownHost(userId: number, host: string, port: number): KnownHostRow | null {
+    return this.one<KnownHostRow>(
+      'SELECT fingerprint, key_type FROM known_hosts WHERE user_id = ? AND host = ? AND port = ?',
+      userId,
+      host,
+      port
+    );
+  }
+
   private handleGetKnownHosts(userId: number, host: string | null, port: string | null): Response {
     if (host && port) {
-      // 查询特定 host:port 的指纹
-      const rows = this.query<FingerprintRow>(
-        'SELECT fingerprint FROM known_hosts WHERE user_id = ? AND host = ? AND port = ?',
-        userId,
-        host,
-        parseInt(port, 10)
-      );
-        if (rows.length === 0) {
-          return Response.json({ fingerprint: null });
-        }
-        return Response.json({
-          fingerprint: rows[0].fingerprint,
-        });
+      const pin = this.getKnownHost(userId, host, parseInt(port, 10));
+      return Response.json({
+        fingerprint: pin?.fingerprint ?? null,
+        keyType: normalizeHostKeyType(pin?.key_type) ?? null,
+      });
     }
 
-    // 列出所有已知主机
     const rows = this.db
       .exec(
-        'SELECT id, host, port, fingerprint, created_at, updated_at FROM known_hosts WHERE user_id = ? ORDER BY updated_at DESC',
+        'SELECT id, host, port, fingerprint, key_type, created_at, updated_at FROM known_hosts WHERE user_id = ? ORDER BY updated_at DESC',
         userId
       )
       .toArray();
@@ -2936,25 +2952,39 @@ export class UserDBDO {
   }
 
   private async handleUpsertKnownHost(request: Request): Promise<Response> {
-    const { user_id, host, port, fingerprint } = await request.json<{
+    const { user_id, host, port, fingerprint, keyType, previousFingerprint } = await request.json<{
       user_id: number;
       host: string;
       port: number;
       fingerprint: string;
+      keyType?: string;
+      previousFingerprint?: string | null;
     }>();
-
-    if (!host || !port || !fingerprint) {
-      return Response.json({ error: 'Missing required fields' }, { status: 400 });
+    const conditional = request.method === 'PUT';
+    const type = normalizeHostKeyType(keyType);
+    if (typeof host !== 'string' || !host || host.length > MAX_KNOWN_HOST_IDENTITY_LENGTH ||
+        !Number.isInteger(port) || port < 1 || port > 65535 || !isHostKeyFingerprint(fingerprint) ||
+        (keyType !== undefined && !type) ||
+        (conditional && (!type || (previousFingerprint !== null && !isHostKeyFingerprint(previousFingerprint))))) {
+      return Response.json({ error: 'Invalid known host record' }, { status: 400 });
     }
 
+    // No await between checking the pin and writing it. A legacy backfill cannot replace it.
+    const stored = this.getKnownHost(user_id, host, port);
+    if (conditional && (stored?.fingerprint ?? null) !== previousFingerprint) {
+      return Response.json({ error: 'Known host record changed' }, { status: 409 });
+    }
+    const existingType = stored?.fingerprint === fingerprint ? normalizeHostKeyType(stored.key_type) : undefined;
     this.db.exec(
-      `INSERT INTO known_hosts (user_id, host, port, fingerprint, created_at, updated_at)
-       VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))
-       ON CONFLICT(user_id, host, port) DO UPDATE SET fingerprint = excluded.fingerprint, updated_at = datetime('now')`,
+      `INSERT INTO known_hosts (user_id, host, port, fingerprint, key_type, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+       ON CONFLICT(user_id, host, port) DO UPDATE SET fingerprint = excluded.fingerprint,
+         key_type = excluded.key_type, updated_at = datetime('now')`,
       user_id,
       host,
       port,
-      fingerprint
+      fingerprint,
+      existingType ?? type ?? null
     );
 
     return Response.json({ success: true });

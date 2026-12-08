@@ -38,6 +38,39 @@ export const SUPPORTED_HOST_KEY_ALGORITHMS = [
   'ssh-rsa',
 ];
 
+export function hostKeyTypeForAlgorithm(algorithm: string): string {
+  if (Object.hasOwn(HOST_CERTIFICATE_ALGORITHMS, algorithm)) {
+    return HOST_CERTIFICATE_ALGORITHMS[algorithm].keyType;
+  }
+  return algorithm === 'rsa-sha2-512' || algorithm === 'rsa-sha2-256' ? 'ssh-rsa' : algorithm;
+}
+
+const HOST_KEY_TYPES = new Set(SUPPORTED_HOST_KEY_ALGORITHMS.map(hostKeyTypeForAlgorithm));
+
+export function normalizeHostKeyType(value: unknown): string | undefined {
+  return typeof value === 'string' && HOST_KEY_TYPES.has(value) ? value : undefined;
+}
+
+export function rawHostKeyType(keyType: string): string {
+  return keyType.replace(/-cert-v01@openssh\.com$/, '');
+}
+
+/** Prefer the same wire form, then the other form of the same underlying key type. */
+export function hostKeyAlgorithmsForType(keyType: unknown): string[] {
+  const known = normalizeHostKeyType(keyType);
+  if (!known) return [];
+  const rawType = rawHostKeyType(known);
+  const sameForm: string[] = [];
+  const otherForm: string[] = [];
+  for (const algorithm of SUPPORTED_HOST_KEY_ALGORITHMS) {
+    if (algorithm === 'ssh-rsa') continue; // A known RSA public key is not a reason to prefer SHA-1.
+    const type = hostKeyTypeForAlgorithm(algorithm);
+    if (type === known) sameForm.push(algorithm);
+    else if (rawHostKeyType(type) === rawType) otherForm.push(algorithm);
+  }
+  return [...sameForm, ...otherForm];
+}
+
 export const SUPPORTED_ENCRYPTION_ALGORITHMS = [
   'aes128-gcm@openssh.com',
   'aes256-gcm@openssh.com',

@@ -1,11 +1,16 @@
 import { emptyAgentSessionState, MAX_AGENT_RESUME_CLIENT_BYTES } from '../agent-session-state';
+import { isHostKeyFingerprint } from '../known-hosts-schema';
 import { MCP_CONTEXT_TTL_MS } from '../mcp-schema';
 import {
   getCipherSpec,
   getMacAlgorithmsForCipher,
   getMacSpec,
+  hostKeyAlgorithmsForType,
+  hostKeyTypeForAlgorithm,
   isCurve25519KEXAlgorithm,
   KEX_ALGORITHM_ECDH_NISTP256,
+  normalizeHostKeyType,
+  SUPPORTED_HOST_KEY_ALGORITHMS,
 } from '../ssh/algorithms';
 import { SSHAuth } from '../ssh/auth';
 import {
@@ -132,6 +137,8 @@ export interface SSHSessionOptions {
   ownsWebSocket?: boolean;
   /** Share routes disable interactive prompts on every jump hop as well as the target. */
   allowKeyboardInteractive?: boolean;
+  /** Read-only clients (including share hops and MCP) cannot create or replace pins. */
+  allowHostKeyMutation?: boolean;
   /** Keeps final audit writes alive after a WebSocket/SSH close event returns. */
   waitUntil?: (promise: Promise<unknown>) => void;
   /**
@@ -292,6 +299,7 @@ export class SSHSession {
   private readonly openShellOnAuth: boolean;
   private readonly ownsWebSocket: boolean;
   private readonly allowKeyboardInteractive: boolean;
+  private readonly allowHostKeyMutation: boolean;
   private readonly waitUntil?: (promise: Promise<unknown>) => void;
   private authenticatedResolve!: () => void;
   private authenticatedReject!: (error: Error) => void;
@@ -345,6 +353,8 @@ export class SSHSession {
     this.openShellOnAuth = options.openShellOnAuth !== false;
     this.ownsWebSocket = options.ownsWebSocket !== false;
     this.allowKeyboardInteractive = options.allowKeyboardInteractive !== false;
+    this.allowHostKeyMutation = options.allowHostKeyMutation !== false &&
+      config.sessionPolicy?.allowHostKeyMutation !== false;
     this.waitUntil = options.waitUntil;
     this.colo = options.colo || 'UNKNOWN';
     this.onRttUpdated = options.onRttUpdated;
@@ -604,8 +614,25 @@ export class SSHSession {
     }
   }
 
+  private buildKexInit(keyType?: string, rsaOnly = false): Uint8Array {
+    const preferred = hostKeyAlgorithmsForType(rsaOnly ? 'ssh-rsa' : keyType);
+    return KEXInitBuilder.build(rsaOnly ? preferred : [
+      ...preferred,
+      ...SUPPORTED_HOST_KEY_ALGORITHMS.filter(algorithm => !preferred.includes(algorithm)),
+    ]);
+  }
+
   private async startKEX(): Promise<void> {
-    this.kexInitLocal = KEXInitBuilder.build();
+    const { expectedFingerprint, expectedHostKeyType, verifyLegacyRsa } = this.config;
+    if (verifyLegacyRsa === true && !isHostKeyFingerprint(expectedFingerprint)) {
+      this.sendError('无法验证原指纹，连接已终止', 'host_key_invalid');
+      this.close(true);
+      return;
+    }
+    this.kexInitLocal = this.buildKexInit(
+      expectedFingerprint ? expectedHostKeyType : undefined,
+      verifyLegacyRsa === true
+    );
 
     const packet = await SSHPacketBuilder.build(this.kexInitLocal, 8, null, this.seqNumSend);
     this.seqNumSend = nextSequenceNumber(this.seqNumSend);
@@ -1087,7 +1114,7 @@ export class SSHSession {
     this.state = 'rekey';
 
     // 1. 生成并发送客户端 KEXINIT（在当前活跃密钥下加密发送）
-    this.kexInitLocal = KEXInitBuilder.build();
+    this.kexInitLocal = this.buildKexInit(this.hostKeyType);
     await this.sendEncrypted(this.kexInitLocal);
 
     // 2. 解析服务端 KEXINIT 并协商算法
@@ -1353,7 +1380,13 @@ export class SSHSession {
       }
       return true;
     }
-    const expectedFingerprint = this.config.expectedFingerprint;
+    const { expectedFingerprint, verifyLegacyRsa } = this.config;
+    const expectedKeyType = normalizeHostKeyType(this.config.expectedHostKeyType);
+    if (!expectedFingerprint && (!this.allowHostKeyMutation || verifyLegacyRsa === true)) {
+      this.sendError('缺少已信任的主机指纹，连接已终止', 'host_key_invalid');
+      this.close(true);
+      return false;
+    }
     const host = this.config.knownHostIdentity || this.config.host;
     const commonMessage = {
       fingerprint: this.hostKeyFingerprint,
@@ -1364,21 +1397,27 @@ export class SSHSession {
     };
 
     if (expectedFingerprint && expectedFingerprint !== this.hostKeyFingerprint) {
-      const mayReplaceHostKey = this.config.sessionPolicy?.allowHostKeyMutation !== false;
+      const mayReplaceHostKey = this.allowHostKeyMutation && verifyLegacyRsa !== true;
       if (mayReplaceHostKey) {
+        const offered = !expectedKeyType && this.kexInitRemote
+          ? parseKEXInit(this.kexInitRemote).hostKeyAlgorithms : [];
+        const rsa = hostKeyAlgorithmsForType('ssh-rsa').find(algorithm => offered.includes(algorithm));
+        const canRetryWithRsa = !!rsa && hostKeyTypeForAlgorithm(rsa) !== this.hostKeyType;
         try {
           this.ws.send(
             JSON.stringify({
               type: 'host_key_changed',
               ...commonMessage,
               expectedFingerprint,
+              expectedKeyType,
+              canRetryWithRsa,
             })
           );
         } catch {
           /* WebSocket 已关闭 */
         }
       }
-      this.sendError('主机密钥指纹变更！请确认是否为预期行为。', 'host_key_changed');
+      this.sendError('本次主机密钥指纹与已保存的指纹不符，连接已阻断。', 'host_key_changed');
       this.sendError(`已知指纹: ${expectedFingerprint}`, 'host_key_known', {
         fingerprint: expectedFingerprint,
       });
@@ -1392,7 +1431,7 @@ export class SSHSession {
       );
       if (mayReplaceHostKey) {
         this.sendError('连接已阻断。请在确认对话框中核对并决定是否信任新指纹。', 'host_key_trust_instruction');
-      } else {
+      } else if (!this.allowHostKeyMutation) {
         this.sendError('连接已阻断。分享会话不允许替换所有者已信任的主机指纹。', 'host_key_share_change_blocked');
       }
       this.close(true);
@@ -1401,6 +1440,14 @@ export class SSHSession {
 
     if (expectedFingerprint) {
       this.sendStatus(`主机密钥验证通过 (${this.hostKeyType}) ✓`, 'host_key_accepted');
+      if (!expectedKeyType && this.allowHostKeyMutation) {
+        // Not a first-seen write: only backfill metadata on this exact existing pin.
+        try {
+          this.ws.send(JSON.stringify({ type: 'host_key_type_learned', ...commonMessage, firstSeen: false }));
+        } catch {
+          /* WebSocket 已关闭 */
+        }
+      }
       return true;
     }
 

@@ -93,7 +93,7 @@ afterEach(() => {
 describe('Cookie API 写请求的同源边界', () => {
   it.each([
     ['POST', '/api/servers'], ['PUT', '/api/servers/7'], ['DELETE', '/api/servers/7'],
-    ['POST', '/api/known-hosts'], ['POST', '/api/snippets'], ['PUT', '/api/user/theme'],
+    ['POST', '/api/known-hosts'], ['PUT', '/api/known-hosts'], ['POST', '/api/snippets'], ['PUT', '/api/user/theme'],
     ['POST', '/api/auth/logout'],
   ])('rejects same-site cross-origin %s %s before using a session', async (method, path) => {
     const worker = await loadWorker();
