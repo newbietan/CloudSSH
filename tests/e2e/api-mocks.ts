@@ -19,6 +19,7 @@ const DEFAULT_GET_RESPONSES: Record<string, { status: number; json: unknown }> =
   '/api/auth/me': { status: 401, json: { error: 'unauthorized' } },
   '/api/user/mobile-shortcuts': { status: 200, json: { shortcuts: null } },
   '/api/user/theme': { status: 200, json: { themes: [], activeId: null, theme: null } },
+  '/api/credentials': { status: 200, json: [] },
 };
 
 export interface ApiMockGuard {

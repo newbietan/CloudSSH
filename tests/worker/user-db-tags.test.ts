@@ -35,10 +35,16 @@ class FakeSql {
       if (tagsIndex >= 0) this.storedTags = String(values[tagsIndex]);
       return { toArray: () => [] };
     }
-    if (query.includes('FROM servers WHERE user_id = ?')) {
+    if (
+      query.includes('FROM servers WHERE user_id = ?') ||
+      (query.includes('FROM servers s') && query.includes('WHERE s.user_id = ?'))
+    ) {
       return { toArray: () => [this.serverRow()] };
     }
-    if (query.includes('FROM servers WHERE id = ?')) {
+    if (
+      query.includes('FROM servers WHERE id = ?') ||
+      (query.includes('FROM servers s') && query.includes('WHERE s.id = ?'))
+    ) {
       return { toArray: () => [this.serverRow()] };
     }
     return { toArray: () => [] };

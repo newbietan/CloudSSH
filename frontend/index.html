@@ -350,6 +350,21 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                   >
                 </button>
                 <button
+                  id="credentials-btn"
+                  type="button"
+                  class="cyber-button text-primary py-2 px-3 text-xs font-bold tracking-[0.1em] uppercase flex items-center gap-1.5"
+                  data-i18n-title="credentials.title"
+                  title="凭据库"
+                >
+                  <span
+                    class="material-symbols-outlined"
+                    style="font-size: 16px"
+                    aria-hidden="true"
+                    >vpn_key</span
+                  >
+                  <span data-i18n="credentials.title">凭据库</span>
+                </button>
+                <button
                   id="add-server-btn"
                   class="cyber-button text-primary py-2 px-4 text-xs font-bold tracking-[0.1em] uppercase flex items-center gap-2"
                 >
@@ -878,6 +893,45 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                   />
                 </div>
               </div>
+              <div id="server-credential-source-section" class="mb-3">
+                <div class="server-credential-source-row">
+                  <select
+                    id="server-credential-source"
+                    class="terminal-input text-[12px] cursor-pointer"
+                    data-i18n-aria-label="credentials.sourceLabel"
+                    aria-label="凭据来源"
+                    style="
+                      border: 1px solid var(--border-strong);
+                      border-bottom: 1px solid var(--border-strong);
+                      padding: 5px 8px;
+                    "
+                  >
+                    <option value="" data-i18n="credentials.sourceInline">
+                      独立凭据（仅此服务器）
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    id="server-credential-manage-btn"
+                    class="cyber-button text-primary px-2.5 py-1.5 text-[11px] font-bold flex items-center gap-1 shrink-0"
+                    data-i18n-title="credentials.manage"
+                    title="管理凭据库"
+                  >
+                    <span class="material-symbols-outlined" style="font-size: 14px" aria-hidden="true">vpn_key</span>
+                    <span data-i18n="credentials.manageShort">凭据库</span>
+                  </button>
+                </div>
+              </div>
+              <div id="server-credential-ref-card" class="server-credential-ref-card hidden">
+                <div class="flex items-center justify-between gap-2 min-w-0">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="material-symbols-outlined text-[var(--accent)] shrink-0" style="font-size: 15px" aria-hidden="true">link</span>
+                    <span id="server-credential-ref-name" class="text-xs font-bold text-primary truncate"></span>
+                  </div>
+                  <span id="server-credential-ref-meta" class="text-[10px] font-mono text-muted shrink-0"></span>
+                </div>
+                <p id="server-credential-ref-hint" class="text-[11px] text-muted mt-1" data-i18n="credentials.refActiveHint"></p>
+              </div>
               <div id="modal-password-section">
                 <div class="flex items-center">
                   <span
@@ -906,7 +960,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 <textarea
                   id="server-private-key"
                   class="terminal-input text-[11px] w-full"
-                  rows="4"
+                  rows="3"
                   data-i18n-placeholder="auth.keyPlaceholder"
                   data-i18n-aria-label="common.privateKey"
                   aria-label="私钥"

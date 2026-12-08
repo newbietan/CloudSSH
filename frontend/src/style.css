@@ -1351,6 +1351,44 @@ select optgroup {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.server-credential-source-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#server-credential-source {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#server-credential-manage-btn {
+  max-width: 100%;
+  white-space: nowrap;
+}
+
+.server-credential-ref-card {
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--control-radius, 6px);
+  background: var(--bg-elevated);
+}
+
+.cred-card {
+  border-radius: var(--card-radius, 8px);
+}
+
+.cred-fp-btn {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
 .server-modal-actions {
   display: flex;
   justify-content: flex-end;

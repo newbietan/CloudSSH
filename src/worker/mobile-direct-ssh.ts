@@ -4,7 +4,8 @@ import { sealMobileEnvelope } from './mobile-envelope';
 
 export interface MobileSSHRow {
   id: number; user_id: number; name: string; host: string; port: number; username: string;
-  auth_method: string; credential: string; transport_type: string | null; jump_server_id: number | null;
+  auth_method: string; credential: string; credential_id?: number | null; credential_version?: number | null;
+  transport_type: string | null; jump_server_id: number | null;
   cf_ssh_ca_team: string | null; tags: string; os: string | null; fingerprint: string | null;
 }
 
@@ -18,7 +19,8 @@ export function mobileSSHAvailability(row: MobileSSHRow): 'ready' | 'host_unveri
 
 export function mobileSSHSnapshot(row: MobileSSHRow): string {
   return JSON.stringify([row.id, row.user_id, row.host, row.port, row.username, row.auth_method,
-    row.credential, row.transport_type, row.jump_server_id, row.cf_ssh_ca_team, row.fingerprint]);
+    row.credential, row.credential_id ?? null, row.credential_version ?? null,
+    row.transport_type, row.jump_server_id, row.cf_ssh_ca_team, row.fingerprint]);
 }
 
 export function mobileSSHRevision(row: MobileSSHRow): Promise<string> {

@@ -1,4 +1,11 @@
+import {
+  type CredentialKind,
+  type CredentialSummary,
+  formatKeyTypeLabel,
+  shortKeyFingerprint,
+} from '../../src/credential-schema';
 import { readApiJson } from './api-errors';
+import { CredentialManager } from './credential-manager';
 import { notifyServerRemoved, serverOwnerKey } from './server-removal';
 import { agentSessionDraftKey } from './agent/session-draft';
 import type { AppConfig } from './app-bootstrap';
@@ -33,6 +40,8 @@ export interface ServerConfig {
   port: number;
   username: string;
   auth_method: 'password' | 'publickey' | 'none';
+  credential_id?: number | null;
+  credential_name?: string | null;
   region?: string | null;
   inferred_hint?: string | null;
   tags: string[];
@@ -59,6 +68,7 @@ interface ServerSavePayload {
   auth_method: 'password' | 'publickey' | 'none';
   tags: string[];
   credential?: string;
+  credential_id?: number | null;
   region?: string;
   jump_server_id?: number | null;
   transport_type?: 'direct' | 'cf_tunnel';
@@ -114,7 +124,7 @@ export function filterServers(
   return servers.filter((server) => {
     const matchesQuery =
       !normalizedQuery ||
-      [server.name, server.host, server.username].some((value) =>
+      [server.name, server.host, server.username, server.credential_name ?? ''].some((value) =>
         value.toLocaleLowerCase().includes(normalizedQuery)
       );
     const matchesTag =
@@ -192,6 +202,11 @@ export class ServerList {
   private onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void;
   private editingServerId: number | null = null;
   private editingOriginalAuthMethod: ServerConfig['auth_method'] | null = null;
+  private editingOriginalCredentialId: number | null = null;
+  private modalSelectedCredentialId: number | null = null;
+  private modalFallbackCredentialName: string | null = null;
+  private credentials: CredentialSummary[] = [];
+  private readonly credentialManager: CredentialManager;
   /** 入口隐藏时保留已存团队标识，避免普通编辑把 cf_ssh_ca_team 清成 null。 */
   private editingOriginalCfTeam: string | null = null;
   private modalAuthMode: 'password' | 'key' | 'none' | 'cf_ca' = 'password';
@@ -221,6 +236,10 @@ export class ServerList {
     this.onConnect = onConnect;
     this.sharingEnabled = config.sshSharingEnabled === true;
     this.cfSshCaEnabled = config.authMode === 'cf_access';
+    this.credentialManager = new CredentialManager({
+      onChanged: (items, createdId) => this.handleCredentialsChanged(items, createdId),
+      onFilterServers: (credentialName) => this.applySearchFilter(credentialName),
+    });
     const fields = document.querySelector<HTMLFieldSetElement>('#server-rdp-fields');
     if (config.rdpEnabled === true && fields) {
       if (config.rdpConnectorEnabled === true) this.rdpConnector = new RdpConnectorSetup(
@@ -246,8 +265,10 @@ export class ServerList {
     this.modalEvents.abort();
     this.servers = [];
     this.rdpProfiles = [];
+    this.credentials = [];
     document.getElementById('server-grid')?.replaceChildren();
     document.getElementById('server-list-notice')?.classList.add('hidden');
+    this.credentialManager.dispose();
     this.rdp?.dispose();
     this.rdpConnector?.dispose();
     this.hideModal();
@@ -324,6 +345,13 @@ export class ServerList {
       document.querySelector<HTMLTextAreaElement>('#server-private-key')!, 'server-private-key-file', this.modalEvents.signal);
     // 退出登录
     document.getElementById('logout-btn')?.addEventListener('click', () => this.logout());
+
+    // 凭据库按钮
+    document
+      .getElementById('credentials-btn')
+      ?.addEventListener('click', () => {
+        void this.credentialManager.open();
+      }, { signal: this.modalEvents.signal });
 
     // 添加服务器按钮
     document
@@ -423,6 +451,31 @@ export class ServerList {
     document.getElementById('server-empty-password')?.addEventListener('change', () => {
       this.setModalAuthMode(this.modalAuthMode);
     });
+
+    // Modal 凭据来源选择与快捷管理
+    document.getElementById('server-credential-source')?.addEventListener(
+      'change',
+      (event) => {
+        const raw = (event.target as HTMLSelectElement).value;
+        const parsed = raw ? Number(raw) : null;
+        this.modalSelectedCredentialId =
+          parsed !== null && Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+        this.syncCredentialSourceUI();
+        this.syncModalSubmit();
+      },
+      { signal: this.modalEvents.signal }
+    );
+    document.getElementById('server-credential-manage-btn')?.addEventListener(
+      'click',
+      () => {
+        const currentKind: CredentialKind = this.modalAuthMode === 'key' ? 'publickey' : 'password';
+        const hasAnyOfKind = this.credentials.some((c) => c.kind === currentKind);
+        void this.credentialManager.open(
+          hasAnyOfKind ? undefined : { createKind: currentKind, closeAfterCreate: true }
+        );
+      },
+      { signal: this.modalEvents.signal }
+    );
 
     // Modal 认证方式切换
     document
@@ -833,6 +886,14 @@ export class ServerList {
         </button>`
       : '';
 
+    const hasSharedCredential = !isCfCa && server.credential_id != null;
+    const authBadgeTitle = hasSharedCredential
+      ? ` title="${this.escapeAttr(t('credentials.cardBadgeTitle', { name: server.credential_name || '' }))}"`
+      : '';
+    const authLinkIcon = hasSharedCredential
+      ? '<span class="material-symbols-outlined text-[var(--accent)]" style="font-size: 11px;" aria-hidden="true">link</span>'
+      : '';
+
     return `
       <div class="server-card p-5 relative group${animate ? ' server-card--enter' : ''}" id="card-${server.id}"${animate ? ` style="--stagger-index: ${index}"` : ''}>
         <div class="absolute top-0 left-0 w-full h-[2px] bg-gradient-to-r from-transparent via-[var(--border-strong)] to-transparent group-hover:via-[var(--accent)] transition-all duration-300"></div>
@@ -844,9 +905,10 @@ export class ServerList {
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
             ${tunnelBadge}
-            <span class="shrink-0 text-[10px] font-bold tracking-[0.1em] text-muted border border-dim px-2 py-0.5 flex items-center gap-1">
+            <span class="shrink-0 text-[10px] font-bold tracking-[0.1em] text-muted border border-dim px-2 py-0.5 flex items-center gap-1"${authBadgeTitle}>
               <span class="material-symbols-outlined" style="font-size: 12px;">${authIcon}</span>
               ${authLabel}
+              ${authLinkIcon}
             </span>
           </div>
         </div>
@@ -1056,6 +1118,8 @@ export class ServerList {
     const tunnel = this.modalTransportMode === 'cf_tunnel';
     const jump = tunnel ? '' : value('server-jump-host');
     const mode = this.modalAuthMode;
+    const credentialId =
+      mode === 'password' || mode === 'key' ? this.modalSelectedCredentialId : null;
     // Compare the effective draft, not hidden fields or the previous secret's placeholder.
     // Secret replacements count as a change without retaining their contents in the baseline.
     return JSON.stringify({
@@ -1068,12 +1132,17 @@ export class ServerList {
       transport: this.modalTransportMode,
       jump,
       mode,
+      credentialId,
       team: mode === 'cf_ca' ? value('server-cf-ca-team').trim().toLowerCase() : '',
       clientId: tunnel ? value('server-cf-client-id').trim() : '',
       replaceSecret: tunnel && (!!value('server-cf-client-secret').trim() || this.clearCfAccessClientSecret),
-      replaceLogin: mode === 'key' ? value('server-private-key') !== '' : mode === 'password' && (
-        value('server-password') !== '' || document.querySelector<HTMLInputElement>('#server-empty-password')?.checked === true
-      ),
+      replaceLogin:
+        credentialId === null &&
+        (mode === 'key'
+          ? value('server-private-key') !== ''
+          : mode === 'password' &&
+            (value('server-password') !== '' ||
+              document.querySelector<HTMLInputElement>('#server-empty-password')?.checked === true)),
     });
   }
 
@@ -1125,6 +1194,12 @@ export class ServerList {
     document.getElementById('server-kind-switch')?.classList.toggle('hidden', !this.rdp || mode !== 'add');
     this.editingServerId = mode === 'edit' && server ? server.id : null;
     this.editingOriginalAuthMethod = mode === 'edit' && server ? server.auth_method : null;
+    this.editingOriginalCredentialId =
+      mode === 'edit' && server ? (server.credential_id ?? null) : null;
+    this.modalSelectedCredentialId =
+      (mode === 'edit' || mode === 'clone') && server ? (server.credential_id ?? null) : null;
+    this.modalFallbackCredentialName =
+      (mode === 'edit' || mode === 'clone') && server ? (server.credential_name ?? null) : null;
     this.editingOriginalCfTeam =
       mode === 'edit' && server?.cf_ssh_ca_team ? server.cf_ssh_ca_team : null;
 
@@ -1265,6 +1340,8 @@ export class ServerList {
     // Focus synchronously once visible: a delayed callback can steal focus from a
     // field the user has already started editing, or from a newer dialog.
     (document.getElementById('server-name') as HTMLInputElement)?.focus({ preventScroll: true });
+
+    void this.loadCredentialsForModal(this.modalGeneration);
   }
 
   hideModal(): void {
@@ -1282,6 +1359,9 @@ export class ServerList {
     }
     this.editingServerId = null;
     this.editingOriginalAuthMethod = null;
+    this.editingOriginalCredentialId = null;
+    this.modalSelectedCredentialId = null;
+    this.modalFallbackCredentialName = null;
   }
 
   private setModalTransportMode(mode: 'direct' | 'cf_tunnel'): void {
@@ -1359,7 +1439,20 @@ export class ServerList {
   private setModalAuthMode(mode: 'password' | 'key' | 'none' | 'cf_ca'): void {
     if (mode === 'cf_ca' && !this.cfSshCaEnabled) return;
     this.resetKeyPicker?.();
+    const prevMode = this.modalAuthMode;
     this.modalAuthMode = mode;
+    if (mode !== 'password' && mode !== 'key') {
+      this.modalSelectedCredentialId = null;
+    } else if (prevMode !== mode && this.modalSelectedCredentialId !== null) {
+      const targetKind: CredentialKind = mode === 'key' ? 'publickey' : 'password';
+      const selected = this.credentials.find((c) => c.id === this.modalSelectedCredentialId);
+      if (selected && selected.kind !== targetKind) {
+        this.modalSelectedCredentialId = null;
+      } else if (!selected && this.editingOriginalAuthMethod && this.editingOriginalAuthMethod !== targetKind) {
+        this.modalSelectedCredentialId = null;
+      }
+    }
+
     for (const value of ['password', 'key', 'none', 'cf_ca'] as const) {
       const tabId = value === 'cf_ca' ? 'modal-auth-tab-cf-ca' : `modal-auth-tab-${value}`;
       const sectionId = value === 'cf_ca' ? 'modal-cf-ca-section' : `modal-${value}-section`;
@@ -1369,19 +1462,152 @@ export class ServerList {
       tab?.setAttribute('aria-pressed', String(mode === value));
       if (section) section.style.display = mode === value ? '' : 'none';
     }
-    const editingPassword =
+    this.populateCredentialSourceSelect();
+    this.syncCredentialSourceUI();
+    this.syncModalSubmit();
+  }
+
+  private populateCredentialSourceSelect(): void {
+    const wrapper = document.getElementById('server-credential-source-section');
+    const select = document.getElementById('server-credential-source') as HTMLSelectElement | null;
+    if (!wrapper || !select) return;
+
+    const supportsLibrary = this.modalAuthMode === 'password' || this.modalAuthMode === 'key';
+    wrapper.classList.toggle('hidden', !supportsLibrary);
+    if (!supportsLibrary) return;
+
+    const targetKind: CredentialKind = this.modalAuthMode === 'key' ? 'publickey' : 'password';
+    const matching = this.credentials.filter((item) => item.kind === targetKind);
+
+    select.innerHTML = '';
+    const inlineOpt = document.createElement('option');
+    inlineOpt.value = '';
+    inlineOpt.textContent = t('credentials.sourceInline');
+    select.appendChild(inlineOpt);
+
+    let hasSelected = false;
+    for (const item of matching) {
+      const opt = document.createElement('option');
+      opt.value = String(item.id);
+      const meta =
+        item.kind === 'publickey' && item.key_type
+          ? ` (${formatKeyTypeLabel(item.key_type)}${item.key_fingerprint ? ` · ${shortKeyFingerprint(item.key_fingerprint)}` : ''})`
+          : '';
+      opt.textContent = `${item.name}${meta}`;
+      select.appendChild(opt);
+      if (item.id === this.modalSelectedCredentialId) hasSelected = true;
+    }
+
+    if (this.modalSelectedCredentialId !== null && !hasSelected) {
+      const fallback = document.createElement('option');
+      fallback.value = String(this.modalSelectedCredentialId);
+      fallback.textContent =
+        this.modalFallbackCredentialName || `#${this.modalSelectedCredentialId}`;
+      select.appendChild(fallback);
+    }
+
+    select.value = this.modalSelectedCredentialId !== null ? String(this.modalSelectedCredentialId) : '';
+  }
+
+  private syncCredentialSourceUI(): void {
+    const mode = this.modalAuthMode;
+    const supportsLibrary = mode === 'password' || mode === 'key';
+    const usingLibrary = supportsLibrary && this.modalSelectedCredentialId !== null;
+
+    const refCard = document.getElementById('server-credential-ref-card');
+    const pwdSection = document.getElementById('modal-password-section');
+    const keySection = document.getElementById('modal-key-section');
+
+    if (refCard) refCard.classList.toggle('hidden', !usingLibrary);
+    if (pwdSection) pwdSection.style.display = mode === 'password' && !usingLibrary ? '' : 'none';
+    if (keySection) keySection.style.display = mode === 'key' && !usingLibrary ? '' : 'none';
+
+    if (usingLibrary) {
+      const selected = this.credentials.find((item) => item.id === this.modalSelectedCredentialId);
+      const nameEl = document.getElementById('server-credential-ref-name');
+      const metaEl = document.getElementById('server-credential-ref-meta');
+      if (nameEl) {
+        nameEl.textContent =
+          selected?.name ??
+          this.modalFallbackCredentialName ??
+          `#${this.modalSelectedCredentialId}`;
+      }
+      if (metaEl) {
+        if (selected?.kind === 'publickey') {
+          const parts = [
+            formatKeyTypeLabel(selected.key_type),
+            shortKeyFingerprint(selected.key_fingerprint),
+          ].filter(Boolean);
+          metaEl.textContent = parts.join(' · ');
+        } else {
+          metaEl.textContent = mode === 'key' ? 'KEY' : 'PWD';
+        }
+      }
+    }
+
+    const editingInlinePassword =
       mode === 'password' &&
+      !usingLibrary &&
       this.editingServerId !== null &&
-      this.editingOriginalAuthMethod === 'password';
+      this.editingOriginalAuthMethod === 'password' &&
+      this.editingOriginalCredentialId === null;
     const emptyPassword = document.getElementById('server-empty-password') as HTMLInputElement;
     document.getElementById('server-empty-password-option')!
-      .classList.toggle('hidden', !editingPassword);
+      .classList.toggle('hidden', !editingInlinePassword);
     const password = document.getElementById('server-password') as HTMLInputElement;
-    password.disabled = editingPassword && emptyPassword.checked;
-    document.getElementById('server-password-hint')!.classList.toggle('hidden', !editingPassword);
-    if (editingPassword) password.setAttribute('aria-describedby', 'server-password-hint');
+    password.disabled = editingInlinePassword && emptyPassword.checked;
+    document.getElementById('server-password-hint')!.classList.toggle('hidden', !editingInlinePassword);
+    if (editingInlinePassword) password.setAttribute('aria-describedby', 'server-password-hint');
     else password.removeAttribute('aria-describedby');
-    this.syncModalSubmit();
+  }
+
+  private async loadCredentialsForModal(generation: number): Promise<void> {
+    try {
+      const items = await this.credentialManager.fetchCredentials(this.modalEvents.signal);
+      if (this.disposed || generation !== this.modalGeneration) return;
+      this.credentials = items;
+      this.populateCredentialSourceSelect();
+      this.syncCredentialSourceUI();
+    } catch {
+      /* 凭据库拉取失败不阻断服务器表单独立凭据编辑 */
+    }
+  }
+
+  private handleCredentialsChanged(items: CredentialSummary[], createdId?: number): void {
+    if (this.disposed) return;
+    this.credentials = items;
+    const modal = document.getElementById('server-modal');
+    const modalOpen = Boolean(modal && !modal.classList.contains('hidden') && this.modalKind === 'ssh');
+    if (modalOpen) {
+      if (createdId !== undefined && (this.modalAuthMode === 'password' || this.modalAuthMode === 'key')) {
+        const created = items.find((item) => item.id === createdId);
+        const expectedKind: CredentialKind = this.modalAuthMode === 'key' ? 'publickey' : 'password';
+        if (created && created.kind === expectedKind) {
+          this.modalSelectedCredentialId = created.id;
+        }
+      } else if (
+        this.modalSelectedCredentialId !== null &&
+        !items.some((item) => item.id === this.modalSelectedCredentialId)
+      ) {
+        this.modalSelectedCredentialId = null;
+      }
+      this.populateCredentialSourceSelect();
+      this.syncCredentialSourceUI();
+      this.syncModalSubmit();
+    }
+    void this.fetchList('ssh');
+  }
+
+  private applySearchFilter(query: string): void {
+    if (this.disposed) return;
+    this.searchQuery = query;
+    this.currentPage = 1;
+    const searchInput = document.getElementById('server-search') as HTMLInputElement | null;
+    if (searchInput) {
+      searchInput.value = query;
+      searchInput.focus();
+    }
+    this.renderServerGrid();
   }
 
   private getJumpPath(server: ServerConfig): string[] {
@@ -1543,23 +1769,35 @@ export class ServerList {
       this.modalAuthMode === 'key' || this.modalAuthMode === 'cf_ca'
         ? 'publickey'
         : this.modalAuthMode;
+    const selectedCredentialId =
+      (this.modalAuthMode === 'password' || this.modalAuthMode === 'key') && !isCfCa
+        ? this.modalSelectedCredentialId
+        : null;
+    const detachedFromLibrary =
+      this.editingServerId !== null &&
+      this.editingOriginalCredentialId !== null &&
+      selectedCredentialId === null;
     const useEmptyPassword =
+      selectedCredentialId === null &&
       authMethod === 'password' &&
       (document.getElementById('server-empty-password') as HTMLInputElement).checked;
     let credential =
-      authMethod === 'none' || useEmptyPassword || isCfCa
+      selectedCredentialId !== null || authMethod === 'none' || useEmptyPassword || isCfCa
         ? ''
-        : authMethod === 'publickey' ? privateKey : password;
+        : authMethod === 'publickey'
+          ? privateKey
+          : password;
     const authMethodChanged =
       this.editingServerId !== null &&
       this.editingOriginalAuthMethod !== null &&
       authMethod !== this.editingOriginalAuthMethod;
 
-    // 只有非 CF CA 的常规私钥模式必须非空；编辑已有密码时留空仍保留原值，除非明确勾选设为空密码。
+    // 只有非 CF CA、未引用凭据库的常规私钥模式必须非空；编辑已有独立密码时留空仍保留原值。
     if (
+      selectedCredentialId === null &&
       authMethod === 'publickey' &&
       !isCfCa &&
-      (!this.editingServerId || authMethodChanged) &&
+      (!this.editingServerId || authMethodChanged || detachedFromLibrary) &&
       !credential
     ) {
       notify(
@@ -1599,7 +1837,7 @@ export class ServerList {
     `;
 
     try {
-      if (authMethod === 'publickey' && credential) {
+      if (selectedCredentialId === null && authMethod === 'publickey' && credential) {
         const prepared = await preparePrivateKey(credential, true);
         if (!prepared || generation !== this.modalGeneration || this.modalAuthMode !== 'key' ||
             (document.getElementById('server-host') as HTMLInputElement).value.trim() !== host ||
@@ -1622,15 +1860,24 @@ export class ServerList {
         !this.cfSshCaEnabled &&
         Boolean(this.editingOriginalCfTeam) &&
         authMethod === 'publickey' &&
-        !authMethodChanged;
+        !authMethodChanged &&
+        selectedCredentialId === null;
       if (!preserveHiddenCfCa) {
         body.cf_ssh_ca_team = isCfCa ? cfSshCaTeam : null;
       }
-      if (
-        credential ||
-        (authMethod === 'password' && (!this.editingServerId || authMethodChanged || useEmptyPassword))
-      ) {
-        body.credential = credential;
+      if (selectedCredentialId !== null) {
+        body.credential_id = selectedCredentialId;
+      } else {
+        if (detachedFromLibrary) {
+          body.credential_id = null;
+        }
+        if (
+          credential ||
+          (authMethod === 'password' &&
+            (!this.editingServerId || authMethodChanged || useEmptyPassword || detachedFromLibrary))
+        ) {
+          body.credential = credential;
+        }
       }
 
       if (isTunnel && cleanTunnelHost) {

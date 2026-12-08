@@ -81,7 +81,10 @@ class FakeSql {
       }
       return { toArray: () => [] };
     }
-    if (query.includes('SELECT user_id, host, port, auth_method, region, inferred_hint, jump_server_id')) {
+    if (
+      query.includes('SELECT user_id, host, port, auth_method,') &&
+      query.includes('FROM servers WHERE id = ?')
+    ) {
       return {
         toArray: () => [
           {
@@ -89,6 +92,7 @@ class FakeSql {
             host: this.storedServer?.host ?? 'ssh.example.com',
             port: 22,
             auth_method: 'password',
+            credential_id: null,
             region: null,
             inferred_hint: null,
             jump_server_id: null,
@@ -100,13 +104,23 @@ class FakeSql {
         ],
       };
     }
-    if (query.includes('SELECT * FROM servers WHERE id = ?')) {
+    if (
+      query.includes('SELECT * FROM servers WHERE id = ?') ||
+      query.includes('SELECT s.*,') ||
+      query === 'SELECT user_id, credential_id FROM servers WHERE id = ?'
+    ) {
       return { toArray: () => (this.storedServer ? [this.storedServer] : []) };
     }
-    if (query.includes('FROM servers WHERE id = ?')) {
+    if (
+      query.includes('FROM servers WHERE id = ?') ||
+      (query.includes('FROM servers s') && query.includes('WHERE s.id = ?'))
+    ) {
       return { toArray: () => [this.serverRow()] };
     }
-    if (query.includes('FROM servers WHERE user_id = ?')) {
+    if (
+      query.includes('FROM servers WHERE user_id = ?') ||
+      (query.includes('FROM servers s') && query.includes('WHERE s.user_id = ?'))
+    ) {
       return { toArray: () => (this.storedServer ? [this.serverRow()] : []) };
     }
     return { toArray: () => [] };
