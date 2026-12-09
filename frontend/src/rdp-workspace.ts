@@ -3,6 +3,9 @@ import { t } from './i18n';
 import { confirmAction } from './ui-feedback';
 import { bindRdpFullscreen } from './rdp-fullscreen';
 import { createRdpLatencyMeter } from './rdp-latency';
+import { createRdpClipboardControl } from './rdp-clipboard';
+import { createRdpFilesControl } from './rdp-files';
+import { createRdpAudioControl, createRdpShortcutsControl } from './rdp-shortcuts';
 import modalCss from './app-modal.css?inline';
 
 const intentKey = 'cloudssh_rdp_open_once'; // Contains no credentials; never sufficient for authorization.
@@ -134,18 +137,93 @@ export class RdpWorkspace {
     back.title = t('rdp.disconnectBack');
     back.onclick = () => this.leave();
     const latency = createRdpLatencyMeter();
-    bar.append(title, latency.element, resolution, fullscreen, back);
-    const dismissOutsideMeter = (event: Event) => {
-      if (event.target instanceof Node && !latency.element.contains(event.target)) latency.close();
-    };
-    dialog.addEventListener('pointerdown', dismissOutsideMeter);
-    dialog.addEventListener('focusin', dismissOutsideMeter);
     const frame = document.createElement('iframe');
+    const dispatchToClient = (type: string, detail?: unknown) => {
+      const win = frame.contentWindow as (Window & typeof globalThis) | null;
+      if (current() && win && frame.contentDocument) {
+        const Ctor = win.CustomEvent ?? CustomEvent;
+        win.dispatchEvent(new Ctor(`cloudssh-rdp-${type}`, { detail }));
+      }
+    };
+    const tools = document.createElement('div');
+    tools.className = 'rdp-tools';
+    tools.setAttribute('role', 'group');
+    tools.setAttribute('aria-label', t('rdp.toolsGroup'));
+    tools.hidden = true;
+    const focusCanvasNow = () => {
+      if (!current() || !dialog.open || document.hidden || !document.hasFocus()) return;
+      const client = frame.contentDocument;
+      if (client && !client.querySelector('dialog[open]')) {
+        client.getElementById('canvas')?.focus({ preventScroll: true });
+      }
+    };
+    const closePopovers = (except?: HTMLElement) => {
+      if (except !== latency.element) latency.close();
+      if (except !== shortcuts.element) shortcuts.close();
+      if (except !== clipboard.element) clipboard.close();
+      if (except !== files.element) files.close();
+    };
+    const shortcuts = createRdpShortcutsControl({
+      onSend: keys => {
+        dispatchToClient('shortcut', { keys });
+        focusCanvasNow();
+      },
+      onOpen: () => closePopovers(shortcuts.element),
+      onDone: focusCanvasNow,
+    });
+    const clipboard = createRdpClipboardControl({
+      onSend: payload => dispatchToClient('clipboard-send', payload),
+      onToggle: enabled => {
+        frame.dataset.clipboardEnabled = enabled ? 'true' : 'false';
+        dispatchToClient('clipboard-toggle', { enabled });
+      },
+      onOpen: () => closePopovers(clipboard.element),
+      onDone: focusCanvasNow,
+    });
+    const files = createRdpFilesControl({
+      onUpload: (name, bytes) => dispatchToClient('file-upload', { name, bytes }),
+      onDownload: path => dispatchToClient('file-download', { path }),
+      onDelete: path => dispatchToClient('file-delete', { path }),
+      onClear: () => dispatchToClient('files-clear'),
+      onRefresh: () => dispatchToClient('files-refresh'),
+      onOpen: () => closePopovers(files.element),
+      onDone: focusCanvasNow,
+    });
+    const audio = createRdpAudioControl({
+      onToggle: muted => {
+        frame.dataset.audioMuted = muted ? 'true' : 'false';
+        dispatchToClient('audio', { muted });
+        focusCanvasNow();
+      },
+    });
+    latency.element.addEventListener('toggle', () => {
+      if (latency.element.open) closePopovers(latency.element);
+    });
+    tools.append(shortcuts.element, clipboard.element, files.element, audio.element);
+    bar.append(title, latency.element, tools, resolution, fullscreen, back);
+    const dismissOutsidePopovers = (event: Event) => {
+      if (!(event.target instanceof Node)) return;
+      // Safari/WebKit does not focus clicked buttons inside a <details> panel; instead it
+      // falls back focus to the <dialog> ancestor before `click` fires. Ignore container focusin.
+      if (event.type === 'focusin' && (event.target === dialog || event.target === shell || event.target === bar)) return;
+      if (!latency.element.contains(event.target)) latency.close();
+      if (!shortcuts.element.contains(event.target)) shortcuts.close();
+      if (!clipboard.element.contains(event.target)) clipboard.close();
+      if (!files.element.contains(event.target)) files.close();
+    };
+    dialog.addEventListener('pointerdown', dismissOutsidePopovers);
+    dialog.addEventListener('focusin', dismissOutsidePopovers);
+    const dropOverlay = document.createElement('div');
+    dropOverlay.className = 'rdp-drop-overlay';
+    dropOverlay.hidden = true;
+    dropOverlay.textContent = t('rdp.filesDropHint');
     frame.title = t('rdp.open');
     frame.src = `/rdp/${id}/client`;
     // Only the host toolbar may request fullscreen. No deferred SDL request on a canvas click.
-    frame.allow = "fullscreen 'none'";
+    frame.allow = "fullscreen 'none'; clipboard-read; clipboard-write";
     frame.dataset.connectSaved = 'true';
+    frame.dataset.clipboardEnabled = clipboard.isEnabled() ? 'true' : 'false';
+    frame.dataset.audioMuted = audio.isMuted() ? 'true' : 'false';
     const applyTheme = () => {
       const doc = frame.contentDocument;
       if (!doc || doc.location.origin !== location.origin) return;
@@ -161,9 +239,9 @@ export class RdpWorkspace {
     frame.onload = () => {
       applyTheme();
       // Pointer actions in an iframe don't bubble to the host toolbar.
-      frame.contentDocument?.addEventListener('pointerdown', latency.close, { capture: true });
+      frame.contentDocument?.addEventListener('pointerdown', () => closePopovers(), { capture: true });
     };
-    frame.addEventListener('focus', latency.close);
+    frame.addEventListener('focus', () => closePopovers());
     const current = () => this.dialog === dialog && this.returning !== dialog && !this.events.signal.aborted;
     const focusDesktop = () => {
       if (!current() || !dialog.open || document.hidden || !document.hasFocus()) return;
@@ -181,6 +259,9 @@ export class RdpWorkspace {
     }, focusDesktop);
     this.releaseView = () => {
       presentation.dispose();
+      clipboard.reset();
+      files.reset();
+      dropOverlay.hidden = true;
       // Ask a live same-origin client to close its socket and cancel pending work before removing it.
       if (frame.contentDocument) frame.contentWindow?.dispatchEvent(new Event('cloudssh-rdp-disconnect'));
     };
@@ -192,10 +273,17 @@ export class RdpWorkspace {
           !/^[a-f0-9]{64}$/.test(fingerprint)) return;
       retried = true;
       latency.update(null);
+      tools.hidden = true;
+      closePopovers();
+      clipboard.reset();
+      files.reset();
+      dropOverlay.hidden = true;
       presentation.setReady(false);
       frame.dataset.reconnectRevision = String(revision);
       frame.dataset.reconnectFingerprint = fingerprint;
       frame.dataset.connectSaved = 'true';
+      frame.dataset.clipboardEnabled = clipboard.isEnabled() ? 'true' : 'false';
+      frame.dataset.audioMuted = audio.isMuted() ? 'true' : 'false';
       frame.src = `/rdp/${id}/client`;
     });
     frame.addEventListener('cloudssh-rdp-starting', event => {
@@ -211,13 +299,47 @@ export class RdpWorkspace {
     });
     frame.addEventListener('cloudssh-rdp-ready', () => {
       if (!current()) return;
+      tools.hidden = false;
       presentation.setReady(true);
       focusDesktop();
     });
     frame.addEventListener('cloudssh-rdp-ended', () => {
       if (!current()) return;
       latency.update(null);
+      tools.hidden = true;
+      closePopovers();
+      clipboard.reset();
+      files.reset();
+      dropOverlay.hidden = true;
       presentation.setReady(false);
+    });
+    frame.addEventListener('cloudssh-rdp-clipboard-remote', event => {
+      if (current()) void clipboard.handleRemote((event as CustomEvent).detail);
+    });
+    frame.addEventListener('cloudssh-rdp-clipboard-sync-request', () => {
+      if (current()) clipboard.syncFromBrowser();
+    });
+    frame.addEventListener('cloudssh-rdp-files', event => {
+      if (current()) files.updateSnapshot((event as CustomEvent).detail);
+    });
+    frame.addEventListener('cloudssh-rdp-file-upload-result', event => {
+      if (current()) files.handleUploadResult((event as CustomEvent).detail);
+    });
+    frame.addEventListener('cloudssh-rdp-file-download-ready', event => {
+      if (current()) files.handleDownloadReady((event as CustomEvent).detail);
+    });
+    frame.addEventListener('cloudssh-rdp-file-drag', event => {
+      if (current()) dropOverlay.hidden = (event as CustomEvent).detail !== true;
+    });
+    frame.addEventListener('cloudssh-rdp-file-drop', event => {
+      if (!current()) return;
+      dropOverlay.hidden = true;
+      const dropped = (event as CustomEvent).detail?.files;
+      if (Array.isArray(dropped) && dropped.length > 0) {
+        files.uploadFiles(dropped as File[]);
+        closePopovers(files.element);
+        files.element.open = true;
+      }
     });
     // Both events change card metadata, but only a real first frame may record a connection.
     const refreshCard = () => { if (current()) this.refreshCard(); };
@@ -226,7 +348,7 @@ export class RdpWorkspace {
     this.observer = new MutationObserver(applyTheme);
     this.observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'data-theme', 'data-ui-style'] });
     dialog.oncancel = event => { event.preventDefault(); }; // Don't drop a desktop on an accidental Esc.
-    viewport.append(frame);
+    viewport.append(frame, dropOverlay);
     shell.append(bar, viewport);
     dialog.append(shell);
     document.body.append(dialog);

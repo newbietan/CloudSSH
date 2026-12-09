@@ -39,7 +39,12 @@ describe('bundled FreeRDP client', () => {
     );
     expect(glue.toString()).toContain('Module["createRdpSocket"](url)');
     expect(glue.toString()).toContain('.socket.consumed(bytesRead)');
-    expect(glue.toString()).toContain('pthreadPoolSize=4;');
+    expect(glue.toString()).toContain('dest.socket.canSend');
+    expect(glue.toString()).toContain('dest.socket.writable');
+    expect(glue.toString()).toContain('peer.socket.onwritable');
+    expect(glue.toString()).toContain('Module.freerdpAudioMuted');
+    expect(glue.toString()).toContain('Module["offerClipboard"]');
+    expect(glue.toString()).toContain('pthreadPoolSize=12;');
     for (const hook of ['onWindowsDisplayControl', 'onWindowsFirstFrame', 'onWindowsCertificate', 'onWindowsActivationTimeout', 'onWindowsBindingStep', '_cloudssh_read_rdp_state', '_cloudssh_take_rdp_rtt']) {
       expect(glue.toString()).toContain(hook);
     }

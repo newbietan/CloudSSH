@@ -27,9 +27,25 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
       if (!binding?.known) return; // A partial/buffered/unobserved write has no usable boundary.
       return { write: acknowledged >= binding.end, rx: incoming > binding.incoming, sample: binding.sample };
     },
+    canSend(bytes) {
+      if (sink.readyState !== 1) return false;
+      const size = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : frame;
+      if (size > limit) return false;
+      if (pending + sent - acknowledged + size <= limit) {
+        waitBytes = 0;
+        return true;
+      }
+      waitBytes = size;
+      return false;
+    },
+    writable() {
+      if (sink.readyState !== 1) return false;
+      return pending + sent - acknowledged + (waitBytes || frame) <= limit;
+    },
     send(value) {
       if (sink.readyState !== 1 || (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value))) return fail();
       if (value.byteLength > limit || pending + sent - acknowledged + value.byteLength > limit) return fail();
+      waitBytes = 0;
       const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
       for (let start = 0; start < bytes.length; start += frame) {
         const part = bytes.slice(start, start + frame);
@@ -96,6 +112,7 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
   let sent = 0;
   let acknowledged = 0;
   let pending = 0;
+  let waitBytes = 0;
   let incoming = 0;
   let consumed = 0;
   let ackSent = 0;
@@ -163,8 +180,13 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
             if (ms >= 0 && ms < 5000) sink.onRelayRtt?.(Math.round(ms));
           }
         } else if (value?.type === 'ack' && sink.readyState === 1 && Number.isSafeInteger(value.bytes) && value.bytes >= acknowledged && value.bytes <= sent) {
+          const wasBlocked = waitBytes > 0;
           acknowledged = value.bytes;
           flush();
+          if (wasBlocked && sink.writable()) {
+            waitBytes = 0;
+            sink.onwritable?.();
+          }
         } else fail();
         return;
       }
