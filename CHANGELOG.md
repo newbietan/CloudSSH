@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.8] - 2026-12-09
+
+### Added
+
+- **RDP 双向剪贴板（文本与图片）**：启用随包 FreeRDP 3.33.1 原生 `cliprdr` 虚拟通道，支持浏览器与 Windows 之间的文本及图片（`CF_DIB` ↔ PNG）双向同步，WebRTC 直连与 Worker 中继两条线路通用；工具栏提供自动同步开关、手动收发面板及一键复制兜底（兼容 Safari 等权限受限浏览器），并限制单次文本 ≤ 2 MiB、图片 ≤ 16 MiB，断开会话自动清空内存缓冲。
+- **RDP 共享盘文件传输（`RDPDR`）**：启用 `/drive:CloudSSH,/cloudssh-share` 虚拟磁盘重定向，Windows 侧挂载为「此电脑 → CloudSSH」（`\\tsclient\CloudSSH`）；支持在网页工具栏或直接拖放文件到桌面上传，以及实时接收并下载 Windows 写入该共享盘的文件。保留文件名清洗、单文件 ≤ 128 MiB 与总暂存 ≤ 256 MiB 内存配额保护（超限向 Windows 返回 `ENOSPC`），断开会话立即释放内存。
+- **RDP 快捷组合键与远程音频**：顶部工具栏新增常用 Windows 系统保留快捷键菜单（`Ctrl+Alt+Del`、`Win`、`Win+D`、`Win+L`、`Alt+Tab`、`Ctrl+Shift+Esc`、`PrtSc`），并启用 FreeRDP `rdpsnd` 远程音频播放与工具栏一键静音/恢复切换。
+
+### Changed
+
+- **RDP 上行传输背压与通道线程池**：为浏览器 RDP Socket 适配器（`rdp-socket.js`）及 Emscripten `SOCKFS.sendmsg`/`poll` 补齐 1 MiB 未确认窗口的 `EAGAIN` 反压与 `ACK` 唤醒机制，防止文件或大图传输打断会话；将 Emscripten `pthreadPoolSize` 调整至 `12` 以满足多虚拟通道并发需求。
+
 ## [2.14.7] - 2026-12-08
 
 ### Fixed

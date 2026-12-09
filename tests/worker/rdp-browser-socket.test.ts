@@ -5,6 +5,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 const code = readFileSync(new URL('../../src/worker/rdp-client/rdp-socket.rdp-text', import.meta.url), 'utf8');
 interface SocketAdapter {
+  canSend(bytes: number): boolean;
+  writable(): boolean;
+  onwritable?: () => void;
   send(data: ArrayBuffer): void;
   consumed(bytes: number): void;
   readyState: number;
@@ -235,6 +238,31 @@ describe('FreeRDP browser socket', () => {
     expect(native.send.mock.calls.every(([frame]) => frame.byteLength === 16 * 1024)).toBe(true);
     socket.send(new ArrayBuffer(1));
     expect(native.close).toHaveBeenCalledOnce();
+  });
+
+  it('signals outbound backpressure via canSend/writable and wakes poll on ACK', () => {
+    const { native, socket } = fixture();
+    const onWritable = socket.onwritable = vi.fn();
+    expect(socket.canSend(16 * 1024)).toBe(false);
+    expect(socket.writable()).toBe(false);
+    native.onmessage({ data: ready });
+    expect(socket.canSend(1024 * 1024)).toBe(true);
+    expect(socket.writable()).toBe(true);
+    socket.send(new ArrayBuffer(1024 * 1024));
+    expect(socket.canSend(32 * 1024)).toBe(false);
+    expect(socket.writable()).toBe(false);
+    expect(native.close).not.toHaveBeenCalled();
+    // A partial ACK below the blocked request size must not spuriously wake the writer.
+    native.onmessage({ data: JSON.stringify({ type: 'ack', bytes: 16 * 1024 }) });
+    expect(socket.writable()).toBe(false);
+    expect(onWritable).not.toHaveBeenCalled();
+    // Once enough credit is freed for the blocked write, wake the writer once.
+    native.onmessage({ data: JSON.stringify({ type: 'ack', bytes: 32 * 1024 }) });
+    expect(socket.writable()).toBe(true);
+    expect(onWritable).toHaveBeenCalledOnce();
+    expect(socket.canSend(32 * 1024)).toBe(true);
+    socket.send(new ArrayBuffer(32 * 1024));
+    expect(native.close).not.toHaveBeenCalled();
   });
 
   it('keeps certificate hold and completion outside the WASM stream', () => {

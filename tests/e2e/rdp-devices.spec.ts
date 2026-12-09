@@ -1215,3 +1215,177 @@ for (const [errCode, expected] of [
     expect(attempts).toBe(1);
   });
 }
+
+test('the RDP workspace provides clipboard, shared-drive file transfer, shortcuts, and audio controls', async ({ page }) => {
+  const profile = { id, name: 'Office Windows', revision: 1, tags: [], host: '8.8.8.8', route: 'direct', hasLogin: true, fingerprint: 'ab'.repeat(32) };
+  const get = (path: string, json: unknown) => page.route(path, r => r.request().method() === 'GET' ? r.fulfill({ json }) : r.fallback());
+  await get('**/api/config', { turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github', rdpEnabled: true });
+  await get('**/api/auth/me', { id: 1, github_id: 42, username: 'tester', avatar_url: null });
+  await get('**/api/servers', []);
+  await get('**/api/rdp/profiles', { profiles: [profile] });
+  await get(`**/api/rdp/profiles/${id}`, profile);
+  const asset = (name: string) => readFileSync(`${__dirname}/../../src/worker/rdp-client/${name}.rdp-text`, 'utf8');
+  const isolation = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' };
+  await page.route('**/?lang=en-US', async r => {
+    const response = await r.fetch();
+    return r.fulfill({ response, headers: { ...response.headers(), ...isolation } });
+  });
+  await page.route(`**/rdp/${id}/client`, r => r.fulfill({ contentType: 'text/html', headers: isolation, body: asset('index') }));
+  await page.route('**/rdp/assets/desktop.js', r => r.fulfill({ contentType: 'text/javascript', body: asset('desktop') }));
+  await page.route('**/rdp/assets/rdp-socket.js', r => r.fulfill({ contentType: 'text/javascript', body: `
+    window.createCloudSshRdpSocket = () => ({ probe() {}, takeReceiveBacklog() { return 0; }, reportDesktopReady() {}, activity() {}, close() {} });
+  ` }));
+  await page.route('**/rdp/assets/sdl-freerdp.wasm', r => r.fulfill({ contentType: 'application/wasm', body: Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]) }));
+  await page.route('**/rdp/assets/sdl-freerdp.js', r => r.fulfill({ contentType: 'text/javascript', body: `
+    const m = window.Module;
+    const files = new Map();
+    const isDir = mode => mode === 16895;
+    const isFile = mode => mode === 33206;
+    m.FS = {
+      ErrnoError: class ErrnoError extends Error { constructor(errno) { super('E' + errno); this.errno = errno; } },
+      mkdirTree() {},
+      isDir,
+      isFile,
+      readdir(dir) {
+        if (dir !== '/cloudssh-share') return ['.', '..'];
+        return ['.', '..', ...files.keys()];
+      },
+      stat(path) {
+        if (path === '/cloudssh-share') return { mode: 16895, size: 0, mtime: Date.now() };
+        const key = path.replace('/cloudssh-share/', '');
+        const entry = files.get(key);
+        if (!entry) throw new Error('ENOENT');
+        return { mode: 33206, size: entry.data.byteLength, mtime: entry.mtime };
+      },
+      analyzePath(path) {
+        const key = path.replace('/cloudssh-share/', '');
+        return { exists: files.has(key) };
+      },
+      writeFile(path, data) {
+        if (path.startsWith('/cloudssh-share/')) {
+          files.set(path.slice('/cloudssh-share/'.length), { data: new Uint8Array(data), mtime: Date.now() });
+        }
+      },
+      readFile(path) {
+        const key = path.replace('/cloudssh-share/', '');
+        return files.get(key).data;
+      },
+      unlink(path) {
+        if (path.startsWith('/cloudssh-share/')) files.delete(path.slice('/cloudssh-share/'.length));
+      },
+      write(stream, buffer, offset, length) {
+        const key = stream.path.slice('/cloudssh-share/'.length);
+        files.set(key, { data: new Uint8Array(buffer.slice(offset, offset + length)), mtime: Date.now() });
+        return length;
+      },
+      close() {},
+      rename() {},
+      rmdir() {},
+    };
+    m.offerClipboard = (text) => { document.documentElement.dataset.offeredClipboard = text || ''; return 1; };
+    m.callMain = args => {
+      document.documentElement.dataset.rdpArgs = args.join(' ');
+      m.createRdpSocket(m.websocket.url);
+      m.onWindowsFirstFrame();
+    };
+    m.onRuntimeInitialized();
+  ` }));
+  await page.route(`**/api/rdp/profiles/${id}/connect`, async r => {
+    if (r.request().method() !== 'POST') return r.fallback();
+    return r.fulfill({ json: await connectReply(r.request(), '1'.repeat(64), 1) });
+  });
+  await page.addInitScript(() => {
+    if (typeof SharedArrayBuffer !== 'function') Object.defineProperty(window, 'SharedArrayBuffer', { value: ArrayBuffer });
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (value: string) => { document.body.dataset.copiedLocal = value; },
+      },
+    });
+  });
+
+  await page.goto('/?lang=en-US');
+  await page.getByRole('button', { name: 'Open desktop' }).click();
+  const workspace = page.locator('.rdp-workspace[open]');
+  const frame = workspace.frameLocator('iframe');
+  const canvas = frame.locator('#canvas');
+  await expect(frame.locator('html')).toHaveAttribute('data-rdp-args', /\+clipboard/);
+  await expect(frame.locator('html')).toHaveAttribute('data-rdp-args', /\/drive:CloudSSH,\/cloudssh-share/);
+  await expect(frame.locator('html')).toHaveAttribute('data-rdp-args', /\/audio-mode:0/);
+
+  const tools = workspace.locator('.rdp-tools');
+  await expect(tools).toBeVisible();
+
+  await test.step('shortcut menu dispatches Ctrl+Alt+Del to the desktop canvas', async () => {
+    await canvas.evaluate((el: HTMLCanvasElement) => {
+      el.dataset.shortcuts = '';
+      for (const type of ['keydown', 'keyup'] as const) {
+        el.addEventListener(type, e => { el.dataset.shortcuts += `${type}:${e.code};`; });
+      }
+    });
+    await tools.locator('.rdp-shortcuts > summary').click();
+    await tools.locator('[data-shortcut="ctrl-alt-del"]').click();
+    await expect(canvas).toHaveAttribute(
+      'data-shortcuts',
+      'keydown:ControlLeft;keydown:AltLeft;keydown:Delete;keyup:Delete;keyup:AltLeft;keyup:ControlLeft;',
+    );
+  });
+
+  await test.step('audio button toggles mute state on the FreeRDP runtime', async () => {
+    const audioBtn = tools.locator('.rdp-audio-btn');
+    await expect(audioBtn).toHaveText('Audio');
+    await expect(audioBtn).toHaveAttribute('aria-pressed', 'true');
+    await audioBtn.click();
+    await expect(audioBtn).toHaveText('Muted');
+    await expect(audioBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(await frame.locator('html').evaluate(() => Reflect.get(window, 'Module').freerdpAudioMuted)).toBe(true);
+    await audioBtn.click();
+    await expect(audioBtn).toHaveText('Audio');
+    expect(await frame.locator('html').evaluate(() => Reflect.get(window, 'Module').freerdpAudioMuted)).toBe(false);
+  });
+
+  await test.step('clipboard panel sends text to Windows and receives text from Windows', async () => {
+    await tools.locator('.rdp-clipboard > summary').click();
+    await tools.locator('.rdp-clipboard-input').fill('hello windows');
+    await tools.getByRole('button', { name: 'Send to Windows' }).click();
+    await expect(frame.locator('html')).toHaveAttribute('data-offered-clipboard', 'hello windows');
+
+    await frame.locator('html').evaluate(() => {
+      Reflect.get(window, 'Module').freerdpClipboardWrite('from windows');
+    });
+    await expect(tools.locator('.rdp-clipboard-preview')).toHaveText('from windows');
+    await expect(page.locator('body')).toHaveAttribute('data-copied-local', 'from windows');
+  });
+
+  await test.step('files panel uploads to CloudSSH drive, receives remote files, downloads, and deletes', async () => {
+    await tools.locator('.rdp-files > summary').click();
+    await tools.locator('.rdp-files input[type="file"]').setInputFiles({
+      name: 'notes.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('local upload content'),
+    });
+    await expect(tools.locator('.rdp-files-list')).toContainText('notes.txt');
+    await expect(tools.locator('.rdp-files-list')).toContainText('Uploaded');
+
+    // Simulate Windows writing a new file into \\tsclient\CloudSSH and closing it.
+    await frame.locator('html').evaluate(() => {
+      const fs = Reflect.get(window, 'Module').FS;
+      const bytes = new TextEncoder().encode('remote file content');
+      const stream = { path: '/cloudssh-share/report.log', flags: 1, position: 0, node: { usedBytes: 0 } };
+      fs.write(stream, bytes, 0, bytes.length, 0);
+      fs.close(stream);
+    });
+    await expect(tools.locator('.rdp-files-list')).toContainText('report.log');
+    await expect(tools.locator('.rdp-files-list')).toContainText('From Windows');
+
+    const downloadPromise = page.waitForEvent('download');
+    await tools.locator('.rdp-files-item').filter({ hasText: 'report.log' }).getByRole('button', { name: 'Download' }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe('report.log');
+
+    await tools.locator('.rdp-files-item').filter({ hasText: 'notes.txt' }).getByRole('button', { name: 'Delete' }).click();
+    await expect(tools.locator('.rdp-files-list')).not.toContainText('notes.txt');
+    await tools.getByRole('button', { name: 'Clear all' }).click();
+    await expect(tools.locator('.rdp-files-empty')).toBeVisible();
+  });
+});
