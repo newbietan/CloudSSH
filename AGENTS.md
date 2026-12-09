@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users connect to SSH servers through a browser-based terminal UI with integrated SFTP file management and AI Agent assistant.
 
-当前版本：`2.14.7`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.14.8`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 ## Architecture
 
@@ -557,6 +557,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 - RDP 端口（#208）：直连用与 SSH 相同的主机／端口布局；Tunnel 禁用隐藏端口并由 cloudflared 配置。旧设备的 `rdp_profile_options` 幂等补列，默认为 3389；编辑省略端口保留原直连端口，不能静默切回 3389。改端口重置凭据继承、TOFU 和最近连接，撤销旧票据/租约。仅以 UserDB claim 的权威端口出站；旧中继不领取非默认端口租约，WASM 的 `/v:127.0.0.1:3389` 只是适配器占位。WebRTC 连接器默认复用已保存的公网直连 `port`，无此端口时用 3389；表单只填一次，留空用 3389，不能推断 NAT 内外端口映射。同一目标保留旧 `connector_port` 的非默认覆盖值（3389 表示自动）；只改变有效本机覆盖端口时重置 TOFU 和最近连接、撤销旧票据/租约，但保留绑定。待机以白名单 `X-RDP-Device-Caps: port-v1` 声明能力（仅特性提示，签名挑战仍是授权），邀请仅向具备能力的设备携带非默认权威端口；旧连接器的非默认端口出票被快速拒绝 `peer_port_unsupported`（有备用线路则静默回退中继，纯连接器模式显示升级提示）。连接器仍仅拨 127.0.0.1 回环，端口经 `isRdpPort` 校验。仅保存的 `direct` 设备且最终出票走 `relay` 时，以同源、同修订档案的规范主机（无端口、裸 IPv6）设置 FreeRDP `/server-name`，构造 CredSSP `TERMSRV/<host>`；DNS 名也用于 TLS SNI，IP 字面量不发 SNI。不把 Tunnel 入口或连接器标签当作 Windows 身份，不探测 PTR 或从证书猜名；保留实际 TLS 指纹与 NLA 门控。已核验证书后首帧前的公网 TCP 中继 EOF/读失败/写失败仅映射为固定本地提示，不回显原始关闭原因、不据此归因。
 - RDP 双栈直连与 DDNS：`parseRdpDirectHost` 共享规范域名/字面量，保存稳定主机名，不保存 DNS 结果。不复用 SSH 的宽松查验：`rdp-direct-dns.ts` 在每次拨号并行读取固定 DoH 源的 A/AAAA，预算 2.5s、每响应 ≤12KiB / 64 条；解析失败、截断、无地址或任何非公网记录则拒绝。仅传已验证字面量给 `connect`，至多 3 个、IPv4 与 IPv6 交错尝试，所有失败或取消的 socket 及时清理。仅 TCP 建连前可回退；DNS 改址不改已存目标或 TOFU，任何证书不匹配仍在 CredSSP 前拒绝。私网目标仍走 Tunnel，不能放宽 Worker 直连；真实 IPv6/AAAA-only/双栈首帧须用部署后的 Worker 与授权 Windows 验收。
 - RDP 键鼠：打开工作区时不要默认聚焦「返回」。首帧与全屏切换后交还画布焦点，保留明确选择的返回按钮和证书弹窗；RDP 模态期间 SSH 的 Esc 返回快捷键不得改变底层视图。仅在就绪画布上取消右键菜单及前进/后退侧键的浏览器默认行为，不截断 SDL 指针事件、不屏蔽站点导航。FreeRDP 启动前在 MEMFS 写入 `SDL_KeyModMask: ["KMOD_NONE"]` 禁用本地快捷键，不用 JS 改写远端扫描码；更新随包客户端时用 `rdp-native-input.spec.ts` 验证其实际读取路径。
+- RDP 虚拟通道增强（剪贴板、共享盘、快捷键与音频）：无需重编 WASM，复用随包 FreeRDP 3.33.1 原生 `cliprdr`、`rdpdr`/`drive`（`/drive:CloudSSH,/cloudssh-share`）与 `rdpsnd`（`/audio-mode:0`），在 WebRTC 与中继两条线路上共用同一条 RDP 字节流。`rdp-socket.rdp-text` 与 `package-freerdp.mjs` 补丁将 1 MiB 未确认上行窗口接入 `SOCKFS.sendmsg`（`EAGAIN`）与 `poll`（`POLLOUT` + `onwritable`），并将 `pthreadPoolSize` 调至 `12`；前端工具栏由 `rdp-clipboard.ts`、`rdp-files.ts`、`rdp-shortcuts.ts` 与 `rdp-workspace.ts` 组成，保留单次剪贴板体积上限（文本 2 MiB / 图片 16 MiB）、共享盘配额（单文件 128 MiB / 总计 256 MiB / `ENOSPC`）、文件名清洗及断线清空内存边界。
 
 ## SSH 兼容增强边界
 
