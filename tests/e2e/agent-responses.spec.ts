@@ -713,6 +713,7 @@ test('Agent 保留 Shift+Enter 换行与点击发送，失焦后不残留组词�
 test('Agent Markdown 徽章链接不嵌套 <a>，且高速流式输出保持贴底自动跟随', async ({ page }) => {
   await mount(page);
   await page.locator('#agent-messages').evaluate((el) => {
+    (el as HTMLElement).style.flex = '0 0 180px';
     (el as HTMLElement).style.height = '180px';
     (el as HTMLElement).style.overflowY = 'auto';
   });
@@ -745,13 +746,32 @@ test('Agent Markdown 徽章链接不嵌套 <a>，且高速流式输出保持贴�
     for (let i = 20; i < 50; i++) {
       panel.handleAgentFrame({ subType: 'stream_chunk', content: `第 ${i} 行追加流式输出内容，触发 scrollHeight 增长。\n` });
     }
-    await new Promise((r) => setTimeout(r, 100));
   });
+  await expect.poll(async () => {
+    return await page.locator('#agent-messages').evaluate((el) => ({
+      gap: el.scrollHeight - el.scrollTop - el.clientHeight,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+  }).toMatchObject({ clientHeight: 180 });
   const scrollMetrics = await page.locator('#agent-messages').evaluate((el) => ({
     gap: el.scrollHeight - el.scrollTop - el.clientHeight,
     scrollHeight: el.scrollHeight,
     clientHeight: el.clientHeight,
   }));
   expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight + 100);
-  expect(scrollMetrics.gap).toBeLessThanOrEqual(48);
+  await expect.poll(() =>
+    page.locator('#agent-messages').evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)
+  ).toBeLessThanOrEqual(48);
+
+  // Manual scroll up still pauses auto-follow cleanly until user resumes / sends a new message.
+  await page.evaluate(async () => {
+    const el = document.getElementById('agent-messages')!;
+    const { panel } = (window as any).__responsesAgent;
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event('scroll'));
+    panel.handleAgentFrame({ subType: 'stream_chunk', content: '手动上翻后的增量输出。\n' });
+    await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+  });
+  expect(await page.locator('#agent-messages').evaluate((el) => el.scrollTop)).toBeLessThan(48);
 });

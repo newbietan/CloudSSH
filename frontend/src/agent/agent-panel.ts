@@ -579,11 +579,10 @@ export class AgentPanel {
     this.messagesEl?.addEventListener('scroll', () => {
       const messages = this.messagesEl;
       if (!messages?.clientHeight) return;
-      if (this.autoScrollTop !== null) {
-        const expected = this.autoScrollTop;
-        this.autoScrollTop = null;
-        if (Math.abs(messages.scrollTop - expected) <= 2) return;
+      if (this.autoScrollTop !== null && Math.abs(messages.scrollTop - this.autoScrollTop) <= 1) {
+        return;
       }
+      this.autoScrollTop = null;
       this.followMessages = messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 48;
     }, { passive: true });
     this.contextEl = this.panelEl.querySelector('#agent-context');
@@ -2091,10 +2090,9 @@ export class AgentPanel {
     this.scrollFrame = requestAnimationFrame(() => {
       this.scrollFrame = null;
       if (this.messagesEl && this.followMessages) {
-        const before = this.messagesEl.scrollTop;
         this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
         const after = this.messagesEl.scrollTop;
-        this.autoScrollTop = after !== before ? after : null;
+        this.autoScrollTop = after > 0 ? after : null;
       }
     });
   }
