@@ -43,6 +43,15 @@ function fixture() {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 describe('bounded headless MCP execution', () => {
+  it('evicts the oldest idle connection to serve a third authorized server', async () => {
+    const f = fixture();
+    for (const serverId of [1, 2, 3]) {
+      expect((await f.call({ server_id: serverId })).ok).toBe(true);
+    }
+    expect([...(f.object as any).connections.keys()]).toEqual([2, 3]);
+    expect(f.fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
   it('uses strict host-key verification, no PTY/browser prompts and reuses only unchanged configurations', async () => {
     const f = fixture();
     expect((await f.call()).ok).toBe(true);

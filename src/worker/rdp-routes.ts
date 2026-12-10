@@ -1,6 +1,6 @@
 import { RDP_CLIENT_REVISION, RDP_CONNECT_KEY_HEADER, RDP_CONNECT_REVISION, RDP_WS_PROTOCOL, isRdpId, readRdpJson, rdpConnectorSetupFilename, type RdpProfile } from '../rdp-schema';
 import type { Env } from '../types';
-import { getAuthenticatedUser, hasVerifiedAccessContext, resolveAuthMode, userDbRouteKey } from './auth';
+import { getAuthenticatedUser, hasVerifiedAccessContext, parseCookies, resolveAuthMode, userDbRouteKey } from './auth';
 import { currentAdminBinding, readAdminBinding } from './admin-binding-state';
 import { createHtmlResponse } from './html-cache';
 import { parseIdleTimeout } from './idle-timeout';
@@ -137,6 +137,7 @@ export async function handleRdp(
     const browserKey = cookie(request, COOKIE);
     if (!/^[a-f0-9]{64}$/.test(browserKey)) return hide();
     const digest = await binding(request, browserKey);
+    const session = adminRevision ? parseCookies(request).session : undefined;
     const { startRdpRelay } = await import('./rdp-relay');
     return startRdpRelay({
       idleMs: parseIdleTimeout(env.IDLE_TIMEOUT),
@@ -151,6 +152,10 @@ export async function handleRdp(
         return response.ok ? response.json<RdpLease>() : null;
       },
       async renew(lease) {
+        // A fresh binding read and the current browser session check share the same UserDB call.
+        if (adminRevision) {
+          return (await call('renew-browser', 'POST', { lease, session, route: routeKey, revision: adminRevision })).ok;
+        }
         const current = await getAuthenticatedUser(request, env);
         if (!current || current.id !== user?.id || await userDbRouteKey(current) !== routeKey) return false;
         return (await call('renew', 'POST', { lease })).ok;

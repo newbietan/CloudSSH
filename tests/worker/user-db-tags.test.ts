@@ -12,13 +12,14 @@ import { UserDBDO } from '../../src/worker/user-db';
 
 class FakeSql {
   statements: Array<{ query: string; values: unknown[] }> = [];
-  storedTags = '["production","apac"]';
+  private updates: Record<string, unknown> = {};
 
   constructor(private readonly serverOverrides: Record<string, unknown> = {}) {}
 
   exec(query: string, ...values: unknown[]): { toArray: () => unknown[] } {
     this.statements.push({ query, values });
 
+    if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
     if (query.includes('PRAGMA table_info(servers)')) {
       return {
         toArray: () => [{ name: 'region' }, { name: 'inferred_hint' }],
@@ -31,9 +32,19 @@ class FakeSql {
       return { toArray: () => [{ user_id: 7, jump_server_id: null, cf_ssh_ca_team: null }] };
     }
     if (query.startsWith('UPDATE servers SET')) {
-      const tagsIndex = query.split(', ').findIndex((part) => part.includes('tags = ?'));
-      if (tagsIndex >= 0) this.storedTags = String(values[tagsIndex]);
-      return { toArray: () => [] };
+      const [assignments, filter] = query.slice('UPDATE servers SET '.length).split(' WHERE ');
+      const scoped = filter.includes('AND user_id = ?');
+      const row = this.serverRow();
+      if (values.at(scoped ? -2 : -1) !== row.id || (scoped && values.at(-1) !== row.user_id)) {
+        return { toArray: () => [] };
+      }
+      let parameter = 0;
+      for (const assignment of assignments.split(', ')) {
+        const [column, value] = assignment.split(' = ');
+        if (value === '?') this.updates[column] = values[parameter++];
+        if (value === 'NULL') this.updates[column] = null;
+      }
+      return { toArray: () => filter.includes('RETURNING') ? [this.serverRow()] : [] };
     }
     if (
       query.includes('FROM servers WHERE user_id = ?') ||
@@ -61,12 +72,13 @@ class FakeSql {
       auth_method: 'publickey',
       region: null,
       inferred_hint: 'apac',
-      tags: this.storedTags,
+      tags: '["production","apac"]',
       os: 'ubuntu',
       created_at: '',
       updated_at: '',
       jump_server_id: null,
       ...this.serverOverrides,
+      ...this.updates,
     };
   }
 }

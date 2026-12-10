@@ -19,7 +19,8 @@ async function lookup(host: string, family: 1 | 28, signal: AbortSignal): Promis
     throw new RdpDirectDnsError('direct_dns_failed');
   }
   // The shared bounded reader also limits chunked responses without Content-Length.
-  if (Number(response.headers.get('Content-Length')) > RDP_MAX_BODY) {
+  const length = response.headers.get('Content-Length');
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > RDP_MAX_BODY)) {
     void response.body?.cancel().catch(() => {});
     throw new RdpDirectDnsError('direct_dns_failed');
   }

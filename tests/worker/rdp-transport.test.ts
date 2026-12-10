@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { RDP_MAX_BODY } from '../../src/rdp-schema';
+import { RDP_FRAME, RDP_MAX_BODY, RDP_WINDOW } from '../../src/rdp-schema';
 import type { RdpLease } from '../../src/worker/rdp-store';
 import { openRdpTransport } from '../../src/worker/rdp-transport';
 
@@ -190,4 +190,59 @@ it('does not route a Tunnel through literal dialing or send Access headers to Do
     accessId: 'id', accessSecret: 'secret' }, new AbortController().signal)).rejects.toThrow('tunnel_unavailable');
   expect(fetch).toHaveBeenCalledTimes(3);
   expect(connect).not.toHaveBeenCalled();
+});
+
+it('paces Tunnel output by outstanding bytes instead of the former lifetime upload cap', async () => {
+  vi.useFakeTimers();
+  const ws = Object.assign(new EventTarget(), { bufferedAmount: 0, send: vi.fn(), accept: vi.fn(), close: vi.fn() });
+  vi.stubGlobal('fetch', vi.fn(async (value: string) => {
+    const url = new URL(value);
+    if (url.hostname === dnsHost) return { status: 101, webSocket: ws };
+    const type = Number(url.searchParams.get('type'));
+    return type === 1 ? dns(type, '9.9.9.9') : dns(type);
+  }));
+  const controller = new AbortController();
+  const transport = await open({ host: dnsHost, route: 'tunnel', port: undefined }, controller.signal);
+  const frame = new Uint8Array(RDP_FRAME);
+  const frames = 8 * 1024 * 1024 / RDP_FRAME + 1;
+  for (let i = 0; i < frames; i++) await transport.write(frame);
+  expect(ws.send).toHaveBeenCalledTimes(frames);
+
+  ws.bufferedAmount = RDP_WINDOW;
+  const delayed = transport.write(frame);
+  await vi.advanceTimersByTimeAsync(8);
+  expect(ws.send).toHaveBeenCalledTimes(frames);
+  ws.bufferedAmount -= RDP_FRAME;
+  await vi.advanceTimersByTimeAsync(8);
+  await delayed;
+  expect(ws.send).toHaveBeenCalledTimes(frames + 1);
+
+  ws.bufferedAmount = RDP_WINDOW;
+  const rejected = expect(transport.write(frame)).rejects.toThrow('tunnel_closed');
+  controller.abort();
+  await vi.advanceTimersByTimeAsync(8);
+  await rejected;
+  expect(ws.send).toHaveBeenCalledTimes(frames + 1);
+});
+
+it('allows Tunnel uploads beyond 8 MiB when WebSocket bufferedAmount is unavailable (workerd)', async () => {
+  vi.useFakeTimers();
+  const ws = Object.assign(new EventTarget(), { send: vi.fn(), accept: vi.fn(), close: vi.fn() });
+  vi.stubGlobal('fetch', vi.fn(async (value: string) => {
+    const url = new URL(value);
+    if (url.hostname === dnsHost) return { status: 101, webSocket: ws };
+    const type = Number(url.searchParams.get('type'));
+    return type === 1 ? dns(type, '9.9.9.9') : dns(type);
+  }));
+  const transport = await open({ host: dnsHost, route: 'tunnel', port: undefined });
+  const frame = new Uint8Array(RDP_FRAME);
+  const frames = 8 * 1024 * 1024 / RDP_FRAME + 2;
+  for (let i = 0; i < frames; i++) {
+    const writing = transport.write(frame);
+    await vi.advanceTimersByTimeAsync(Math.ceil(frame.length / 1024));
+    await writing;
+  }
+  expect(ws.send).toHaveBeenCalledTimes(frames);
+  await expect(transport.write(new Uint8Array(RDP_FRAME + 1))).rejects.toThrow('tunnel_write_limit');
+  transport.close();
 });

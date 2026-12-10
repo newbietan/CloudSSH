@@ -3,7 +3,7 @@ import { resolveAIModelBudgets, type AIModelBudgets } from '../../ai-model-polic
 import { normalizeResponseDiagnostics, type ResponseDiagnostics } from '../../agent-response-diagnostics';
 import { providerError, retryAfterMs } from './responses-errors';
 import { resolveResponsesProviderHeaders } from './responses-provider-presets';
-import { estimateTokens } from './context-limits';
+import { bytes, estimateTokensFromBytes, MAX_CONTEXT_BYTES } from './context-limits';
 import { validateBaseUrlWithDNS } from './ssrf';
 import type { AIConfig, ModelResponse, ResponseFunctionCall, ResponseInput, ResponseOutput, ResponseUsage, ToolDefinition } from './types';
 
@@ -322,15 +322,17 @@ export class ResponsesClient {
       Object.hasOwn(payload, parameter);
   }
 
-  private withinBudget(payload: Record<string, unknown>): boolean {
-    const bodyBytes = new TextEncoder().encode(JSON.stringify(payload)).length;
-    const estimatedInputTokens = estimateTokens(payload);
-    return bodyBytes <= 2 * 1024 * 1024 &&
-      estimatedInputTokens + Number(payload.max_output_tokens) + 512 < this.budgets.context_window;
+  private withinBudget(body: string, outputTokens: unknown): boolean {
+    const bodyBytes = bytes(body);
+    return bodyBytes <= MAX_CONTEXT_BYTES &&
+      estimateTokensFromBytes(bodyBytes) + Number(outputTokens) + 512 < this.budgets.context_window;
   }
 
   /** Same serialized-body budget used by create(), for atomic checkpoint preflight. */
-  canFit(request: ResponseRequest): boolean { return this.withinBudget(this.payload(request)); }
+  canFit(request: ResponseRequest): boolean {
+    const payload = this.payload(request);
+    return this.withinBudget(JSON.stringify(payload), payload.max_output_tokens);
+  }
 
   /** One-shot shrink after the provider reports the previous window was too large. */
   narrowContextWindow(contextWindow: number): void {
@@ -358,7 +360,7 @@ export class ResponsesClient {
         const payload = this.payload(request);
         const body = JSON.stringify(payload);
         // UTF-8 bytes are a conservative estimate, not a model-specific tokenizer.
-        if (!this.withinBudget(payload)) {
+        if (!this.withinBudget(body, payload.max_output_tokens)) {
           throw new ResponsesError('responses_budget');
         }
         const response = await fetch(`${this.baseUrl}/responses`, {

@@ -54,14 +54,16 @@ test('玻璃阅读表面仅在移动断点增厚，主题切换和桌面恢复�
       ['confirm', '', 'app-modal__panel app-dialog__panel'], ['auth', '', 'app-modal__panel auth-challenge-dialog__panel'],
       ['editor', '', 'app-modal__panel remote-editor__panel'], ['mcp', '', 'app-modal__panel mcp-dialog__panel assistant-shell'],
       ['rdp', '', 'app-modal__panel app-modal__inset'],
-      ['agent', 'agent-panel', 'assistant-shell'], ['sftp', 'sftp-panel', ''],
+      ['agent', 'agent-panel', 'assistant-shell'], ['sftp', '', ''],
       ['snippets', 'snippet-panel', ''], ['menu', '', 'mobile-more-menu'],
       ['userMenu', '', 'user-space-header-actions'],
       ['tabMenu', 'tab-context-menu', 'cyber-box'], ['modelMenu', 'ai-model-menu', 'cyber-box'],
-      ['fileMenu', 'sftp-context-menu', 'bg-elevated'],
+      ['fileMenu', '', 'bg-elevated'],
     ]) {
       const node = document.createElement('div');
       node.dataset.probe = name; node.id = id; node.className = className;
+      if (name === 'sftp') node.setAttribute('data-sftp-panel', '');
+      if (name === 'fileMenu') node.setAttribute('data-sftp-context-menu', '');
       root.appendChild(node);
     }
     document.body.appendChild(root);
@@ -156,7 +158,7 @@ test('移动玻璃菜单、弹窗及抽屉在终端文字背景上保持清晰',
     })) });
     (window as any).__glassSftp = panel;
   });
-  await expect(page.locator('#sftp-entries')).toBeVisible();
+  await expect(page.locator('[data-sftp-entries]')).toBeVisible();
   await capture('sftp');
   await page.evaluate(async () => {
     (window as any).__glassSftp.dispose();

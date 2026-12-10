@@ -6,7 +6,7 @@ import {
   SSH_MSG_USERAUTH_REQUEST,
   SSH_MSG_USERAUTH_SUCCESS,
 } from '../types';
-import { concat, encodeString, encodeUint32, readUint32 } from './utils';
+import { concat, encodeString, encodeUint32, readUint32, toSSHMPInt } from './utils';
 import { type EcNamedCurve, type RsaComponents, parsePkcs1Rsa, parsePkcs8, parseSec1Ec } from './pkcs';
 import {
   extractPrivateKeyAndCertificate,
@@ -49,10 +49,8 @@ function base64UrlDecode(value: string): Uint8Array {
  * 非法字符给出友好错误而不是浏览器原生 InvalidCharacterError。
  */
 function decodePemBase64(body: string): Uint8Array {
-  const b64 = body
-    .split(/\s+/)
-    .filter(Boolean)
-    .join('');
+  const b64 = body.replace(/\s+/g, '');
+  if (b64.length > 4 * Math.ceil(64 * 1024 / 3)) throw new Error('私钥体积超出限制');
   try {
     return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   } catch {
@@ -487,7 +485,7 @@ export class SSHAuth {
       if (serverSet.has(algo)) return algo;
     }
     throw new Error(
-      `no_supported_rsa_signature_algorithm: server=[${serverSigAlgs.join(',')}] local=[${localOrder.join(',')}]`
+      `no_supported_rsa_signature_algorithm: no match for ${localOrder.join(',')}`
     );
   }
 
@@ -612,17 +610,19 @@ export class SSHAuth {
    */
   private static async parsePrivateKey(pem: string): Promise<ParsedKey> {
     const { format, der } = SSHAuth.extractPrivateMaterial(pem);
-    switch (format) {
-      case 'openssh':
-        return SSHAuth.parseOpenSSHPrivateKey(der);
-      case 'pkcs1':
-        return SSHAuth.parsedKeyFromPkcs1(der);
-      case 'sec1':
-        return SSHAuth.parsedKeyFromSec1(der);
-      case 'pkcs8':
-        return SSHAuth.parsedKeyFromPkcs8(der);
-      default:
-        throw new Error(`不支持的私钥封装格式: ${format}`);
+    try {
+      switch (format) {
+        case 'openssh':
+          return await SSHAuth.parseOpenSSHPrivateKey(der);
+        case 'pkcs1':
+          return await SSHAuth.parsedKeyFromPkcs1(der);
+        case 'sec1':
+          return await SSHAuth.parsedKeyFromSec1(der);
+        case 'pkcs8':
+          return await SSHAuth.parsedKeyFromPkcs8(der);
+      }
+    } finally {
+      der.fill(0);
     }
   }
 
@@ -1016,6 +1016,12 @@ export class SSHAuth {
     q: Uint8Array,
     iqmp: Uint8Array
   ): Uint8Array {
+    const invalidPrime = (prime: Uint8Array) => {
+      const first = prime.findIndex(byte => byte !== 0);
+      return first < 0 || (first === prime.length - 1 && prime[first] === 1);
+    };
+    if (invalidPrime(p) || invalidPrime(q)) throw new Error('无效的 RSA 私钥素数');
+
     const version = SSHAuth.buildDERInteger(new Uint8Array([0]));
     const modulus = SSHAuth.buildDERInteger(n);
     const publicExp = SSHAuth.buildDERInteger(e);
@@ -1023,10 +1029,9 @@ export class SSHAuth {
     const prime1 = SSHAuth.buildDERInteger(p);
     const prime2 = SSHAuth.buildDERInteger(q);
 
-    const pMinus1 = SSHAuth.bigIntSubtract(p, new Uint8Array([1]));
-    const qMinus1 = SSHAuth.bigIntSubtract(q, new Uint8Array([1]));
-    const exponent1 = SSHAuth.buildDERInteger(SSHAuth.bigIntMod(d, pMinus1));
-    const exponent2 = SSHAuth.buildDERInteger(SSHAuth.bigIntMod(d, qMinus1));
+    const one = Uint8Array.of(1);
+    const exponent1 = SSHAuth.buildDERInteger(SSHAuth.bigIntMod(d, SSHAuth.bigIntSubtract(p, one)));
+    const exponent2 = SSHAuth.buildDERInteger(SSHAuth.bigIntMod(d, SSHAuth.bigIntSubtract(q, one)));
     const coefficient = SSHAuth.buildDERInteger(iqmp);
 
     return SSHAuth.buildDERSequence(
@@ -1077,12 +1082,11 @@ export class SSHAuth {
    * Build DER INTEGER.
    */
   private static buildDERInteger(value: Uint8Array): Uint8Array {
-    let data = value;
-    if (data.length > 0 && (data[0] & 0x80) !== 0) {
+    let start = 0;
+    while (start < value.length - 1 && value[start] === 0) start++;
+    let data = value.length ? value.subarray(start) : Uint8Array.of(0);
+    if ((data[0] & 0x80) !== 0) {
       data = concat(new Uint8Array([0]), data);
-    }
-    while (data.length > 1 && data[0] === 0 && data[1] === 0) {
-      data = data.slice(1);
     }
 
     return concat(new Uint8Array([0x02]), SSHAuth.encodeDERLength(data.length), data);
@@ -1164,14 +1168,11 @@ export class SSHAuth {
       return value;
     };
 
-    let r = readInteger();
-    let s = readInteger();
+    const r = readInteger();
+    const s = readInteger();
     if (offset !== sequenceEnd) throw new Error('无效的 DER 签名格式');
 
-    while (r.length > 1 && r[0] === 0) r = r.slice(1);
-    while (s.length > 1 && s[0] === 0) s = s.slice(1);
-
-    return concat(encodeString(r), encodeString(s));
+    return concat(toSSHMPInt(r), toSSHMPInt(s));
   }
 
   /**

@@ -159,6 +159,7 @@ const MAX_SHARE_DEPTH = 8;
 const MAX_CLIPBOARD_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 const ENOSPC = 51;
+const O_APPEND = 1024;
 const utf8Encoder = new TextEncoder();
 const trust = trustText[locale];
 const certificate = el('certificate');
@@ -277,21 +278,29 @@ async function run(preferDirect, reconnectFingerprint) {
   let audioMuted = window.frameElement?.dataset.audioMuted === 'true';
   const localUploads = new Set();
   const remoteSeen = new Set();
+  const sharePrefix = SHARE_DIR + '/';
+  const inShare = path => typeof path === 'string' && path.startsWith(sharePrefix);
+  // Native sockets use an anonymous mount with no path in the file tree.
+  const mountedPath = (fs, node) => typeof node?.mount?.mountpoint === 'string' ? fs.getPath(node) : undefined;
+  const unlinked = node => node?.parent?.contents && node.parent.contents[node.name] !== node;
+  let shareQuota;
   let shareTimer, pendingRemoteNotify = false, shareHooksInstalled = false;
   function shareStat(fs, fullPath) {
     try { return fs.stat(fullPath); } catch { return null; }
   }
-  function scanShareDir() {
+  function scanShareDir(listFiles = true) {
     const fs = window.Module?.FS;
-    if (!fs || typeof fs.readdir !== 'function' || typeof fs.stat !== 'function') return { files: [], totalBytes: 0 };
     const files = [];
     let totalBytes = 0;
+    let entryCount = 0;
     function walk(dir, prefix, depth) {
-      if (depth > MAX_SHARE_DEPTH || files.length >= MAX_SHARE_ENTRIES) return;
+      if (depth >= MAX_SHARE_DEPTH || entryCount >= MAX_SHARE_ENTRIES) return;
       let entries;
       try { entries = fs.readdir(dir); } catch { return; }
       for (const name of entries) {
-        if (name === '.' || name === '..' || files.length >= MAX_SHARE_ENTRIES) continue;
+        if (name === '.' || name === '..') continue;
+        if (entryCount >= MAX_SHARE_ENTRIES) break;
+        ++entryCount;
         const full = dir + '/' + name;
         const st = shareStat(fs, full);
         if (!st) continue;
@@ -301,14 +310,31 @@ async function run(preferDirect, reconnectFingerprint) {
         } else if (typeof fs.isFile !== 'function' || fs.isFile(st.mode)) {
           const size = Math.max(0, Number(st.size) || 0);
           totalBytes += size;
-          const mtime = st.mtime instanceof Date ? st.mtime.getTime() : Number(st.mtime) || Date.now();
-          files.push({ path: rel, name, size, mtime, origin: localUploads.has(rel) ? 'local' : 'remote' });
+          if (listFiles) {
+            const mtime = st.mtime instanceof Date ? st.mtime.getTime() : Number(st.mtime) || Date.now();
+            files.push({ path: rel, name, size, mtime, origin: localUploads.has(rel) ? 'local' : 'remote' });
+          }
         }
       }
     }
-    walk(SHARE_DIR, '', 0);
-    files.sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
-    return { files, totalBytes };
+    if (typeof fs?.readdir === 'function' && typeof fs.stat === 'function') walk(SHARE_DIR, '', 0);
+    if (listFiles) files.sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
+    return { files, totalBytes, entryCount };
+  }
+  function getShareQuota(fs) {
+    if (!shareQuota) {
+      const { entryCount, totalBytes } = scanShareDir(false);
+      shareQuota = { entryCount, totalBytes };
+      // MEMFS retains the contents of an unlinked file until its last descriptor closes.
+      const counted = new Set();
+      for (const stream of fs.streams ?? []) {
+        const node = stream?.node;
+        if (!node?.usedBytes || !unlinked(node) || counted.has(node) || !inShare(mountedPath(fs, node))) continue;
+        shareQuota.totalBytes += node.usedBytes;
+        counted.add(node);
+      }
+    }
+    return shareQuota;
   }
   function clearShareDir() {
     const fs = window.Module?.FS;
@@ -375,28 +401,74 @@ async function run(preferDirect, reconnectFingerprint) {
   function installShareHooks(fs) {
     if (shareHooksInstalled || !fs || typeof fs.write !== 'function' || typeof fs.close !== 'function' || typeof fs.readdir !== 'function') return;
     shareHooksInstalled = true;
-    const prefix = SHARE_DIR + '/';
-    const origWrite = fs.write.bind(fs);
-    fs.write = (stream, buffer, offset, length, position, canOwn) => {
-      if (stream?.path?.startsWith(prefix) && length > 0) {
-        const start = position !== undefined ? position : (stream.position || 0);
-        const projected = start + length;
-        const currentSize = Math.max(0, Number(stream.node?.usedBytes) || 0);
-        const delta = Math.max(0, projected - currentSize);
-        if (projected > MAX_FILE_BYTES || (delta > 0 && scanShareDir().totalBytes + delta > MAX_TOTAL_BYTES)) {
+    const streamPath = (stream, node = stream?.node) => mountedPath(fs, node) ?? stream?.path;
+    const normalizedPath = path => {
+      if (typeof fs.lookupPath !== 'function') return path;
+      const parent = fs.lookupPath(path, { parent: true }).path;
+      const name = path.split('/').filter(Boolean).at(-1);
+      return (parent === '/' ? '' : parent) + '/' + name;
+    };
+    const pathDepth = path => path.slice(sharePrefix.length).split('/').length;
+    // The bundled MEMFS keeps directory contents in ordinary JavaScript objects.
+    const enumerableName = path => !path.endsWith('/__proto__');
+    const withSizeLimit = (node, previous, size, change) => {
+      if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_BYTES) throw new fs.ErrnoError(ENOSPC);
+      const quota = getShareQuota(fs);
+      if (size > previous && quota.totalBytes + size - previous > MAX_TOTAL_BYTES) throw new fs.ErrnoError(ENOSPC);
+      try {
+        return change();
+      } finally {
+        quota.totalBytes += (Number(node?.usedBytes) || 0) - previous;
+      }
+    };
+    if (typeof fs.doTruncate === 'function') {
+      const origTruncate = fs.doTruncate.bind(fs);
+      fs.doTruncate = (stream, node, size) => {
+        if (!inShare(streamPath(stream, node))) return origTruncate(stream, node, size);
+        return withSizeLimit(node, Number(node.usedBytes) || 0, size, () => origTruncate(stream, node, size));
+      };
+    }
+    if (typeof fs.mknod === 'function') {
+      const origMknod = fs.mknod.bind(fs);
+      fs.mknod = (path, mode, dev) => {
+        const target = normalizedPath(path);
+        if (!inShare(target)) return origMknod(path, mode, dev);
+        const quota = getShareQuota(fs);
+        if (!enumerableName(target) || pathDepth(target) > MAX_SHARE_DEPTH || (!fs.isFile(mode) && !fs.isDir(mode)) ||
+            quota.entryCount >= MAX_SHARE_ENTRIES) {
           throw new fs.ErrnoError(ENOSPC);
         }
+        const node = origMknod(path, mode, dev);
+        quota.entryCount++;
+        return node;
+      };
+    }
+    if (typeof fs.symlink === 'function') {
+      const origSymlink = fs.symlink.bind(fs);
+      fs.symlink = (oldPath, newPath) => {
+        if (inShare(normalizedPath(newPath))) throw new fs.ErrnoError(ENOSPC);
+        return origSymlink(oldPath, newPath);
+      };
+    }
+    const origWrite = fs.write.bind(fs);
+    fs.write = (stream, buffer, offset, length, position, canOwn) => {
+      if (!inShare(streamPath(stream)) || length <= 0) return origWrite(stream, buffer, offset, length, position, canOwn);
+      const currentSize = Number(stream.node?.usedBytes) || 0;
+      const start = position ?? (stream.seekable && (stream.flags & O_APPEND) ? currentSize : stream.position || 0);
+      return withSizeLimit(stream.node, currentSize, start + length, () => {
+        const written = origWrite(stream, buffer, offset, length, position, canOwn);
         socket?.activity?.();
-      }
-      return origWrite(stream, buffer, offset, length, position, canOwn);
+        return written;
+      });
     };
     const origClose = fs.close.bind(fs);
     fs.close = stream => {
-      const path = stream?.path;
+      const path = streamPath(stream);
       const writable = typeof stream?.flags === 'number' && (stream.flags & 3) !== 0;
+      if (inShare(path) && unlinked(stream.node)) shareQuota = undefined;
       const result = origClose(stream);
-      if (path?.startsWith(prefix) && writable) {
-        const rel = path.slice(prefix.length);
+      if (inShare(path) && writable) {
+        const rel = path.slice(sharePrefix.length);
         if (!localUploads.has(rel)) scheduleFilesSync(true);
         else scheduleFilesSync(false);
       }
@@ -405,9 +477,11 @@ async function run(preferDirect, reconnectFingerprint) {
     if (typeof fs.unlink === 'function') {
       const origUnlink = fs.unlink.bind(fs);
       fs.unlink = path => {
+        const target = normalizedPath(path);
         const result = origUnlink(path);
-        if (typeof path === 'string' && path.startsWith(prefix)) {
-          localUploads.delete(path.slice(prefix.length));
+        if (inShare(target)) {
+          shareQuota = undefined;
+          localUploads.delete(target.slice(sharePrefix.length));
           scheduleFilesSync(false);
         }
         return result;
@@ -416,10 +490,26 @@ async function run(preferDirect, reconnectFingerprint) {
     if (typeof fs.rename === 'function') {
       const origRename = fs.rename.bind(fs);
       fs.rename = (oldPath, newPath) => {
+        const previous = normalizedPath(oldPath);
+        const target = normalizedPath(newPath);
+        if (previous === SHARE_DIR || target === SHARE_DIR || inShare(previous) !== inShare(target)) throw new fs.ErrnoError(ENOSPC);
+        if (inShare(target) && !enumerableName(target)) throw new fs.ErrnoError(ENOSPC);
+        if (inShare(target) && pathDepth(target) > pathDepth(previous)) {
+          // A deeper file move can be checked directly. Directories need their descendant depth too.
+          const stat = shareStat(fs, previous);
+          const remaining = MAX_SHARE_DEPTH - pathDepth(target);
+          const fits = (path, depth) => {
+            const children = fs.readdir(path).filter(name => name !== '.' && name !== '..');
+            return children.every(name => depth > 0 &&
+              (!fs.isDir(shareStat(fs, path + '/' + name)?.mode) || fits(path + '/' + name, depth - 1)));
+          };
+          if (remaining < 0 || (stat && fs.isDir(stat.mode) && !fits(previous, remaining))) throw new fs.ErrnoError(ENOSPC);
+        }
         const result = origRename(oldPath, newPath);
-        if ((typeof oldPath === 'string' && oldPath.startsWith(prefix)) || (typeof newPath === 'string' && newPath.startsWith(prefix))) {
-          if (typeof oldPath === 'string' && oldPath.startsWith(prefix)) localUploads.delete(oldPath.slice(prefix.length));
-          scheduleFilesSync(typeof newPath === 'string' && newPath.startsWith(prefix));
+        if (inShare(target)) {
+          shareQuota = undefined;
+          localUploads.delete(previous.slice(sharePrefix.length));
+          scheduleFilesSync(true);
         }
         return result;
       };
@@ -427,8 +517,13 @@ async function run(preferDirect, reconnectFingerprint) {
     if (typeof fs.rmdir === 'function') {
       const origRmdir = fs.rmdir.bind(fs);
       fs.rmdir = path => {
+        const target = normalizedPath(path);
+        if (target === SHARE_DIR) throw new fs.ErrnoError(ENOSPC);
         const result = origRmdir(path);
-        if (typeof path === 'string' && path.startsWith(prefix)) scheduleFilesSync(false);
+        if (inShare(target)) {
+          shareQuota = undefined;
+          scheduleFilesSync(false);
+        }
         return result;
       };
     }
@@ -481,14 +576,16 @@ async function run(preferDirect, reconnectFingerprint) {
   }, { signal: abort.signal });
   addEventListener('cloudssh-rdp-audio', event => {
     audioMuted = event.detail?.muted === true;
-    if (window.Module) {
-      window.Module.freerdpAudioMuted = audioMuted;
-      const ctx = window.Module.freerdpAudioContext;
-      if (ctx) {
-        if (audioMuted && ctx.state === 'running') void ctx.suspend().catch(() => {});
-        else if (!audioMuted && ctx.state === 'suspended') void ctx.resume().catch(() => {});
-      }
-    }
+    const module = window.Module;
+    if (!module || stopped) return;
+    module.freerdpAudioMuted = audioMuted;
+    try {
+      // The toolbar dispatch is synchronous with the user gesture. Native audio may not have played yet.
+      if (!audioMuted && !module.freerdpAudioContext) module.freerdpAudioContext = new AudioContext();
+      const ctx = module.freerdpAudioContext;
+      if (audioMuted && ctx?.state === 'running') void ctx.suspend().catch(() => {});
+      else if (!audioMuted && ctx?.state === 'suspended') void ctx.resume().catch(() => {});
+    } catch { /* Audio output depends on browser support and permission. */ }
   }, { signal: abort.signal });
   addEventListener('cloudssh-rdp-shortcut', event => { sendShortcut(event.detail?.keys); }, { signal: abort.signal });
   addEventListener('cloudssh-rdp-file-upload', event => {
@@ -503,14 +600,14 @@ async function run(preferDirect, reconnectFingerprint) {
     if (rawBytes.byteLength > MAX_FILE_BYTES) {
       return tellWorkspace('file-upload-result', { ok: false, reason: 'too_large', name: safeName });
     }
-    const { files, totalBytes } = scanShareDir();
-    if (files.length >= MAX_SHARE_ENTRIES || totalBytes + rawBytes.byteLength > MAX_TOTAL_BYTES) {
+    const { entryCount, totalBytes } = getShareQuota(fs);
+    if (entryCount >= MAX_SHARE_ENTRIES || totalBytes + rawBytes.byteLength > MAX_TOTAL_BYTES) {
       return tellWorkspace('file-upload-result', { ok: false, reason: 'quota_exceeded', name: safeName });
     }
     const targetName = uniqueShareName(fs, safeName);
     try {
       localUploads.add(targetName);
-      fs.writeFile(SHARE_DIR + '/' + targetName, rawBytes);
+      fs.writeFile(SHARE_DIR + '/' + targetName, rawBytes, { canOwn: true });
       socket?.activity?.();
       publishFiles(false);
       tellWorkspace('file-upload-result', { ok: true, name: targetName });
@@ -525,10 +622,13 @@ async function run(preferDirect, reconnectFingerprint) {
     const fs = window.Module?.FS;
     if (!rel || !fs || typeof fs.readFile !== 'function') return;
     try {
-      const data = fs.readFile(SHARE_DIR + '/' + rel);
+      const path = SHARE_DIR + '/' + rel;
+      const stat = shareStat(fs, path);
+      if (!stat || !fs.isFile(stat.mode) || stat.size > MAX_FILE_BYTES) return;
+      const data = fs.readFile(path);
       const name = rel.split('/').pop() || rel;
       socket?.activity?.();
-      tellWorkspace('file-download-ready', { path: rel, name, bytes: data instanceof Uint8Array ? data.slice() : new Uint8Array(data) });
+      tellWorkspace('file-download-ready', { path: rel, name, bytes: data });
     } catch {
       publishFiles(false);
     }
@@ -580,16 +680,20 @@ async function run(preferDirect, reconnectFingerprint) {
     }
   }, { signal: abort.signal });
   let dragDepth = 0;
+  // Stay ahead of SDL's canvas listeners until this entire frame is disposed, including after disconnect.
   stage.addEventListener('dragenter', event => {
-    if (!ready || stopped || !event.dataTransfer?.types?.includes('Files')) return;
+    if (!event.dataTransfer?.types?.includes('Files')) return;
     event.preventDefault();
+    event.stopPropagation();
+    if (!ready || stopped) return;
     if (++dragDepth === 1) tellWorkspace('file-drag', true);
-  }, { signal: abort.signal });
+  }, { capture: true });
   stage.addEventListener('dragover', event => {
-    if (!ready || stopped || !event.dataTransfer?.types?.includes('Files')) return;
+    if (!event.dataTransfer?.types?.includes('Files')) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
-  }, { signal: abort.signal });
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = ready && !stopped ? 'copy' : 'none';
+  }, { capture: true });
   stage.addEventListener('dragleave', event => {
     if (!ready || stopped || dragDepth <= 0) return;
     if (event.relatedTarget === null || !stage.contains(event.relatedTarget)) {
@@ -601,14 +705,15 @@ async function run(preferDirect, reconnectFingerprint) {
     }
   }, { signal: abort.signal });
   stage.addEventListener('drop', event => {
-    if (!ready || stopped) return;
     const files = event.dataTransfer?.files;
-    if (!files?.length) return;
+    if (!files?.length && !event.dataTransfer?.types?.includes('Files')) return;
     event.preventDefault();
+    event.stopPropagation();
+    if (!ready || stopped) return;
     dragDepth = 0;
     tellWorkspace('file-drag', false);
-    tellWorkspace('file-drop', { files: Array.from(files) });
-  }, { signal: abort.signal });
+    if (files?.length) tellWorkspace('file-drop', { files: Array.from(files) });
+  }, { capture: true });
   function paintLatency() {
     // Failed preflight attempts never appear as a live route.
     if (!ready || stopped || !activePath) return tellWorkspace('latency', null);

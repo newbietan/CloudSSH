@@ -5,7 +5,7 @@ import {
   SUPPORTED_KEX_ALGORITHMS,
   SUPPORTED_MAC_ALGORITHMS,
 } from './algorithms';
-import { concat } from './utils';
+import { concat, readUint32 } from './utils';
 
 export class KEXInitBuilder {
   static build(hostKeyAlgorithms: readonly string[] = SUPPORTED_HOST_KEY_ALGORITHMS): Uint8Array {
@@ -61,10 +61,9 @@ export function parseKEXInit(data: Uint8Array): KEXInitMessage {
         `Malformed KEXINIT: truncated length field at list ${i}, offset=${offset}, dataLen=${data.length}`
       );
     }
-    const len =
-      (data[offset] << 24) | (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3];
+    const len = readUint32(data, offset);
     offset += 4;
-    if (len < 0 || offset + len > data.length) {
+    if (len > data.length - offset) {
       throw new Error(
         `Malformed KEXINIT: list ${i} length ${len} exceeds packet boundary (offset=${offset}, dataLen=${data.length})`
       );
@@ -117,11 +116,7 @@ export function parseServerSigAlgs(payload: Uint8Array): string[] {
   let offset = 1; // 跳过 msg type
 
   if (offset + 4 > payload.length) throw new Error('ext-info: nr-extensions 越界');
-  const nrExtensions =
-    (payload[offset] << 24) |
-    (payload[offset + 1] << 16) |
-    (payload[offset + 2] << 8) |
-    payload[offset + 3];
+  const nrExtensions = readUint32(payload, offset);
   offset += 4;
 
   // 防御性上限，避免恶意服务器声明超大计数触发长循环
@@ -129,22 +124,14 @@ export function parseServerSigAlgs(payload: Uint8Array): string[] {
 
   for (let i = 0; i < nrExtensions; i++) {
     if (offset + 4 > payload.length) throw new Error('ext-info: name-len 越界');
-    const nameLen =
-      (payload[offset] << 24) |
-      (payload[offset + 1] << 16) |
-      (payload[offset + 2] << 8) |
-      payload[offset + 3];
+    const nameLen = readUint32(payload, offset);
     offset += 4;
     if (offset + nameLen > payload.length) throw new Error('ext-info: name 越界');
     const name = new TextDecoder().decode(payload.subarray(offset, offset + nameLen));
     offset += nameLen;
 
     if (offset + 4 > payload.length) throw new Error('ext-info: value-len 越界');
-    const valueLen =
-      (payload[offset] << 24) |
-      (payload[offset + 1] << 16) |
-      (payload[offset + 2] << 8) |
-      payload[offset + 3];
+    const valueLen = readUint32(payload, offset);
     offset += 4;
     if (offset + valueLen > payload.length) throw new Error('ext-info: value 越界');
     const valueBytes = payload.subarray(offset, offset + valueLen);

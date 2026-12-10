@@ -1,5 +1,5 @@
 import { AgentContext, observation } from './context';
-import { boundedToolOutput, bytes } from './context-limits';
+import { boundedToolOutput, boundedUtf8, bytes } from './context-limits';
 import { COMPACTION_PROMPT } from './prompt';
 import { ResponsesClient, ResponsesError, type ResponseRequest } from './responses-client';
 import type { ModelResponse, ResponseFunctionCall, ResponseInput } from './types';
@@ -103,7 +103,5 @@ function shortenToolOutput(item: ResponseInput): ResponseInput {
 }
 
 function mergeSummary(current: string, extra: string): string {
-  const joined = `${current}\n\n${extra}`.trim();
-  if (bytes(joined) <= 12 * 1024) return joined;
-  return `${current.slice(0, 6000)}\n\n${extra.slice(-4000)}`.trim();
+  return boundedUtf8(`${current}\n\n${extra}`.trim(), 12 * 1024);
 }

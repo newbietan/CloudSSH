@@ -16,28 +16,28 @@ export function isBlockedCommand(command: string): { blocked: boolean; reason?: 
 
   // rm -rf / and variants — shell 控制符同样属于命令边界，避免
   // true;rm -rf /、true&&rm -rf / 等无空格组合绕过检查。
-  const rmPattern = /(?:^|[\s;&|()])rm\s+((?:-[^\s;&|()]+\s+)+)([^\s;&|]+)/g;
+  const rmPattern = /(?:^|[\s;&|()])(?:[^\s;&|()]*\/)?rm\s+((?:-[^\s;&|()<>]+[ \t]+)+)([^\n;&|)<>]+)/g;
   for (const rmMatch of normalized.matchAll(rmPattern)) {
-    const flags = rmMatch[1];
-    const hasR = /r/.test(flags);
-    const hasF = /f/.test(flags);
-    if (hasR && hasF) {
-      const target = rmMatch[2].replace(/\)+$/, '');
-      if (/^(\/|~\/?|\/\*?|\*?)$/.test(target)) {
+    const flags = rmMatch[1].trim().split(/[ \t]+/);
+    const shortFlags = flags.filter((flag) => /^-[a-z]+$/.test(flag)).join('');
+    if ((shortFlags.includes('r') || flags.includes('--recursive')) &&
+        (shortFlags.includes('f') || flags.includes('--force'))) {
+      const args = rmMatch[2].match(/(?:[^\s"']|"[^"]*"|'[^']*')+/g) ?? [];
+      if (args.some((arg) => /^(\/|~\/?|\/\*|\*|'\/'|"\/")$/.test(arg))) {
         return { blocked: true, reason: '禁止执行高危删除操作 (rm -rf /)' };
       }
       // Shell 替换可能展开为根目录 → 一律拦截
-      if (/\$[({]/.test(target) || /`/.test(target)) {
+      if (/\$[({]|`/.test(rmMatch[2])) {
         return { blocked: true, reason: '禁止在 rm -rf 中使用 shell 替换（可能展开为根目录）' };
       }
     }
   }
 
   // Wiping disk
-  if (/(^|[\s;&|()])mkfs(\.[a-z0-9]+)?\s+/.test(normalized)) {
+  if (/(^|[\s;&|()])(?:[^\s;&|()]*\/)?mkfs(\.[a-z0-9]+)?\s+/.test(normalized)) {
     return { blocked: true, reason: '禁止格式化磁盘' };
   }
-  if (/(^|[\s;&|()])dd\s+.*of=\/dev\/(sd|hd|nvme|vd)[a-z0-9]/.test(normalized)) {
+  if (/(^|[\s;&|()])(?:[^\s;&|()]*\/)?dd\s+.*of=\/dev\/(sd|hd|nvme|vd)[a-z0-9]/.test(normalized)) {
     return { blocked: true, reason: '禁止覆盖块设备' };
   }
 
@@ -87,29 +87,29 @@ export function needsConfirmation(command: string): { required: boolean; reason?
       reason: '解释器动态代码执行',
     },
     { pattern: new RegExp(`${executionPrefix}(?:source|\\.)(?=\\s)`), reason: '在当前 Shell 执行脚本' },
-    { pattern: /(^|[\s;&|()])rm(?=\s|[;&|()]|$)/, reason: '删除文件操作' },
-    { pattern: /(^|[\s;&|()])reboot(?=\s|[;&|()]|$)/, reason: '重启服务器' },
-    { pattern: /(^|[\s;&|()])shutdown(?=\s|[;&|()]|$)/, reason: '关闭服务器' },
-    { pattern: /(^|[\s;&|()])halt(?=\s|[;&|()]|$)/, reason: '停止服务器' },
-    { pattern: /(^|[\s;&|()])poweroff(?=\s|[;&|()]|$)/, reason: '关闭服务器电源' },
-    { pattern: /(^|[\s;&|()])init\s+[06](?=\s|[;&|()]|$)/, reason: '更改运行级别(关机或重启)' },
-    { pattern: /(^|[\s;&|()])passwd(?=\s|[;&|()]|$)/, reason: '修改密码' },
-    { pattern: /(^|[\s;&|()])chown\s+-r(?=\s|[;&|()]|$)/i, reason: '递归修改文件所有者' },
-    { pattern: /(^|[\s;&|()])chmod\s+-r(?=\s|[;&|()]|$)/i, reason: '递归修改文件权限' },
-    { pattern: /(^|[\s;&|()])fdisk(?=\s|[;&|()]|$)/, reason: '磁盘分区操作' },
-    { pattern: /(^|[\s;&|()])parted(?=\s|[;&|()]|$)/, reason: '磁盘分区操作' },
-    { pattern: /(^|[\s;&|()])dd(?=\s|[;&|()]|$)/, reason: '低级磁盘拷贝/覆盖' },
-    { pattern: /(^|[\s;&|()])iptables\s+-f(?=\s|[;&|()]|$)/i, reason: '清空防火墙规则' },
-    { pattern: /(^|[\s;&|()])iptables\s+-x(?=\s|[;&|()]|$)/i, reason: '清空自定义链表' },
-    { pattern: /(^|[\s;&|()])ufw\s+disable(?=\s|[;&|()]|$)/i, reason: '禁用防火墙' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?rm(?=\s|[;&|()]|$)/, reason: '删除文件操作' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?reboot(?=\s|[;&|()]|$)/, reason: '重启服务器' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?shutdown(?=\s|[;&|()]|$)/, reason: '关闭服务器' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?halt(?=\s|[;&|()]|$)/, reason: '停止服务器' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?poweroff(?=\s|[;&|()]|$)/, reason: '关闭服务器电源' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?init\s+[06](?=\s|[;&|()]|$)/, reason: '更改运行级别(关机或重启)' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?passwd(?=\s|[;&|()]|$)/, reason: '修改密码' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?chown\s+-r(?=\s|[;&|()]|$)/i, reason: '递归修改文件所有者' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?chmod\s+-r(?=\s|[;&|()]|$)/i, reason: '递归修改文件权限' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?fdisk(?=\s|[;&|()]|$)/, reason: '磁盘分区操作' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?parted(?=\s|[;&|()]|$)/, reason: '磁盘分区操作' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?dd(?=\s|[;&|()]|$)/, reason: '低级磁盘拷贝/覆盖' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?iptables\s+-f(?=\s|[;&|()]|$)/i, reason: '清空防火墙规则' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?iptables\s+-x(?=\s|[;&|()]|$)/i, reason: '清空自定义链表' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?ufw\s+disable(?=\s|[;&|()]|$)/i, reason: '禁用防火墙' },
     // 杀全部进程（一锅端），与按 PID 杀进程的 kill 不同，破坏面广且难以恢复
-    { pattern: /(^|[\s;&|()])kill\s+-9\s+(-1|0|1)(?=\s|[;&|()]|$)/, reason: '杀死全部进程' },
-    { pattern: /(^|[\s;&|()])kill\s+--signal\s+sigkill(?=\s|[;&|()]|$)/i, reason: '杀死进程' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?kill\s+-9\s+(-1|0|1)(?=\s|[;&|()]|$)/, reason: '杀死全部进程' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?kill\s+--signal\s+sigkill(?=\s|[;&|()]|$)/i, reason: '杀死进程' },
     // 远程脚本执行（curl/wget 管道给 shell），普通 curl/wget 不受影响
-    { pattern: /(curl|wget)\b[^|]*\|\s*(sh|bash)(?=\s|[;&|()]|$)/i, reason: '远程下载并执行脚本' },
+    { pattern: /(?:[^\s;&|()]*\/)?(curl|wget)\b[^|]*\|\s*(?:[^\s;&|()]*\/)?(sh|bash)(?=\s|[;&|()]|$)/i, reason: '远程下载并执行脚本' },
     // find 递归删除（直接 -delete 或 -exec rm），危险面广
-    { pattern: /(^|[\s;&|()])find\s+.*-delete(?=\s|[;&|()]|$)/, reason: 'find 递归删除文件' },
-    { pattern: /(^|[\s;&|()])find\s+.*-exec\s+rm(?=\s|[;&|()]|$)/, reason: 'find 递归执行 rm' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?find\s+.*-delete(?=\s|[;&|()]|$)/, reason: 'find 递归删除文件' },
+    { pattern: /(^|[\s;&|()])(?:[^\s;&|()]*\/)?find\s+.*-exec\s+(?:[^\s;&|()]*\/)?rm(?=\s|[;&|()]|$)/, reason: 'find 递归执行 rm' },
   ];
 
   for (const { pattern, reason } of DANGEROUS_PATTERNS) {
@@ -167,7 +167,7 @@ export function needsFileReadConfirmation(filePath: string): { required: boolean
   const norm = normalizeSecurityPath(filePath);
   const lower = norm.toLowerCase();
 
-  if (lower === '/etc/shadow' || lower === '/etc/gshadow') {
+  if (/^(?:\/)?etc\/(?:g?shadow)$/.test(lower)) {
     return { required: true, reason: `读取系统密码哈希敏感文件 (${norm})` };
   }
 
@@ -180,7 +180,7 @@ export function needsFileReadConfirmation(filePath: string): { required: boolean
     filename === 'id_dsa' ||
     filename.endsWith('.pem') ||
     filename.endsWith('.key') ||
-    lower.includes('/.ssh/id_')
+    /(?:^|\/)\.ssh\/id_/.test(lower)
   ) {
     return { required: true, reason: `读取私钥凭据文件 (${norm})` };
   }
@@ -224,7 +224,7 @@ export function needsFileWriteConfirmation(filePath: string): { required: boolea
   }
 
   // SSH authorized keys and configuration
-  if (lower.includes('/.ssh/') || lower.includes('/authorized_keys') || lower.endsWith('/.ssh')) {
+  if (/(?:^|\/)(?:\.ssh|authorized_keys)(?:\/|$)/.test(lower)) {
     return { required: true, reason: `修改 SSH 授权公钥或配置 (${norm})` };
   }
 

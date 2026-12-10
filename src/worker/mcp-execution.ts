@@ -64,7 +64,14 @@ export class MCPExecutionDO {
         closeConnection(connection);
       }
     }
-    if (this.connections.size) await this.state.storage.setAlarm(now + MCP_CONNECTION_IDLE_MS);
+    await this.scheduleIdleCleanup();
+  }
+
+  private async scheduleIdleCleanup(): Promise<void> {
+    const idle = [...this.connections.values()].filter((connection) => !connection.busy);
+    if (idle.length) await this.state.storage.setAlarm(Math.min(...idle.map(
+      (connection) => Math.min(connection.expiresAt, connection.lastUsed + MCP_CONNECTION_IDLE_MS)
+    )));
   }
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
@@ -113,9 +120,15 @@ export class MCPExecutionDO {
       return Response.json({ error: 'command_blocked' }, { status: 403 });
     // Reserve before any await: concurrent requests never share one operation channel or create an unbounded queue.
     let connection = this.connections.get(serverId);
-    if (connection?.busy || (!connection && this.connections.size >= 2))
-      return Response.json({ error: 'busy' }, { status: 429 });
+    if (connection?.busy) return Response.json({ error: 'busy' }, { status: 429 });
     if (!connection) {
+      if (this.connections.size >= 2) {
+        const idle = [...this.connections].filter(([, entry]) => !entry.busy)
+          .sort(([, a], [, b]) => a.lastUsed - b.lastUsed)[0];
+        if (!idle) return Response.json({ error: 'busy' }, { status: 429 });
+        this.connections.delete(idle[0]);
+        closeConnection(idle[1]);
+      }
       connection = {
         hash: '',
         sessions: [],
@@ -310,10 +323,7 @@ export class MCPExecutionDO {
       current.controller = undefined;
       activity.finishedAt = Date.now();
       this.state.waitUntil(record());
-      if (this.connections.size)
-        await this.state.storage.setAlarm(
-          Math.min(principal.expiresAt, Date.now() + MCP_CONNECTION_IDLE_MS)
-        );
+      await this.scheduleIdleCleanup();
     }
   }
   private async connect(connection: Connection, config: SSHConnectionConfig, signal: AbortSignal) {

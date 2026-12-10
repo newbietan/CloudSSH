@@ -54,6 +54,85 @@ test('the bundled SDL client reads the no-hotkeys preset before Windows sign-in'
   await expect(canvas).toHaveAttribute('data-preset-read', '{"SDL_KeyModMask":["KMOD_NONE"]}');
 });
 
+test('the bundled MEMFS enforces shared-drive limits on creation, append, and resize', async ({ page }) => {
+  await page.route(`**${api}/connect`, r => r.request().method() === 'POST'
+    ? r.fulfill({ status: 409, json: { code: 'profile_changed' } }) : r.fallback());
+  await page.goto(path);
+  const frame = page.frameLocator('iframe');
+  await expect(frame.locator('#status')).toContainText('Device settings changed');
+  const result = await frame.locator('html').evaluate(() => {
+    const fs = Reflect.get(window, 'Module').FS;
+    const shared = '/cloudssh-share';
+    const filename = `${shared}/report.txt`;
+    let scans = 0;
+    const readdir = fs.readdir.bind(fs);
+    fs.readdir = (path: string) => {
+      if (path === shared) scans++;
+      return readdir(path);
+    };
+    fs.writeFile(filename, new Uint8Array([1, 2, 3]));
+    const stream = fs.open(filename, 'a');
+    for (let value = 4; value < 12; value++) fs.write(stream, new Uint8Array([value]), 0, 1);
+    const appended = Array.from(fs.readFile(filename));
+    fs.ftruncate(stream.fd, 2);
+    const errorCode = (action: () => void) => {
+      try { action(); return undefined; }
+      catch (error) { return (error as { errno?: number }).errno; }
+    };
+    const resizeError = errorCode(() => fs.ftruncate(stream.fd, 129 * 1024 * 1024));
+    fs.close(stream);
+    const directory = `${shared}${'/folder'.repeat(8)}`;
+    fs.mkdirTree(directory);
+    const depthError = errorCode(() => fs.writeFile(`${directory}/report.txt`, new Uint8Array()));
+    return { appended, bytes: Array.from(fs.readFile(filename)), resizeError, depthError, scans };
+  });
+  expect(result).toEqual({
+    appended: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], bytes: [1, 2], resizeError: 51, depthError: 51, scans: 1,
+  });
+});
+
+test('shared-drive usage includes open unlinked files and updates after rename', async ({ page }) => {
+  const script = readFileSync(`${__dirname}/../../src/worker/rdp-client/desktop.rdp-text`, 'utf8')
+    .replace('const MAX_FILE_BYTES = 128 * 1024 * 1024;', 'const MAX_FILE_BYTES = 8;')
+    .replace('const MAX_TOTAL_BYTES = 256 * 1024 * 1024;', 'const MAX_TOTAL_BYTES = 16;');
+  await page.route('**/rdp/assets/desktop.js', r => r.fulfill({ contentType: 'text/javascript', body: script }));
+  await page.route(`**${api}/connect`, r => r.request().method() === 'POST'
+    ? r.fulfill({ status: 409, json: { code: 'profile_changed' } }) : r.fallback());
+  await page.goto(path);
+  const frame = page.frameLocator('iframe');
+  await expect(frame.locator('#status')).toContainText('Device settings changed');
+  const result = await frame.locator('html').evaluate(() => {
+    const fs = Reflect.get(window, 'Module').FS;
+    const report = '/cloudssh-share/report.txt';
+    const draft = '/cloudssh-share/draft.txt';
+    fs.writeFile(report, new Uint8Array(8));
+    fs.writeFile(draft, new Uint8Array(8));
+    const previous = fs.open(draft, 'r');
+    fs.unlink(draft);
+    const next = fs.open(draft, 'w');
+    const tryWrite = (stream: unknown) => {
+      try { return fs.write(stream, new Uint8Array([1]), 0, 1); }
+      catch (error) { return (error as { errno?: number }).errno; }
+    };
+    const whileOpen = tryWrite(next);
+    fs.close(previous);
+    fs.write(next, new Uint8Array(4), 0, 4);
+    const reportReader = fs.open(report, 'r');
+    fs.rename(draft, report);
+    fs.ftruncate(next.fd, 8);
+    const notes = fs.open('/cloudssh-share/notes.txt', 'w');
+    const beforeClose = tryWrite(notes);
+    fs.close(reportReader);
+    const afterClose = tryWrite(notes);
+    fs.close(notes);
+    fs.ftruncate(next.fd, 4);
+    fs.close(next);
+    fs.writeFile(draft, new Uint8Array(8));
+    return { whileOpen, beforeClose, afterClose, reportBytes: fs.stat(report).size, draftBytes: fs.stat(draft).size };
+  });
+  expect(result).toEqual({ whileOpen: 51, beforeClose: 51, afterClose: 1, reportBytes: 4, draftBytes: 8 });
+});
+
 test('the bundled FreeRDP accepts the activation policy and emits an NLA negotiation request', async ({ page }) => {
   await page.route(`**${api}/connect`, async r => {
     if (r.request().method() !== 'POST') return r.fallback();

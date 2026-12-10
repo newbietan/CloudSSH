@@ -4,10 +4,13 @@ import type { RdpConnectGrant } from '../../src/worker/rdp-connect-crypto';
 import { openTestRdpEnvelope, testRdpConnectKey, testRdpGrant } from '../fixtures/rdp-connect';
 import app from '../../src/worker/index';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
-const worker = withUnboundAdmin(app);
+import { githubSessionCookie } from './github-session-fixture';
 import { handleRdp, type RdpAssets } from '../../src/worker/rdp-routes';
 import type { Env } from '../../src/types';
 
+const worker = withUnboundAdmin(app);
+const githubSecret = 'mock';
+const signedCookie = githubSessionCookie(42, githubSecret);
 const origin = 'https://cloudssh.example';
 const id = '12345678-1234-1234-1234-123456789abc';
 const assets: RdpAssets = { page: 'desktop page', bootstrap: '', socket: '', freerdp: '', wasm: new ArrayBuffer(0), license: '', tags: [] };
@@ -25,7 +28,7 @@ function fixture(ticketReply?: Response) {
     if (path === `/internal/rdp/profiles/${id}/trust`) return Response.json({ fingerprint: 'a'.repeat(64) });
     return new Response(null, { status: 404 });
   });
-  const env = { GITHUB_CLIENT_ID: 'mock', GITHUB_CLIENT_SECRET: 'mock',
+  const env = { GITHUB_CLIENT_ID: 'mock', GITHUB_CLIENT_SECRET: githubSecret,
     USER_DB: { idFromName: (name: string) => name, get: () => ({ fetch: internal }) },
   } as unknown as Env;
   const handle = (path: string, init?: RequestInit, withAssets = true) => {
@@ -66,7 +69,7 @@ describe('formal RDP routing', () => {
   it('isolates only a verified RDP account home, with private validators distinct from login', async () => {
     const { env, internal } = fixture();
     const page = (path: string, headers?: Record<string, string>, withAssets = true) => worker.fetch(new Request(origin + path, { headers }), env, undefined, withAssets ? assets : undefined);
-    const cookie = { Cookie: 'session=42:cookie-value' };
+    const cookie = { Cookie: signedCookie };
     const login = await page('/');
     const home = await page('/?lang=zh-CN', { ...cookie, 'If-None-Match': login.headers.get('ETag')! });
     expect(home.status).toBe(200);
@@ -103,7 +106,7 @@ describe('formal RDP routing', () => {
   it.each([undefined, 'b'.repeat(64)])('requires a signed-in same-origin client for first use or rotation (%s)', async previousFingerprint => {
     const { handle, internal } = fixture();
     const path = `/api/rdp/profiles/${id}/trust`;
-    const headers = { Origin: origin, Cookie: 'session=42:cookie-value', 'X-CloudSSH-RDP-Client': '1' };
+    const headers = { Origin: origin, Cookie: signedCookie, 'X-CloudSSH-RDP-Client': '1' };
     const payload = { fingerprint: 'a'.repeat(64), lease: id, revision: 1, ...(previousFingerprint ? { previousFingerprint } : {}) };
     expect((await handle(path, { method: 'PUT', headers })).status).toBe(409);
     headers['X-CloudSSH-RDP-Client'] = String(RDP_CLIENT_REVISION);
@@ -120,7 +123,7 @@ describe('formal RDP routing', () => {
     const { handle, internal } = fixture();
     const recipient = await testRdpConnectKey();
     const path = `/api/rdp/profiles/${id}/connect`;
-    const headers = { Origin: origin, Cookie: 'session=42:cookie-value', 'X-CloudSSH-RDP-Client': String(RDP_CONNECT_REVISION) };
+    const headers = { Origin: origin, Cookie: signedCookie, 'X-CloudSSH-RDP-Client': String(RDP_CONNECT_REVISION) };
     const post = (extra: Record<string, string>) => handle(path, { method: 'POST', headers: { ...headers, ...extra } });
     const stale = await post({ 'X-CloudSSH-RDP-Client': String(RDP_CLIENT_REVISION) });
     expect(stale.status).toBe(409);
@@ -166,7 +169,7 @@ describe('formal RDP routing', () => {
     ] as const) {
       const { handle } = fixture(Response.json(wire, { status }));
       const response = await handle(`/api/rdp/profiles/${id}/connect`, { method: 'POST', headers: {
-        Origin: origin, Cookie: 'session=42:cookie-value', 'X-CloudSSH-RDP-Client': String(RDP_CONNECT_REVISION),
+        Origin: origin, Cookie: signedCookie, 'X-CloudSSH-RDP-Client': String(RDP_CONNECT_REVISION),
         'X-CloudSSH-RDP-Saved-Revision': '1', [RDP_CONNECT_KEY_HEADER]: recipient.clientKey,
       } });
       expect(response.ok).toBe(false);

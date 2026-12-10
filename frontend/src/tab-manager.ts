@@ -116,6 +116,14 @@ export class TabManager {
     // 创建 SSHTerminal 实例（挂在内部包装器上）
     const terminal = new SSHTerminal(terminalInner.id);
 
+    terminal.setSessionConnectingHandler(() => {
+      const tab = this.tabs.get(id);
+      if (!tab) return;
+      tab.state = 'connecting';
+      this.renderTabBar();
+      if (this.activeTabId === id) this.updateStatusBar(tab);
+    });
+
     // 设置会话关闭回调
     terminal.setSessionClosedHandler((_event, willReconnect) => {
       const tab = this.tabs.get(id);
@@ -304,7 +312,12 @@ export class TabManager {
     document.body.classList.toggle('agent-panel-open', tab.agentPanel?.isOpen ?? false);
     document.dispatchEvent(new Event('cloudssh:active-terminal-change'));
 
-    // Mount 并 fit 终端
+    // Hidden tabs can retain their buffers with the built-in renderer.
+    if (this.tabs.size > 4) {
+      for (const otherTab of this.tabs.values()) {
+        if (otherTab !== tab) otherTab.terminal.releaseWebglRenderer();
+      }
+    }
     tab.terminal.mount();
     tab.terminal.setRemoteCopyVisible(true);
 
@@ -805,6 +818,7 @@ export class TabManager {
         'w-2 h-2 bg-primary-container animate-pulse',
         t('terminal.connecting')
       );
+      this.setStatusIndicator(statusText, 'w-2 h-2 bg-surface-dot', t('auth.statusOffline'));
     } else {
       this.setStatusIndicator(termStatus, 'w-2 h-2 bg-[var(--error)]', t('terminal.disconnected'));
       this.setStatusIndicator(statusText, 'w-2 h-2 bg-surface-dot', t('auth.statusOffline'));

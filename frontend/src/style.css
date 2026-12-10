@@ -1639,7 +1639,7 @@ html:not([data-ui-style='liquid']) .sftp-entry:hover::after {
 }
 
 /* 抽屉滚动容器：滚到边界不再把滚动穿透给背景页（移动端橡皮筋防连带） */
-#sftp-file-list,
+[data-sftp-file-list],
 #agent-messages,
 #snippet-list {
   overscroll-behavior-y: contain;
@@ -1686,12 +1686,12 @@ html:not([data-ui-style='liquid']) .sftp-entry:hover::after {
 }
 
 /* 传输进度条流光：进行中持续扫过一道高光，motion=none 时静态 */
-#sftp-progress-bar {
+[data-sftp-progress-bar] {
   position: relative;
   overflow: hidden;
 }
 
-#sftp-progress-bar::after {
+[data-sftp-progress-bar]::after {
   content: '';
   position: absolute;
   inset: 0;
@@ -1707,12 +1707,12 @@ html:not([data-ui-style='liquid']) .sftp-entry:hover::after {
   }
 }
 
-html[data-ui-motion='none'] #sftp-progress-bar::after {
+html[data-ui-motion='none'] [data-sftp-progress-bar]::after {
   animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #sftp-progress-bar::after {
+  [data-sftp-progress-bar]::after {
     animation: none;
   }
 }
@@ -3560,7 +3560,7 @@ html[data-ui-style="liquid"] .server-card:active {
   }
 }
 
-html[data-ui-style="liquid"] :is(#agent-panel, #sftp-panel, #snippet-panel) {
+html[data-ui-style="liquid"] :is(#agent-panel, [data-sftp-panel], #snippet-panel) {
   background: color-mix(in srgb, var(--bg-surface) 15%, rgba(255, 255, 255, 0.78));
   -webkit-backdrop-filter: blur(32px) saturate(200%) contrast(115%) brightness(106%);
   backdrop-filter: blur(32px) saturate(200%) contrast(115%) brightness(106%);
@@ -3571,14 +3571,14 @@ html[data-ui-style="liquid"] :is(#agent-panel, #sftp-panel, #snippet-panel) {
 }
 
 /* SFTP/命令抽屉继续使用独立标题栏；Agent 与 MCP 共用弹窗标题样式。 */
-html[data-ui-style="liquid"] :is(#sftp-panel, #snippet-panel) .sftp-panel-header {
+html[data-ui-style="liquid"] :is([data-sftp-panel], #snippet-panel) .sftp-panel-header {
   background: color-mix(in srgb, var(--bg-surface) 25%, rgba(255, 255, 255, 0.5));
   border-bottom: 1px solid rgba(0, 0, 0, 0.06);
 }
 
 /* AI Agent 与 SFTP 的内层包裹使用了不透明底色（var(--bg) / bg-surface），
    会盖住面板本身的毛玻璃；置为透明后三者玻璃质感才真正一致。 */
-html[data-ui-style="liquid"] :is(#agent-panel, #sftp-panel) > div:first-child {
+html[data-ui-style="liquid"] :is(#agent-panel, [data-sftp-panel]) > div:first-child {
   background: transparent;
   border-left: 0;
 }
@@ -3778,6 +3778,41 @@ html[data-ui-style="liquid"] #snippet-list > div:hover {
   transform: translateY(-1.5px);
 }
 
+/* Disable nested GPU backdrop-filter passes inside already-blurred glass containers */
+.theme-segmented-bar .theme-segmented-lens,
+.drawer-segmented-bar .drawer-segmented-lens,
+html[data-ui-style="liquid"] :is(
+  .terminal-app-header,
+  #tab-bar,
+  .user-space-header-actions,
+  .server-card,
+  .cyber-box,
+  #agent-panel,
+  [data-sftp-panel],
+  #snippet-panel,
+  .theme-segmented-bar,
+  .drawer-segmented-bar
+) :is(
+  .terminal-header-actions,
+  .theme-selector,
+  .theme-segmented-bar,
+  .theme-segmented-lens,
+  .drawer-segmented-bar,
+  .drawer-segmented-lens,
+  .language-toggle,
+  .theme-toolbar-button:hover,
+  .user-space-menu-action:hover,
+  .tab-item:hover:not(.active),
+  .tab-item.active,
+  #snippet-list > div,
+  .cyber-button:not(.text-error),
+  .terminal-input
+),
+html[data-ui-style="liquid"] .terminal-header-actions > button:not(.mobile-only):hover {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 html[data-ui-style="dense"] .server-card:hover {
   transform: none;
 }
@@ -3828,7 +3863,7 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
    此前宽度由各模块内联 style 各自声明（SFTP/Agent 为 420–600px，
    自定义命令为 440–680px），导致同一屏幕下抽屉宽度明显不一致；
    现集中收敛到此处唯一来源，内联宽度已移除。 */
-:is(#agent-panel, #sftp-panel, #snippet-panel) {
+:is(#agent-panel, [data-sftp-panel], #snippet-panel) {
   width: min(clamp(420px, 40vw, 600px), 100vw);
   max-width: 100vw;
   min-width: 0;
@@ -4759,7 +4794,7 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   /* These surfaces otherwise use their own translucent color-mix, or the desktop toolbar
      material on coarse-pointer tablets. Keep the glass edges/shadows and page background. */
   html[data-theme="liquid-glass"] body :is(
-    #sftp-panel,
+    [data-sftp-panel],
     #snippet-panel,
     #tab-context-menu,
     #ai-model-menu,
@@ -5382,7 +5417,7 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     padding-bottom: max(12px, env(safe-area-inset-bottom));
   }
 
-  #sftp-panel {
+  [data-sftp-panel] {
     width: 100vw !important;
     height: var(--visual-viewport-height) !important;
   }
@@ -5420,12 +5455,12 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     color: var(--accent);
   }
   .sftp-touch-actions button:disabled { opacity: 0.4; }
-  #sftp-multi-btn[aria-pressed='true'] { background: var(--accent-bg); }
+  [data-sftp-multi-btn][aria-pressed='true'] { background: var(--accent-bg); }
   .sftp-entry { min-height: 44px; }
   #tab-context-menu { max-width: calc(100vw - 16px); }
   #tab-context-menu button { min-height: 44px; }
-  #sftp-close-btn,
-  #sftp-transfer-cancel-btn { min-width: 44px; min-height: 44px; }
+  [data-sftp-close-btn],
+  [data-sftp-transfer-cancel-btn] { min-width: 44px; min-height: 44px; }
   .tab-close,
   .tab-new-btn { min-width: 44px; }
   #tab-bar { min-height: 44px; height: 44px; }
@@ -6033,9 +6068,7 @@ html[data-rdp-entry] #app-loading { display: none; }
 }
 @media (pointer: coarse), (max-width: 520px) {
   .rdp-workspace header { flex-wrap: wrap; row-gap: .25rem; }
-  .rdp-shell:fullscreen header { flex-wrap: nowrap; }
-  .rdp-tools { order: 10; flex: 1 0 100%; justify-content: flex-start; }
-  .rdp-shell:fullscreen .rdp-tools { order: 0; flex: none; }
+  .rdp-tools { order: 10; flex: 1 0 100%; flex-wrap: wrap; justify-content: flex-start; }
   .rdp-latency { min-width: 44px; }
   .rdp-latency > summary { min-height: 44px; font-size: 11px; }
   .rdp-tool > summary, .rdp-tool-btn { min-height: 36px; padding: 0 .45rem; font-size: 12px; }

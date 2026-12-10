@@ -35,7 +35,7 @@ async function mountPanel(page: Page, path: string, entries: Array<Record<string
     },
     { initialPath: path, initialEntries: entries }
   );
-  await page.waitForSelector('#sftp-panel');
+  await page.waitForSelector('[data-sftp-panel]');
 }
 
 test.describe('SFTP 路径导航与排序 E2E', () => {
@@ -44,11 +44,11 @@ test.describe('SFTP 路径导航与排序 E2E', () => {
     await mountPanel(page, '/var/log/nginx', entries);
 
     // 面包屑容器渲染各级节点
-    const breadcrumbs = page.locator('#sftp-breadcrumbs .sftp-crumb-item');
+    const breadcrumbs = page.locator('[data-sftp-breadcrumbs] .sftp-crumb-item');
     await expect(breadcrumbs).toHaveCount(4); // [/], [var], [log], [nginx]
 
     // 点击 /var 节点，应发送 sftp_list 到 /var
-    const varCrumb = page.locator('#sftp-breadcrumbs .sftp-crumb-item[data-path="/var"]');
+    const varCrumb = page.locator('[data-sftp-breadcrumbs] .sftp-crumb-item[data-path="/var"]');
     await expect(varCrumb).toHaveCount(1);
     await varCrumb.click();
 
@@ -72,21 +72,21 @@ test.describe('SFTP 路径导航与排序 E2E', () => {
     expect(names).toEqual(['large.txt', 'medium.txt', 'small.txt']);
 
     // 点击“大小”表头排序 -> 默认 desc（大文件在前）
-    await page.locator('#sftp-sort-size').click();
+    await page.locator('[data-sftp-sort-size]').click();
     names = await page.locator('.sftp-entry').evaluateAll((els) =>
       els.map((el) => el.getAttribute('data-name'))
     );
     expect(names).toEqual(['large.txt', 'medium.txt', 'small.txt']);
 
     // 再次点击“大小”表头 -> asc（小文件在前）
-    await page.locator('#sftp-sort-size').click();
+    await page.locator('[data-sftp-sort-size]').click();
     names = await page.locator('.sftp-entry').evaluateAll((els) =>
       els.map((el) => el.getAttribute('data-name'))
     );
     expect(names).toEqual(['small.txt', 'medium.txt', 'large.txt']);
 
     // 点击“修改时间”表头 -> 默认 desc（最新在前：3000 -> 2000 -> 1000）
-    await page.locator('#sftp-sort-mtime').click();
+    await page.locator('[data-sftp-sort-mtime]').click();
     names = await page.locator('.sftp-entry').evaluateAll((els) =>
       els.map((el) => el.getAttribute('data-name'))
     );
@@ -97,7 +97,7 @@ test.describe('SFTP 路径导航与排序 E2E', () => {
     const entries = [makeEntry('test.txt', 50, 1000)];
     await mountPanel(page, '/home', entries);
 
-    await page.click('#sftp-new-file-btn');
+    await page.click('[data-sftp-new-file-btn]');
     // 应当弹出输入框对话框
     const dialog = page.locator('dialog.app-dialog');
     await expect(dialog).toBeVisible();

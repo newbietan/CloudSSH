@@ -269,6 +269,7 @@ export class ServerList {
     document.getElementById('server-grid')?.replaceChildren();
     document.getElementById('server-list-notice')?.classList.add('hidden');
     this.credentialManager.dispose();
+    this.shareManager.dispose();
     this.rdp?.dispose();
     this.rdpConnector?.dispose();
     this.hideModal();
@@ -341,25 +342,26 @@ export class ServerList {
   // ==================== 事件绑定 ====================
 
   private bindEvents(): void {
+    const events = { signal: this.modalEvents.signal };
     this.resetKeyPicker = bindPrivateKeyFile(document.getElementById('server-key-picker')!,
       document.querySelector<HTMLTextAreaElement>('#server-private-key')!, 'server-private-key-file', this.modalEvents.signal);
     // 退出登录
-    document.getElementById('logout-btn')?.addEventListener('click', () => this.logout());
+    document.getElementById('logout-btn')?.addEventListener('click', () => this.logout(), events);
 
     // 凭据库按钮
     document
       .getElementById('credentials-btn')
       ?.addEventListener('click', () => {
         void this.credentialManager.open();
-      }, { signal: this.modalEvents.signal });
+      }, events);
 
     // 添加服务器按钮
     document
       .getElementById('add-server-btn')
-      ?.addEventListener('click', () => this.showModal('add'));
+      ?.addEventListener('click', () => this.showModal('add'), events);
     document
       .getElementById('empty-add-btn')
-      ?.addEventListener('click', () => this.showModal('add'));
+      ?.addEventListener('click', () => this.showModal('add'), events);
 
     const searchInput = document.getElementById('server-search') as HTMLInputElement | null;
     const clearSearchButton = document.getElementById('server-search-clear');
@@ -367,7 +369,7 @@ export class ServerList {
       this.searchQuery = searchInput.value;
       this.currentPage = 1;
       this.renderServerGrid();
-    });
+    }, events);
     clearSearchButton?.addEventListener('click', () => {
       this.searchQuery = '';
       this.currentPage = 1;
@@ -376,7 +378,7 @@ export class ServerList {
         searchInput.focus();
       }
       this.renderServerGrid();
-    });
+    }, events);
 
     (document.getElementById('server-tag-filter') as HTMLSelectElement | null)?.addEventListener(
       'change',
@@ -384,7 +386,8 @@ export class ServerList {
         this.selectedTag = (event.target as HTMLSelectElement).value;
         this.currentPage = 1;
         this.renderServerGrid();
-      }
+      },
+      events
     );
     const sortSelect = document.getElementById('server-sort') as HTMLSelectElement | null;
     if (sortSelect) {
@@ -401,56 +404,56 @@ export class ServerList {
           this.currentPage = 1;
           this.renderServerGrid();
         }
-      });
+      }, events);
     }
     document.getElementById('server-page-prev')?.addEventListener('click', () => {
       this.currentPage--;
       this.renderServerGrid();
-    });
+    }, events);
     document.getElementById('server-page-next')?.addEventListener('click', () => {
       this.currentPage++;
       this.renderServerGrid();
-    });
+    }, events);
 
     document.getElementById('server-list-retry')?.addEventListener('click', () => {
       if (this.listAccessDenied) { location.reload(); return; }
       for (const kind of ['ssh', 'rdp'] as const) {
         if (this.listState[kind].failed && !this.listState[kind].pending) void this.fetchList(kind);
       }
-    }, { signal: this.modalEvents.signal });
+    }, events);
 
     // Modal 关闭
-    document.getElementById('modal-close-btn')?.addEventListener('click', () => this.hideModal());
-    document.getElementById('modal-backdrop')?.addEventListener('click', () => this.hideModal());
+    document.getElementById('modal-close-btn')?.addEventListener('click', () => this.hideModal(), events);
+    document.getElementById('modal-backdrop')?.addEventListener('click', () => this.hideModal(), events);
     document.getElementById('server-modal')?.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         this.hideModal();
       }
-    });
+    }, events);
 
     // Modal 提交与当前表单状态。RDP 字段由 RdpManager 同步。
     const form = document.getElementById('server-form');
     for (const event of ['input', 'change']) form?.addEventListener(event, () => {
       if (this.modalKind === 'ssh') this.syncModalSubmit();
-    }, { signal: this.modalEvents.signal });
+    }, events);
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
       if (this.disposed) return;
       if (this.modalKind === 'rdp') void this.saveRdp();
       else void this.handleSubmit();
-    }, { signal: this.modalEvents.signal });
+    }, events);
     for (const [id, kind] of [['server-kind-linux', 'ssh'], ['server-kind-windows', 'rdp']] as const) {
       const button = document.getElementById(id);
-      if (button) button.onclick = () => {
+      button?.addEventListener('click', () => {
         const submit = document.querySelector<HTMLButtonElement>('#server-submit-btn');
         if (this.rdp && !submit?.disabled && !this.disposed) this.setModalKind(kind);
-      };
+      }, events);
     }
 
     document.getElementById('server-empty-password')?.addEventListener('change', () => {
       this.setModalAuthMode(this.modalAuthMode);
-    });
+    }, events);
 
     // Modal 凭据来源选择与快捷管理
     document.getElementById('server-credential-source')?.addEventListener(
@@ -463,7 +466,7 @@ export class ServerList {
         this.syncCredentialSourceUI();
         this.syncModalSubmit();
       },
-      { signal: this.modalEvents.signal }
+      events
     );
     document.getElementById('server-credential-manage-btn')?.addEventListener(
       'click',
@@ -474,38 +477,38 @@ export class ServerList {
           hasAnyOfKind ? undefined : { createKind: currentKind, closeAfterCreate: true }
         );
       },
-      { signal: this.modalEvents.signal }
+      events
     );
 
     // Modal 认证方式切换
     document
       .getElementById('modal-auth-tab-password')
-      ?.addEventListener('click', () => this.setModalAuthMode('password'));
+      ?.addEventListener('click', () => this.setModalAuthMode('password'), events);
     document
       .getElementById('modal-auth-tab-key')
-      ?.addEventListener('click', () => this.setModalAuthMode('key'));
+      ?.addEventListener('click', () => this.setModalAuthMode('key'), events);
     document
       .getElementById('modal-auth-tab-cf-ca')
-      ?.addEventListener('click', () => this.setModalAuthMode('cf_ca'));
+      ?.addEventListener('click', () => this.setModalAuthMode('cf_ca'), events);
     document
       .getElementById('modal-auth-tab-none')
-      ?.addEventListener('click', () => this.setModalAuthMode('none'));
+      ?.addEventListener('click', () => this.setModalAuthMode('none'), events);
     document
       .getElementById('modal-transport-tab-direct')
-      ?.addEventListener('click', () => this.setModalTransportMode('direct'));
+      ?.addEventListener('click', () => this.setModalTransportMode('direct'), events);
     document
       .getElementById('modal-transport-tab-tunnel')
-      ?.addEventListener('click', () => this.setModalTransportMode('cf_tunnel'));
+      ?.addEventListener('click', () => this.setModalTransportMode('cf_tunnel'), events);
     document
       .getElementById('server-jump-host')
-      ?.addEventListener('change', () => this.updateRegionControls());
+      ?.addEventListener('change', () => this.updateRegionControls(), events);
     document.getElementById('server-cf-access-toggle')?.addEventListener('click', () => {
       const fields = document.getElementById('server-cf-access-fields');
       this.setCfAccessFieldsOpen(fields?.classList.contains('hidden') ?? true);
-    });
+    }, events);
     document
       .getElementById('server-cf-clear-secret-btn')
-      ?.addEventListener('click', () => this.handleClearCfSecret());
+      ?.addEventListener('click', () => this.handleClearCfSecret(), events);
     document.getElementById('server-cf-client-secret')?.addEventListener('input', () => {
       this.clearCfAccessClientSecret = false;
       const statusEl = document.getElementById('server-cf-secret-status');
@@ -513,7 +516,7 @@ export class ServerList {
         statusEl.textContent = '';
         statusEl.classList.add('hidden');
       }
-    });
+    }, events);
   }
 
   // ==================== 数据获取 ====================
@@ -624,12 +627,10 @@ export class ServerList {
     tagFilterWrapper?.classList.toggle('hidden', allTags.length === 0);
     if (tagFilter) {
       if (this.selectedTag && !allTags.includes(this.selectedTag)) this.selectedTag = '';
-      tagFilter.innerHTML = [
-        `<option value="">${t('server.allTags')}</option>`,
-        ...allTags.map(
-          (tag) => `<option value="${this.escapeHtml(tag)}">${this.escapeHtml(tag)}</option>`
-        ),
-      ].join('');
+      tagFilter.replaceChildren(
+        new Option(t('server.allTags'), ''),
+        ...allTags.map((tag) => new Option(tag, tag))
+      );
       tagFilter.value = this.selectedTag;
     }
 
@@ -1347,8 +1348,11 @@ export class ServerList {
   hideModal(): void {
     this.modalGeneration++;
     this.resetKeyPicker?.();
-    const key = document.querySelector<HTMLTextAreaElement>('#server-private-key');
-    if (key) key.value = '';
+    for (const input of document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      '#server-private-key, #server-password, #server-cf-client-secret'
+    )) {
+      input.value = '';
+    }
     this.rdpSaving = this.sshSaving = false;
     this.savedSshForm = null;
     this.rdp?.reset();
@@ -2048,15 +2052,14 @@ export class ServerList {
   // ==================== 工具函数 ====================
 
   private escapeHtml(text: string): string {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    return this.escapeAttr(text);
   }
 
   private escapeAttr(text: string): string {
     return text
       .replace(/&/g, '&amp;')
       .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
   }

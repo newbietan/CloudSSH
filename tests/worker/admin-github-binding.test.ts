@@ -5,6 +5,7 @@ import type { Env } from '../../src/types';
 import { ADMIN_BINDING_KEY, ADMIN_BINDING_PATH } from '../../src/worker/admin-binding-state';
 import worker from '../../src/worker/index';
 import { UserDBDO } from '../../src/worker/user-db';
+import { provisionFixtureUser } from './fixtures/provision-user-db';
 
 const origin = 'https://example.test';
 const route = '/api/auth/admin/github';
@@ -67,10 +68,9 @@ function fixture() {
       ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
     ...(body ? { body: JSON.stringify(body) } : {}) }), env);
   }
-  function seed(id: number, label: string) {
-    const { db } = get(String(id));
-    const owner = db.prepare('SELECT id FROM users WHERE github_id=?').get(id)?.id ??
-      db.prepare('INSERT INTO users(github_id,username) VALUES(?,?)').run(id, `owner-${id}`).lastInsertRowid;
+  async function seed(id: number, label: string) {
+    const { db, object } = get(String(id));
+    const owner = await provisionFixtureUser(object, id, `owner-${id}`);
     db.prepare(`INSERT INTO servers(id,user_id,name,host,port,username,credential,auth_method)
       VALUES(1,?,?,'example.org',22,'example','','none')`).run(owner, label);
     db.prepare('INSERT INTO command_snippets(user_id,name,command) VALUES(?,?,?)').run(owner, label, 'true');
@@ -102,7 +102,7 @@ describe('administrator GitHub account binding on the real Worker and SQLite Use
     try {
       const local = await f.password();
       expect(await local.json()).toMatchObject({ github_id: -1 });
-      f.seed(-1, 'local-only'); f.seed(42, 'GitHub-only');
+      await f.seed(-1, 'local-only'); await f.seed(42, 'GitHub-only');
       const old = f.session(local);
       expect((await f.call('/api/auth/github')).status).toBe(501);
       expect((await f.call(`${route}/start`, 'POST', old, { key: credential('wrong-password').key })).status).toBe(401);
@@ -157,7 +157,7 @@ describe('administrator GitHub account binding on the real Worker and SQLite Use
     const f = fixture();
     try {
       const old = f.session(await f.password());
-      f.seed(42, 'original-alpha'); f.seed(77, 'original-beta');
+      await f.seed(42, 'original-alpha'); await f.seed(77, 'original-beta');
       expect((await f.confirm((await f.authorize(old, 42)).browser, 42, 'replace')).status).toBe(200);
       const alpha = f.session(await f.password());
       const before = (await f.readBinding()).binding;
@@ -184,7 +184,7 @@ describe('administrator GitHub account binding on the real Worker and SQLite Use
     try {
       const local = f.session(await f.password());
       const other = f.session(await f.password());
-      f.seed(-1, 'local-example'); f.seed(42, 'keep-target');
+      await f.seed(-1, 'local-example'); await f.seed(42, 'keep-target');
       const pending = await f.authorize(local, 42);
       const misplaced = pending.browser.replace(local, other);
       expect((await f.confirm(misplaced, 42, 'replace')).status).toBe(409);

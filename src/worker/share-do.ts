@@ -1,4 +1,5 @@
 import type { Env, SSHConnectionConfig } from '../types';
+import { isConnectTokenRouteAllowed, isSshIdentityAllowed, type AuthMode } from './auth';
 
 const MAX_AUDIT_BYTES = 5 * 1024 * 1024;
 const MAX_AUDIT_EVENTS = 5000;
@@ -35,7 +36,7 @@ interface ShareStateRow {
   audit_retention_days: number | null;
 }
 
-interface ShareAdminScope { adminOwner?: string; adminRevision?: string }
+interface ShareAdminScope { authMode: AuthMode; adminOwner?: string; adminRevision?: string }
 function allowsShareAdminScope(row: ShareStateRow, scope: ShareAdminScope): boolean {
   if (scope.adminOwner === undefined && scope.adminRevision === undefined) return true;
   return scope.adminOwner === row.owner_github_id && /^[a-f0-9]{32}$/.test(scope.adminRevision ?? '');
@@ -154,24 +155,24 @@ export class SSHShareDO {
     try {
       const url = new URL(request.url);
       if (url.pathname === '/internal/init' && request.method === 'POST') {
-        return this.initialize(await request.json<ShareInitBody>());
+        return await this.initialize(await request.json<ShareInitBody>());
       }
       if (url.pathname === '/internal/claim' && request.method === 'POST') {
-        return this.claim(await request.json<{ token?: string; devicePubKey?: string } & ShareAdminScope>());
+        return await this.claim(await request.json<{ token?: string; devicePubKey?: string } & ShareAdminScope>());
       }
       if (url.pathname === '/internal/connect/consume' && request.method === 'POST') {
-        return this.consumeConnection(
+        return await this.consumeConnection(
           await request.json<{ ticket?: string; sessionName?: string } & ShareAdminScope>()
         );
       }
       if (url.pathname === '/internal/audit/event' && request.method === 'POST') {
-        return this.appendAuditEvent(await request.json<Record<string, unknown>>());
+        return await this.appendAuditEvent(await request.json<Record<string, unknown>>());
       }
       if (url.pathname === '/internal/revoke' && request.method === 'POST') {
-        return this.revoke('revoked');
+        return await this.revoke('revoked');
       }
       if (url.pathname === '/internal/session/closed' && request.method === 'POST') {
-        return this.closeSession(await request.json<{ normal?: boolean }>());
+        return await this.closeSession(await request.json<{ normal?: boolean }>());
       }
       if (url.pathname === '/internal/owner-view' && request.method === 'GET') {
         const ownerUserId = Number(url.searchParams.get('owner_user_id'));
@@ -180,7 +181,7 @@ export class SSHShareDO {
         return this.ownerView(ownerUserId, after, limit);
       }
       if (url.pathname === '/internal/audit/purge' && request.method === 'POST') {
-        return this.purgeAudit(await request.json<{ ownerUserId?: number }>());
+        return await this.purgeAudit(await request.json<{ ownerUserId?: number }>());
       }
       return new Response('Not Found', { status: 404 });
     } catch (error) {
@@ -216,7 +217,7 @@ export class SSHShareDO {
       await this.revoke('closed');
       return;
     }
-    await this.scheduleNextAlarm(share);
+    await this.scheduleNextAlarm();
   }
 
   private async initialize(body: ShareInitBody): Promise<Response> {
@@ -271,7 +272,7 @@ export class SSHShareDO {
 
   private async claim(body: { token?: string; devicePubKey?: string } & ShareAdminScope): Promise<Response> {
     const share = this.getShare();
-    if (!share || typeof body.token !== 'string' || !allowsShareAdminScope(share, body)) return jsonError('Invalid share link', 404);
+    if (!share || typeof body.token !== 'string' || !this.allowsShareOwner(share, body)) return jsonError('Invalid share link', 404);
     if ((await sha256Base64Url(body.token)) !== share.token_hash)
       return jsonError('Invalid share link', 404);
     // 设备绑定公钥（可选）：格式为 SPKI DER 的 base64url 编码，仅接受合理的长度范围。
@@ -306,7 +307,7 @@ export class SSHShareDO {
     }
     await this.appendAudit('share.claimed', { serverName: share.server_name }, now);
     await this.syncOwnerMetadata(updated, 'claimed', { claimedAt: now });
-    await this.scheduleNextAlarm(updated);
+    await this.scheduleNextAlarm();
     return Response.json({
       ticket,
       serverName: share.server_name,
@@ -319,7 +320,7 @@ export class SSHShareDO {
     sessionName?: string;
   } & ShareAdminScope): Promise<Response> {
     const share = this.getShare();
-    if (!share || typeof body.ticket !== 'string' || typeof body.sessionName !== 'string' || !allowsShareAdminScope(share, body)) {
+    if (!share || typeof body.ticket !== 'string' || typeof body.sessionName !== 'string' || !this.allowsShareOwner(share, body)) {
       return jsonError('Invalid connection ticket', 400);
     }
     const now = Date.now();
@@ -382,7 +383,7 @@ export class SSHShareDO {
       }
       await this.appendAudit('session.connecting', {}, now);
       await this.syncOwnerMetadata(active, 'active', { activeAt: now });
-      await this.scheduleNextAlarm(active);
+      await this.scheduleNextAlarm();
       // A revocation/expiry can run while any cross-DO await above is pending.
       const current = this.getShare();
       if (!current || current.status !== 'active' || current.session_name !== body.sessionName) {
@@ -618,7 +619,7 @@ export class SSHShareDO {
         const due = Date.now() + retentionDays * MS_PER_DAY;
         this.db.exec('UPDATE share_state SET audit_purge_due = ?', due);
         try {
-          await this.state.storage.setAlarm(due);
+          await this.scheduleNextAlarm();
           share.audit_purge_due = due;
         } catch (error) {
           // 排期失败必须回滚：否则库里留下“有排期但无闹钟”的幽灵状态，自动清理将永不触发
@@ -674,10 +675,20 @@ export class SSHShareDO {
       .catch(() => null);
   }
 
-  private async scheduleNextAlarm(share: ShareStateRow): Promise<void> {
-    const candidates = [share.expires_at, share.session_expires_at].filter(
-      (value): value is number => typeof value === 'number' && value > Date.now()
-    );
-    if (candidates.length > 0) await this.state.storage.setAlarm(Math.min(...candidates));
+  private allowsShareOwner(share: ShareStateRow, scope: ShareAdminScope): boolean {
+    const { authMode } = scope;
+    return (authMode === 'password' || authMode === 'github' || authMode === 'cf_access') &&
+      isConnectTokenRouteAllowed(authMode, share.owner_github_id) &&
+      (authMode !== 'github' || isSshIdentityAllowed(this.env, share.owner_github_id)) &&
+      allowsShareAdminScope(share, scope);
+  }
+
+  private async scheduleNextAlarm(): Promise<void> {
+    // A claim or consume can yield to a revoke while notifying the owner's DO.
+    const share = this.getShare();
+    if (!share) return;
+    const next = TERMINAL_SHARE_STATUSES.has(share.status) ? share.audit_purge_due
+      : share.status === 'unused' ? share.expires_at : share.session_expires_at;
+    if (next !== null) await this.state.storage.setAlarm(Math.max(Date.now(), next));
   }
 }

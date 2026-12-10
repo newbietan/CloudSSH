@@ -129,7 +129,7 @@ test('SFTP only overwrites an existing file after explicit confirmation', async 
           frame.type === 'sftp_upload_start' && frame.path === '/home/deploy/cancelled.yml'
       ),
       binaryChunks: [...testState.binaryChunks],
-      status: document.querySelector('#sftp-status-text')?.textContent,
+      status: document.querySelector('[data-sftp-status-text]')?.textContent,
     };
     testState.panel.dispose();
     return output;

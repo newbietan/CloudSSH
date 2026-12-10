@@ -139,7 +139,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     expect(messages(context)).toContainEqual(expect.objectContaining({
       type: 'host_key_changed', canRetryWithRsa: false, expectedKeyType: 'ssh-rsa',
     }));
-    expect(context.internal.derivedKeys).toBeNull();
+    expect(context.internal.pendingReceiveKeys).toBeNull();
     expect(context.ws.close).toHaveBeenCalledWith(1000);
   });
 
@@ -147,7 +147,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     const context = createSession();
     const cert = await acceptCertificate(context);
     expect(context.internal.negotiatedHostKeyAlgorithm).toBe(CERT);
-    expect(context.internal.derivedKeys).not.toBeNull();
+    expect(context.internal.pendingReceiveKeys).not.toBeNull();
     expect(context.internal.hostKeyFingerprint).toBe(await fingerprintHostKey(cert.host.blob));
     expect(messages(context)).toContainEqual(expect.objectContaining({
       type: 'host_key_verified', host: 'ssh.example.com', port: 2222, keyType: CERT,
@@ -176,7 +176,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     const context = createSession();
     await start(context, serverOffer([`${algorithm}-cert-v01@openssh.com`]));
     await context.internal.handleKEXPacket(31, await reply(context, cert.blob, host));
-    expect(context.internal.derivedKeys).not.toBeNull();
+    expect(context.internal.pendingReceiveKeys).not.toBeNull();
     expect(context.internal.hostKeyFingerprint).toBe(await fingerprintHostKey(host.blob));
     expect(context.ws.close).not.toHaveBeenCalled();
   });
@@ -213,7 +213,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     expect(context.ws.close).toHaveBeenCalledWith(1000);
     expect(messages(context)).toContainEqual(expect.objectContaining({ event: 'host_key_invalid' }));
     expect(messages(context).some((message) => message.type === 'host_key_verified')).toBe(false);
-    expect(context.internal.derivedKeys).toBeNull();
+    expect(context.internal.pendingReceiveKeys).toBeNull();
   });
 
   it.each(['first seen', 'known fingerprint', 'verifier failure', 'rekey'])('rejects an unverified raw host key before trust or NEWKEYS: %s', async (stage) => {
@@ -237,7 +237,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     expect(context.socket.close).toHaveBeenCalledOnce();
     expect(messages(context)).toContainEqual(expect.objectContaining({ event: 'host_key_invalid' }));
     expect(messages(context).some(m => m.type === 'host_key_verified' || m.type === 'host_key_changed' || m.event === 'host_key_accepted')).toBe(false);
-    if (stage !== 'rekey') expect(context.internal.derivedKeys).toBeNull();
+    if (stage !== 'rekey') expect(context.internal.pendingReceiveKeys).toBeNull();
   });
 
   it('rejects both invalid certificate signatures and invalid KEX signatures', async () => {
@@ -251,7 +251,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
       expect(context.ws.close).toHaveBeenCalledWith(1000);
       expect(context.socket.close).toHaveBeenCalledOnce();
       expect(messages(context).some((message) => message.type === 'host_key_verified')).toBe(false);
-      expect(context.internal.derivedKeys).toBeNull();
+      expect(context.internal.pendingReceiveKeys).toBeNull();
     }
   });
 
@@ -291,7 +291,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
       await acceptCertificate(context);
       expect(messages(context).some((message) => message.type === 'host_key_changed')).toBe(false);
       expect(messages(context).some((message) => message.type === 'host_key_verified' || message.type === 'host_key_type_learned')).toBe(false);
-      expect(context.internal.derivedKeys !== null).toBe(matches);
+      expect(context.internal.pendingReceiveKeys !== null).toBe(matches);
       expect(context.ws.close.mock.calls.length > 0).toBe(!matches);
     }
   });
@@ -366,6 +366,6 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     });
     await context.internal.handleKEXPacket(31, packet);
     expect(messages(context).some((item) => item.type === 'host_key_verified')).toBe(false);
-    expect(context.internal.derivedKeys).toBeNull();
+    expect(context.internal.pendingReceiveKeys).toBeNull();
   });
 });

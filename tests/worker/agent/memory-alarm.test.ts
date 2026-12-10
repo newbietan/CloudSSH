@@ -1,11 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UserDBDO } from '../../../src/worker/user-db';
+import { provisionFixtureUser } from '../fixtures/provision-user-db';
 import { responseObject } from './responses-fixtures';
 
 vi.mock('../../../src/worker/agent/ssrf', () => ({ validateBaseUrlWithDNS: async () => ({ valid: true }) }));
 const now = 1_800_000_000_000;
-function setup() {
+async function setup() {
   const db = new DatabaseSync(':memory:');
   const sql = { exec(query: string, ...params: (string | number | null)[]) {
     if (/CREATE TABLE|DROP TABLE/.test(query)) { db.exec(query); return { toArray: () => [] }; }
@@ -24,16 +25,17 @@ function setup() {
     return instance;
   };
   const instance = create();
-  db.exec(`INSERT INTO users(id, github_id, username) VALUES(10,123,'owner');
+  await provisionFixtureUser(instance, 123, 'owner');
+  db.exec(`UPDATE users SET id = 10 WHERE github_id = 123;
     INSERT INTO servers(id,user_id,name,host,username,credential) VALUES(1,10,'server','example.com','root','fixture');`);
   const post = (owner: UserDBDO, route: string, body: unknown, method = 'POST') => owner.fetch(new Request('http://internal/internal/' + route,
     { method, body: JSON.stringify({ user_id: 10, ...body as object }) }));
   const configure = (key: string) => post(instance, 'ai-config', { base_url: 'https://llm.example.com', model: 'test', api_key: key }, 'PUT');
   return { db, instance, create, post, configure };
 }
-let f: ReturnType<typeof setup>;
+let f: Awaited<ReturnType<typeof setup>>;
 beforeEach(async () => {
-  vi.useFakeTimers(); vi.setSystemTime(now); f = setup();
+  vi.useFakeTimers(); vi.setSystemTime(now); f = await setup();
   await f.configure('ORIGINAL_KEY');
   const queued = await f.post(f.instance, 'servers/1/agent-memory', { task: { taskId: 'task-1', goal: '部署服务',
     conversation: '用户给过已有密钥，读取配置后完成部署', locale: 'zh-CN', timezone: 'UTC' } });

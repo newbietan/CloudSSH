@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { validateBaseUrlWithDNS } from '../../src/worker/agent/ssrf';
-import { checkHostResolved, clearDnsCache, isBlockedIP } from '../../src/worker/dns-check';
+import { checkHostResolved, clearDnsCache, isBlockedIP, isReservedHostname, normalizeNetworkHostname } from '../../src/worker/dns-check';
 
 // =====================================================================
 // dns-check.test.ts
@@ -261,5 +261,35 @@ describe('validateBaseUrlWithDNS — string check + DNS check', () => {
     expect(r.valid).toBe(false);
     expect(r.reason).toContain('协议');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects malformed dot/loopback hostnames, fullwidth literals, CGNAT, and truncated TC responses fail-closed', async () => {
+    expect(normalizeNetworkHostname('evil.com..')).toBeNull();
+    expect(normalizeNetworkHostname('.localhost')).toBeNull();
+    expect(normalizeNetworkHostname('evil.com。')).toBeNull();
+    expect(normalizeNetworkHostname('foo..bar.com')).toBeNull();
+    expect(isReservedHostname('ip6-localhost')).toBe(true);
+    expect(isReservedHostname('ip6-loopback')).toBe(true);
+    expect(isReservedHostname('broadcasthost')).toBe(true);
+
+    for (const host of ['evil.com..', '.localhost', 'ip6-localhost', 'ip6-loopback', 'broadcasthost', '１２７.０.０.１', '100.64.0.1']) {
+      expect((await checkHostResolved(host)).blocked, host).toBe(true);
+    }
+
+    // TC: true with a blocked partial answer catches the blocked IP.
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ Status: 0, TC: true, Answer: [{ type: 1, data: '127.0.0.1' }] })))
+      .mockResolvedValueOnce(dohResponse([]));
+    const partialBlocked = await checkHostResolved('truncated-blocked.example.com');
+    expect(partialBlocked.blocked).toBe(true);
+    expect(partialBlocked.reason).toContain('127.0.0.1');
+
+    // TC: true with empty Answer still fails closed instead of falling through Promise.allSettled.
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ Status: 0, TC: true, Answer: [] })))
+      .mockResolvedValueOnce(dohResponse([]));
+    const emptyTruncated = await checkHostResolved('truncated-empty.example.com');
+    expect(emptyTruncated.blocked).toBe(true);
+    expect(emptyTruncated.reason).toContain('截断');
   });
 });

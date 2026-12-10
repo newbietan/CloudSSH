@@ -175,4 +175,16 @@ describe('SFTP v3 bounded decoding', () => {
     }
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('无损编码 32 位以上 uint64 写入偏移，不发生 4 GiB 截断回绕', () => {
+    const packets: Uint8Array[] = [];
+    const client = new SFTPClient();
+    client.setSendCallback((pkt) => packets.push(pkt));
+    void client.writeFile(Uint8Array.of(1), 5 * 1024 ** 3 + 123, Uint8Array.of(0x41));
+    expect(packets).toHaveLength(1);
+    // Packet format: uint32 len | uint8 SSH_FXP_WRITE | uint32 id | string handle(4+1) | uint64 offset
+    const offsetView = new DataView(packets[0].buffer, packets[0].byteOffset + 14, 8);
+    const decodedOffset = Number(offsetView.getBigUint64(0, false));
+    expect(decodedOffset).toBe(5 * 1024 ** 3 + 123);
+  });
 });

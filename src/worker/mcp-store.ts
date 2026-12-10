@@ -65,6 +65,8 @@ export class McpStore {
     if (!sql.exec('PRAGMA table_info(mcp_activity)').toArray().some((row) => row.name === 'failure_reason')) {
       sql.exec('ALTER TABLE mcp_activity ADD COLUMN failure_reason TEXT');
     }
+    sql.exec('CREATE INDEX IF NOT EXISTS mcp_activity_user_time ON mcp_activity (user_id, started_at DESC)');
+    sql.exec('CREATE INDEX IF NOT EXISTS mcp_activity_time ON mcp_activity (started_at)');
     // Older versions filtered deleted servers on read, but never removed the stored references.
     this.pruneMissingServers();
   }
@@ -103,13 +105,15 @@ export class McpStore {
       .toArray()[0] as unknown as ConfigRow | undefined;
   }
   private owned(grants: McpGrant[], userId: number): void {
-    for (const grant of grants)
-      if (
-        !this.sql
-          .exec('SELECT id FROM servers WHERE id = ? AND user_id = ?', grant.serverId, userId)
-          .toArray().length
-      )
-        throw new Error('server_not_found');
+    if (this.liveGrants(grants, userId).length !== grants.length) throw new Error('server_not_found');
+  }
+
+  private liveGrants(grants: McpGrant[], userId: number): McpGrant[] {
+    if (!grants.length) return [];
+    const ids = JSON.stringify(grants.map((grant) => grant.serverId));
+    const rows = this.sql.exec('SELECT id FROM servers WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))', userId, ids);
+    const owned = new Set(rows.toArray().map((row) => Number(row.id)));
+    return grants.filter((grant) => owned.has(grant.serverId));
   }
   get(userId: number, routeKey: string, _modeTag: string): McpConfigInfo {
     const row = this.row(userId);
@@ -124,12 +128,7 @@ export class McpStore {
             .length > 0,
       };
     if (row.route_key !== routeKey) throw new Error('invalid_identity');
-    const grants = (JSON.parse(row.grants) as McpGrant[]).filter(
-      (grant) =>
-        this.sql
-          .exec('SELECT id FROM servers WHERE id = ? AND user_id = ?', grant.serverId, userId)
-          .toArray().length > 0
-    );
+    const grants = this.liveGrants(JSON.parse(row.grants) as McpGrant[], userId);
     return {
       configured: true,
       id: row.id,
@@ -313,12 +312,7 @@ export class McpStore {
       .exec('SELECT * FROM mcp_configs WHERE token_hash = ?', await mcpHash(token))
       .toArray()[0] as unknown as ConfigRow | undefined;
     if (!row || row.route_key !== routeKey || row.mode_tag !== modeTag) return null;
-    const grants = (JSON.parse(row.grants) as McpGrant[]).filter(
-      (grant) =>
-        this.sql
-          .exec('SELECT id FROM servers WHERE id = ? AND user_id = ?', grant.serverId, row.user_id)
-          .toArray().length > 0
-    );
+    const grants = this.liveGrants(JSON.parse(row.grants) as McpGrant[], row.user_id);
     return {
       id: row.id,
       userId: row.user_id,

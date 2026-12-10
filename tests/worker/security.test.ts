@@ -21,6 +21,7 @@ import type { Env } from '../../src/types';
 // =====================================================================
 
 import { withUnboundAdmin } from './fixtures/unbound-admin';
+import { githubSessionCookie } from './github-session-fixture';
 
 // 动态 import worker default，避免在 mock 设置前触发模块顶层副作用
 async function loadWorker() {
@@ -44,12 +45,18 @@ function makeEnv(
   const { userDbStub, sshSessionStub, sshShareStub, ...rest } = overrides;
   const defaultStub = makeDOStub(() => new Response('{"error":"not mocked"}', { status: 500 }));
   return {
-    SSH_SESSION: { idFromName: () => 'do-ssh', get: () => sshSessionStub ?? defaultStub } as any,
-    USER_DB: { idFromName: () => 'do-userdb', get: () => userDbStub ?? defaultStub } as any,
+    SSH_SESSION: { idFromName: vi.fn(() => 'do-ssh'), get: () => sshSessionStub ?? defaultStub } as any,
+    USER_DB: { idFromName: vi.fn(() => 'do-userdb'), get: () => userDbStub ?? defaultStub } as any,
     SSH_SHARE: { idFromName: () => 'do-share', get: () => sshShareStub ?? defaultStub } as any,
     ...rest,
   } as Env;
 }
+
+const githubBindings = { GITHUB_CLIENT_ID: 'client', GITHUB_CLIENT_SECRET: 'secret' };
+const githubSession = (id: number) => githubSessionCookie(id, githubBindings.GITHUB_CLIENT_SECRET).slice('session='.length);
+const sftpSession = 'session:1700000000000:571672ea-d71b-4b5f-a984-df361f49270a';
+const sftpToken = '685a28c7-3513-4e83-9f83-9c374e15c42c';
+const sftpAttachPath = `/api/ssh/sftp?session=${sftpSession}&token=${sftpToken}`;
 
 function makeRequest(
   path: string,
@@ -101,9 +108,9 @@ describe('Cookie API 写请求的同源边界', () => {
     const response = await worker.fetch(makeRequest(path, {
       method,
       headers: { Origin: 'https://other.cloudssh.test', 'Content-Type': 'text/plain' },
-      cookies: { session: '42:valid-session' },
+      cookies: { session: githubSession(42) },
       body: { name: 'server', host: 'ssh.example.com', port: 22, username: 'alice', auth_method: 'none' },
-    }), makeEnv({ userDbStub }));
+    }), makeEnv({ ...githubBindings, userDbStub }));
     expect(response.status).toBe(403);
     expect(userDbStub.fetch).not.toHaveBeenCalled();
   });
@@ -113,10 +120,65 @@ describe('Cookie API 写请求的同源边界', () => {
     const userDbStub = makeDOStub(() => Response.json({ id: 1, github_id: 42 }));
     const response = await worker.fetch(makeRequest('/api/servers', {
       method: 'POST', headers: origin ? { Origin: origin } : {},
-      cookies: { session: '42:valid-session' }, body: { name: 'server' },
-    }), makeEnv({ userDbStub }));
+      cookies: { session: githubSession(42) }, body: { name: 'server' },
+    }), makeEnv({ ...githubBindings, userDbStub }));
     expect(response.status).toBe(200);
     expect(userDbStub.fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Session 路由验证', () => {
+  it.each([
+    ['匿名模式忽略会话', {}, githubSession(42)],
+    ['GitHub 模式拒绝其他部署签发的会话', githubBindings, githubSessionCookie(42, 'other').slice('session='.length)],
+    ['开放 GitHub 模式要求签名', githubBindings, `42:${'ab'.repeat(32)}`],
+  ] as const)('%s，且登出清除本地 Cookie', async (_scenario, bindings, token) => {
+    const worker = await loadWorker();
+    const env = makeEnv(bindings);
+    const cookies = { session: token };
+
+    const identity = await worker.fetch(makeRequest('/api/auth/me', { cookies }), env);
+    expect(identity.status).toBe(401);
+    const logout = await worker.fetch(makeRequest('/api/auth/logout', { method: 'POST', cookies }), env);
+    expect(logout.status).toBe(200);
+    expect(logout.headers.get('Set-Cookie')).toMatch(/^session=;.*Max-Age=0/);
+    expect(env.USER_DB.idFromName).not.toHaveBeenCalled();
+  });
+
+  it('已验证会话的登出只删除该账号中的会话', async () => {
+    const worker = await loadWorker();
+    const token = githubSession(42);
+    const userDbStub = makeDOStub(async (request) => {
+      expect(new URL(request.url).pathname).toBe('/internal/session/delete');
+      expect(await request.json()).toEqual({ token });
+      return Response.json({ success: true });
+    });
+    const env = makeEnv({ ...githubBindings, userDbStub });
+
+    const logout = await worker.fetch(makeRequest('/api/auth/logout', { method: 'POST', cookies: { session: token } }), env);
+    expect(logout.status).toBe(200);
+    expect(logout.headers.get('Set-Cookie')).toMatch(/^session=;.*Max-Age=0/);
+    expect(env.USER_DB.idFromName).toHaveBeenCalledExactlyOnceWith('42');
+    expect(userDbStub.fetch).toHaveBeenCalledOnce();
+  });
+
+  it('登出后端请求失败时仍清除浏览器会话', async () => {
+    const worker = await loadWorker();
+    const userDbStub = makeDOStub(() => new Response(null, { status: 503 }));
+    const request = makeRequest('/api/auth/logout', { method: 'POST', cookies: { session: githubSession(42) } });
+    const response = await worker.fetch(request, makeEnv({ ...githubBindings, userDbStub }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get('Set-Cookie')).toMatch(/^session=;.*Max-Age=0/);
+  });
+
+  it('未初始化分片在登出返回 404 时视同已完成注销，返回 200 并清除 Cookie', async () => {
+    const worker = await loadWorker();
+    const userDbStub = makeDOStub(() => new Response(null, { status: 404 }));
+    const request = makeRequest('/api/auth/logout', { method: 'POST', cookies: { session: githubSession(42) } });
+    const response = await worker.fetch(request, makeEnv({ ...githubBindings, userDbStub }));
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ success: true });
+    expect(response.headers.get('Set-Cookie')).toMatch(/^session=;.*Max-Age=0/);
   });
 });
 
@@ -125,7 +187,7 @@ describe('内部 SSH 头部只能由 Worker 权威注入', () => {
     '/api/ssh',
     '/api/ssh?token=123:ticket',
     '/api/ssh?session=session-1&resume_token=resume',
-    '/api/ssh/sftp?session=session-1&token=attach',
+    sftpAttachPath,
   ])('清除 %s 上客户端传入的设备公钥', async path => {
     const worker = await loadWorker();
     let forwarded: Request | undefined;
@@ -234,12 +296,20 @@ describe('安全 — GitHub 用户白名单', () => {
   }
 
   function makeOAuthUserDbStub(githubId: number) {
+    let issuedToken: string | undefined;
     return makeDOStub(async (request) => {
       if (request.url.includes('/internal/oauth-user')) {
         return Response.json({ id: 12, github_id: githubId, username: 'alice', avatar_url: '' });
       }
       if (request.url.includes('/internal/session/create')) {
-        return Response.json({ token: `${githubId}:session-token` });
+        const { token } = await request.json() as { token: string };
+        issuedToken = token;
+        return Response.json({ token });
+      }
+      if (request.url.includes('/internal/session/verify')) {
+        const { token } = await request.json() as { token: string };
+        if (token !== issuedToken) return Response.json({ error: 'Invalid session' }, { status: 401 });
+        return Response.json({ id: 12, github_id: githubId, username: 'alice', avatar_url: '' });
       }
       return Response.json({ error: 'not mocked' }, { status: 500 });
     });
@@ -267,8 +337,12 @@ describe('安全 — GitHub 用户白名单', () => {
     );
 
     expect(res.status).toBe(302);
-    expect(res.headers.get('set-cookie')).toContain('session=42:session-token');
+    const cookie = res.headers.get('set-cookie')?.split(';', 1)[0];
+    expect(cookie).toMatch(/^session=42:[a-f0-9]{128}$/);
     expect(userDbStub.fetch).toHaveBeenCalledTimes(2);
+    const me = await worker.fetch(makeRequest('/api/auth/me', { headers: { Cookie: cookie! } }), env);
+    expect(me.status).toBe(200);
+    expect(await me.json()).toMatchObject({ github_id: 42 });
   });
 
   it('GitHub ID 不在白名单中时拒绝登录且不写入用户数据', async () => {
@@ -332,12 +406,13 @@ describe('安全 — GitHub 用户白名单', () => {
     );
     const makeSessionRequest = () =>
       makeRequest('/api/auth/me', {
-        cookies: { session: '42:existing-session' },
+        cookies: { session: githubSession(42) },
       });
 
     const allowed = await worker.fetch(
       makeSessionRequest(),
       makeEnv({
+        ...githubBindings,
         GITHUB_ALLOWED_USER_IDS: '42',
         userDbStub,
       })
@@ -347,6 +422,7 @@ describe('安全 — GitHub 用户白名单', () => {
     const denied = await worker.fetch(
       makeSessionRequest(),
       makeEnv({
+        ...githubBindings,
         GITHUB_ALLOWED_USER_IDS: '7',
         userDbStub,
       })
@@ -402,6 +478,7 @@ describe('安全 — 强制登录模式', () => {
     );
     const sshSessionStub = makeDOStub(() => new Response('forwarded'));
     const env = makeEnv({
+      ...githubBindings,
       REQUIRE_AUTH: 'true',
       GITHUB_ALLOWED_USER_IDS: '42',
       userDbStub,
@@ -409,7 +486,7 @@ describe('安全 — 强制登录模式', () => {
     });
     const req = makeRequest('/api/ssh', {
       headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
-      cookies: { session: '42:session-token' },
+      cookies: { session: githubSession(42) },
     });
 
     const res = await worker.fetch(req, env);
@@ -443,6 +520,7 @@ describe('安全 — 越权防护（IDOR）', () => {
     // 用户真实 id=1，攻击者在 body 里塞 user_id=999 想把服务器存到别人名下
     let capturedBody: any;
     const env = makeEnv({
+      ...githubBindings,
       userDbStub: makeDOStub(async (req) => {
         if (req.url.includes('/internal/session/verify')) {
           return new Response(
@@ -464,7 +542,7 @@ describe('安全 — 越权防护（IDOR）', () => {
 
     const req = makeRequest('/api/servers', {
       method: 'POST',
-      cookies: { session: '1:legit_session' },
+      cookies: { session: githubSession(1) },
       body: { name: 'evil-server', user_id: 999, host: '1.2.3.4' },
     });
 
@@ -480,6 +558,7 @@ describe('安全 — 越权防护（IDOR）', () => {
     const worker = await loadWorker();
     // 模拟 user-db.ts:357-359 的归属校验逻辑：服务器属于别人 → 返回 403
     const env = makeEnv({
+      ...githubBindings,
       userDbStub: makeDOStub(async (req) => {
         if (req.url.includes('/internal/session/verify')) {
           return new Response(
@@ -502,7 +581,7 @@ describe('安全 — 越权防护（IDOR）', () => {
 
     const req = makeRequest('/api/servers/42', {
       method: 'PUT',
-      cookies: { session: '1:legit_session' },
+      cookies: { session: githubSession(1) },
       body: { name: 'hijacked', user_id: 999 },
     });
 
@@ -519,6 +598,7 @@ describe('安全 — 自定义主题接口边界', () => {
       Response.json({ success: true })
   ): Env {
     return makeEnv({
+      ...githubBindings,
       userDbStub: makeDOStub((request) => {
         if (request.url.includes('/internal/session/verify')) {
           return Response.json({ id: 12, github_id: 987, username: 'alice', avatar_url: '' });
@@ -545,7 +625,7 @@ describe('安全 — 自定义主题接口边界', () => {
     });
     const res = await worker.fetch(
       makeRequest('/api/user/theme', {
-        cookies: { session: '987:legit_session' },
+        cookies: { session: githubSession(987) },
       }),
       env
     );
@@ -560,7 +640,7 @@ describe('安全 — 自定义主题接口边界', () => {
     const res = await worker.fetch(
       makeRequest('/api/user/theme', {
         method: 'POST',
-        cookies: { session: '987:legit_session' },
+        cookies: { session: githubSession(987) },
         body: {},
       }),
       env
@@ -576,7 +656,7 @@ describe('安全 — 自定义主题接口边界', () => {
     const res = await worker.fetch(
       makeRequest('/api/user/theme', {
         method: 'PUT',
-        cookies: { session: '987:legit_session' },
+        cookies: { session: githubSession(987) },
         body: '{"theme_data":',
       }),
       env
@@ -593,7 +673,7 @@ describe('安全 — 自定义主题接口边界', () => {
     const res = await worker.fetch(
       makeRequest('/api/user/theme', {
         method: 'PUT',
-        cookies: { session: '987:legit_session' },
+        cookies: { session: githubSession(987) },
         body: {
           theme_data: {
             ui: {
@@ -617,7 +697,7 @@ describe('安全 — 自定义主题接口边界', () => {
     const res = await worker.fetch(
       makeRequest('/api/user/theme', {
         method: 'PUT',
-        cookies: { session: '987:legit_session' },
+        cookies: { session: githubSession(987) },
         body: {
           theme_data: {
             name: 'x'.repeat(70 * 1024),
@@ -642,7 +722,7 @@ describe('安全 — 自定义主题接口边界', () => {
     const res = await worker.fetch(
       makeRequest('/api/user/theme', {
         method: 'PUT',
-        cookies: { session: '987:legit_session' },
+        cookies: { session: githubSession(987) },
         body: {
           theme_data: {
             schemaVersion: 999,
@@ -682,6 +762,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
   it('PUT /api/ai/config base_url=内网地址 → 400', async () => {
     const worker = await loadWorker();
     const env = makeEnv({
+      ...githubBindings,
       userDbStub: makeDOStub(async (req) => {
         if (req.url.includes('/internal/session/verify')) {
           return new Response(
@@ -697,7 +778,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
 
     const req = makeRequest('/api/ai/config', {
       method: 'PUT',
-      cookies: { session: '1:legit_session' },
+      cookies: { session: githubSession(1) },
       body: { base_url: 'http://192.168.1.1/v1', model: 'gpt-4' },
     });
 
@@ -715,6 +796,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
   it('POST /api/ai/models 拒绝 Provider 重定向', async () => {
     const worker = await loadWorker();
     const env = makeEnv({
+      ...githubBindings,
       userDbStub: makeDOStub((req) => {
         if (req.url.includes('/internal/session/verify')) {
           return new Response(
@@ -748,7 +830,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
 
     const req = makeRequest('/api/ai/models', {
       method: 'POST',
-      cookies: { session: '42:legit_session' },
+      cookies: { session: githubSession(42) },
       body: { base_url: 'https://api.example.com/v1', api_key: 'test-key' },
     });
     const res = await worker.fetch(req, env);
@@ -763,6 +845,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
   it('POST /api/ai/models 未传 api_key 时回退到已保存的 API 密钥', async () => {
     const worker = await loadWorker();
     const env = makeEnv({
+      ...githubBindings,
       userDbStub: makeDOStub((req) => {
         if (req.url.includes('/internal/session/verify')) {
           return new Response(
@@ -817,7 +900,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
 
     const req = makeRequest('/api/ai/models', {
       method: 'POST',
-      cookies: { session: '42:legit_session' },
+      cookies: { session: githubSession(42) },
       body: { base_url: 'https://api.example.com/v1' },
     });
     const res = await worker.fetch(req, env);
@@ -838,6 +921,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
   it('POST /api/ai/models 未传 api_key 且无已保存密钥 → 400', async () => {
     const worker = await loadWorker();
     const env = makeEnv({
+      ...githubBindings,
       userDbStub: makeDOStub((req) => {
         if (req.url.includes('/internal/session/verify')) {
           return new Response(
@@ -859,7 +943,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
 
     const req = makeRequest('/api/ai/models', {
       method: 'POST',
-      cookies: { session: '42:legit_session' },
+      cookies: { session: githubSession(42) },
       body: { base_url: 'https://api.example.com/v1' },
     });
     const res = await worker.fetch(req, env);
@@ -872,6 +956,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
   it('POST /api/ai/models 请求与已存 base_url 不一致且未传 key → 拒绝使用旧密钥并返回 400（防凭据外带）', async () => {
     const worker = await loadWorker();
     const env = makeEnv({
+      ...githubBindings,
       userDbStub: makeDOStub((req) => {
         if (req.url.includes('/internal/session/verify')) {
           return new Response(
@@ -900,7 +985,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
     // 攻击者或更换服务商的请求试图将请求定向到另一个地址，但不带 api_key
     const req = makeRequest('/api/ai/models', {
       method: 'POST',
-      cookies: { session: '42:legit_session' },
+      cookies: { session: githubSession(42) },
       body: { base_url: 'https://attacker-logger.com/v1' },
     });
     const res = await worker.fetch(req, env);
@@ -918,6 +1003,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
   it('POST /api/ai/models 跨站 Origin 访问 → 403 Forbidden（CSRF 防护）', async () => {
     const worker = await loadWorker();
     const env = makeEnv({
+      ...githubBindings,
       userDbStub: makeDOStub((req) => {
         if (req.url.includes('/internal/session/verify')) {
           return new Response(
@@ -936,7 +1022,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
       headers: {
         Origin: 'https://malicious-site.example',
       },
-      cookies: { session: '42:legit_session' },
+      cookies: { session: githubSession(42) },
       body: { base_url: 'https://api.example.com/v1', api_key: 'test-key' },
     });
     const res = await worker.fetch(req, env);
@@ -952,6 +1038,24 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
 // =====================================================================
 
 describe('安全 — cf_verified 签名伪造', () => {
+  it('Turnstile 验证保留凭证字符并给上游请求设置超时', async () => {
+    const worker = await loadWorker();
+    const token = 'opaque+response/value=';
+    const secret = 'example+secret';
+    const remoteip = '2001:db8::42';
+    fetchMock.mockResolvedValueOnce(Response.json({ success: true }));
+
+    const response = await worker.fetch(makeRequest('/api/verify', {
+      method: 'POST', body: { token }, headers: { 'CF-Connecting-IP': remoteip },
+    }), makeEnv({ TURNSTILE_SECRET: secret }));
+
+    expect(response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [, init] = fetchMock.mock.calls[0];
+    expect(Object.fromEntries(new URLSearchParams(init.body))).toEqual({ secret, response: token, remoteip });
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
   it('伪造的 cf_verified cookie（签名不匹配）→ 走 Turnstile 分支且 token 无效 → 403', async () => {
     const worker = await loadWorker();
     const env = makeEnv({
@@ -1078,7 +1182,7 @@ describe('安全 — 跨站 WebSocket 劫持（CSWSH）', () => {
   it.each([
     ['匿名 SSH', '/api/ssh'],
     ['一次性 token SSH', '/api/ssh?token=987:one-time-token'],
-    ['SFTP attach', '/api/ssh/sftp?session=session-1&token=attach-token'],
+    ['SFTP attach', sftpAttachPath],
   ])('%s 缺少 Origin → 403 Forbidden', async (_name, path) => {
     const worker = await loadWorker();
     const env = makeEnv();
@@ -1207,13 +1311,14 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
     });
     const sshSessionStub = makeDOStub(() => new Response('forwarded'));
     const env = makeEnv({
+      ...githubBindings,
       REQUIRE_AUTH: 'true',
       userDbStub,
       sshSessionStub,
     });
     const req = makeRequest('/api/ssh?token=987:one-time-token', {
       headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
-      cookies: { session: '42:session-token' },
+      cookies: { session: githubSession(42) },
     });
 
     const res = await worker.fetch(req, env);
@@ -1239,12 +1344,15 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
     expect(userDbStub.fetch).toHaveBeenCalledTimes(status === 400 ? 0 : 1);
   });
 
-  it('SFTP attach 缺 session 参数 → 403 Missing SFTP attach token', async () => {
+  it.each([
+    '/api/ssh/sftp',
+    `/api/ssh/sftp?session=unknown&token=${sftpToken}`,
+    `/api/ssh/sftp?session=${sftpSession}&token=unknown`,
+  ])('SFTP attach 缺失或参数无效时不访问会话对象 (%s)', async (path) => {
     const worker = await loadWorker();
     const env = makeEnv();
 
-    // 合法 Origin、合法 Upgrade，但缺 session 和 token
-    const req = makeRequest('/api/ssh/sftp', {
+    const req = makeRequest(path, {
       headers: {
         Upgrade: 'websocket',
         Origin: 'https://cloudssh.test',
@@ -1255,7 +1363,26 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
 
     expect(res.status).toBe(403);
     const data = await res.json();
-    expect((data as { error?: string }).error).toMatch(/token|missing/i);
+    expect((data as { error?: string }).error).toMatch(/token/i);
+    expect(env.SSH_SESSION.idFromName).not.toHaveBeenCalled();
+  });
+
+  it('Access 模式的 SFTP attach 要求可信身份', async () => {
+    const worker = await loadWorker();
+    const sshSessionStub = makeDOStub(() => new Response('forwarded'));
+    const env = makeEnv({ CF_ACCESS: 'true', sshSessionStub });
+    const attach = () => makeRequest(sftpAttachPath, {
+      headers: { Origin: 'https://cloudssh.test', Upgrade: 'websocket' },
+    });
+
+    expect((await worker.fetch(attach(), env)).status).toBe(401);
+    expect(env.SSH_SESSION.idFromName).not.toHaveBeenCalled();
+
+    const response = await worker.fetch(attach(), env, { access: {
+      aud: 'test-app', getIdentity: async () => ({ email: 'alice@example.com' }) as CloudflareAccessIdentity,
+    } });
+    expect(response.status).toBe(200);
+    expect(env.SSH_SESSION.idFromName).toHaveBeenCalledExactlyOnceWith(sftpSession);
   });
 });
 
@@ -1296,8 +1423,9 @@ describe('安全 — 一次性 SSH 分享边界', () => {
   it('领取接口只返回短期 WebSocket 票据，不把原始分享凭证放入连接 URL', async () => {
     const worker = await loadWorker();
     const token = 'a'.repeat(43);
-    const shareStub = makeDOStub((request) => {
+    const shareStub = makeDOStub(async (request) => {
       expect(request.url).toContain('/internal/claim');
+      expect(await request.json()).toMatchObject({ authMode: 'github', token });
       return Response.json({
         ticket: 'b'.repeat(43),
         serverName: 'production',
@@ -1305,7 +1433,7 @@ describe('安全 — 一次性 SSH 分享边界', () => {
       });
     });
     const idFromName = vi.fn(() => 'share-do');
-    const env = makeEnv({ sshShareStub: shareStub });
+    const env = makeEnv({ ...githubBindings, sshShareStub: shareStub });
     env.SSH_SHARE = { idFromName, get: () => shareStub } as any;
 
     const response = await worker.fetch(
@@ -1349,12 +1477,12 @@ describe('安全 — 一次性 SSH 分享边界', () => {
       initBody = await request.json<Record<string, unknown>>();
       return Response.json({ success: true });
     });
-    const env = makeEnv({ userDbStub, sshShareStub: shareStub });
+    const env = makeEnv({ ...githubBindings, userDbStub, sshShareStub: shareStub });
 
     const response = await worker.fetch(
       makeRequest('/api/servers/7/shares', {
         method: 'POST',
-        cookies: { session: '987:legit-session' },
+        cookies: { session: githubSession(987) },
         body: { expiresInMinutes: 15, maxSessionMinutes: 60 },
       }),
       env

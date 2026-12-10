@@ -1,9 +1,11 @@
 /// <reference lib="es2022" />
 import { describe, expect, it, vi } from 'vitest';
+import { getCipherSpec } from '../../src/ssh/algorithms';
+import { SSHChannel } from '../../src/ssh/channel';
 import { SSHAESCTRCipher, SSHAESGCMCipher, SSHHMAC } from '../../src/ssh/crypto';
-import { KEXInitBuilder } from '../../src/ssh/kex';
+import { KEXInitBuilder, parseKEXInit } from '../../src/ssh/kex';
 import { SSHPacketBuilder } from '../../src/ssh/packet';
-import { concat } from '../../src/ssh/utils';
+import { concat, encodeString } from '../../src/ssh/utils';
 import { SSHSession } from '../../src/worker/ssh-session';
 
 function createSession() {
@@ -24,6 +26,25 @@ function createSession() {
 }
 
 describe('SSHSession packet encryption state', () => {
+  it('drops data for a channel closed while its writer was paused by rekey', async () => {
+    const { session, socket } = createSession();
+    const internal = session as any;
+    const channel = new SSHChannel();
+    channel.buildOpenSession(1);
+    internal.channels.set(1, channel);
+    internal.isRekeying = true;
+    internal.previousStateBeforeRekey = 'ready';
+    const build = vi.spyOn(internal, 'buildEncryptedChannelDataPacket');
+    const write = internal.sendEncryptedChannelData({ bytesConsumed: 1 }, channel);
+    const rejected = expect(write).rejects.toThrow('SSH channel closed while writing');
+    channel.buildClose();
+    internal.channels.delete(1);
+    internal.finishRekey();
+    await rejected;
+    expect(build).not.toHaveBeenCalled();
+    expect(socket.close).not.toHaveBeenCalled();
+  });
+
   it('close during an awaited parse prevents subsequent packet dispatch', async () => {
     const { session } = createSession();
     const internal = session as any;
@@ -47,6 +68,7 @@ describe('SSHSession packet encryption state', () => {
     let finish!: (result: any) => void;
     Object.assign(socket, { readable: { getReader: () => ({
       read: () => new Promise(resolve => { finish = resolve; }),
+      releaseLock: vi.fn(),
     }) } });
     const feed = vi.spyOn(internal.packetParser, 'feed');
     const reading = internal.startReading();
@@ -123,7 +145,8 @@ describe('SSHSession packet encryption state', () => {
       };
       internal.handlePacket = vi.fn(async () => {
         internal.decryptCipher = { decrypt };
-        internal.decryptMac = expectedMacLength > 0 ? { verify } : null;
+        internal.activeCipherS2C = getCipherSpec(cipher);
+        internal.decryptMac = expectedMacLength > 0 ? { verify, length: expectedMacLength } : null;
       });
 
       await internal.processPackets();
@@ -156,7 +179,6 @@ describe('SSHSession packet encryption state', () => {
     };
 
     internal.state = 'kex';
-    internal.derivedKeys = keys;
     internal.negotiatedCipherC2S = 'aes128-ctr';
     internal.negotiatedCipherS2C = 'aes128-ctr';
     internal.negotiatedMacC2S = 'hmac-sha2-256';
@@ -168,6 +190,7 @@ describe('SSHSession packet encryption state', () => {
     const serverMac = new SSHHMAC('hmac-sha2-256', keys.integrityKeyS2C);
     await serverCipher.init();
     await serverMac.init();
+    await internal.sendNewKeys(keys);
 
     const newKeysPacket = await SSHPacketBuilder.build(new Uint8Array([21]), 8, null, 0);
     const extInfoPacket = await SSHPacketBuilder.build(
@@ -219,11 +242,22 @@ describe('SSHSession packet encryption state', () => {
     internal.encryptCipher = { encrypt: vi.fn(async (d: Uint8Array) => d) };
     internal.decryptCipher = { decrypt: vi.fn(async (d: Uint8Array) => d) };
     internal.writeSocket = vi.fn(async () => {});
-    internal.enableEncryption = vi.fn(async () => {});
-    internal.handleECDHReply = vi.fn(async () => {});
+    const keys = {
+      ivClientToServer: new Uint8Array(16).fill(0x11),
+      ivServerToClient: new Uint8Array(16).fill(0x22),
+      encKeyClientToServer: new Uint8Array(16).fill(0x33),
+      encKeyServerToClient: new Uint8Array(16).fill(0x44),
+      integrityKeyC2S: new Uint8Array(32).fill(0x55),
+      integrityKeyS2C: new Uint8Array(32).fill(0x66),
+    };
+    internal.handleECDHReply = vi.fn(async () => { await internal.sendNewKeys(keys); });
 
     // Valid KEXINIT payload from server
-    const serverKexPayload = KEXInitBuilder.build();
+    const proposal = parseKEXInit(KEXInitBuilder.build());
+    const serverKexPayload = concat(Uint8Array.of(20), new Uint8Array(16), ...[
+      proposal.kexAlgorithms.join(','), proposal.hostKeyAlgorithms.join(','),
+      'aes128-ctr', 'aes128-ctr', 'hmac-sha2-256', 'hmac-sha2-256', 'none', 'none', '', '',
+    ].map(encodeString), new Uint8Array(5));
 
     // Step 1: Server sends KEXINIT during ready state
     await internal.handlePacket({
@@ -235,6 +269,12 @@ describe('SSHSession packet encryption state', () => {
     expect(internal.isRekeying).toBe(true);
     expect(internal.state).toBe('rekey');
     expect(internal.isReady()).toBe(true); // isReady() reports true during rekeying to avoid false disconnects
+    expect(internal.activeCipherC2S.aead).toBe(true);
+    expect(internal.activeCipherS2C.aead).toBe(true);
+    const applicationSend = internal.sendEncrypted(Uint8Array.of(2));
+    await internal.sendPacketReply(Uint8Array.of(82));
+    await internal.sendKeepalive();
+    expect(internal.writeSocket).toHaveBeenCalledTimes(2);
 
     // Step 2: Server sends ECDH reply
     await internal.handlePacket({
@@ -243,6 +283,9 @@ describe('SSHSession packet encryption state', () => {
       payload: new Uint8Array([31]), // SSH_MSG_KEX_ECDH_REPLY
     });
     expect(internal.handleECDHReply).toHaveBeenCalled();
+    expect(internal.writeSocket).toHaveBeenCalledTimes(3);
+    expect(internal.activeCipherC2S.aead).toBe(false);
+    expect(internal.activeCipherS2C.aead).toBe(true);
 
     // Step 3: Server sends NEWKEYS
     await internal.handlePacket({
@@ -254,7 +297,12 @@ describe('SSHSession packet encryption state', () => {
     // Successfully completes rekeying and restores to ready state
     expect(internal.isRekeying).toBe(false);
     expect(internal.state).toBe('ready');
-    expect(internal.enableEncryption).toHaveBeenCalled();
+    await applicationSend;
+    expect(internal.writeSocket).toHaveBeenCalledTimes(5);
+    expect(internal.activeCipherC2S.aead).toBe(false);
+    expect(internal.activeCipherS2C.aead).toBe(false);
+    expect(internal.pendingReceiveKeys).toBeNull();
+    expect(keys.encKeyClientToServer.every(byte => byte === 0)).toBe(true);
     expect(ws.close).not.toHaveBeenCalled();
     expect(socket.close).not.toHaveBeenCalled();
   });

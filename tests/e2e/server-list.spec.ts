@@ -12,7 +12,8 @@ const servers = Array.from({ length: 30 }, (_, index) => ({
   region: null,
   inferred_hint: 'apac',
   os: index === 0 ? 'ubuntu' : null,
-  tags: index === 2 ? [] : index % 2 === 0 ? ['production', 'apac'] : ['staging'],
+  tags: index === 0 ? ['production', 'apac', 'Canary "Blue"'] :
+    index === 2 ? [] : index % 2 === 0 ? ['production', 'apac'] : ['staging'],
   created_at: '',
   updated_at: '',
 }));
@@ -220,6 +221,32 @@ test('paginates after filtering and resets to the first page', async ({ page }) 
   await page.locator('#server-search').fill('Server 01');
   await expect(page.locator('.server-card')).toHaveCount(1);
   await expect(page.locator('.server-card')).toContainText('#production');
+
+  await page.locator('#server-search').clear();
+  await page.locator('#server-tag-filter').selectOption('Canary "Blue"');
+  await expect(page.locator('.server-card')).toHaveCount(1);
+  await expect(page.locator('.server-card')).toContainText('Canary "Blue"');
+});
+
+test('关闭或切换服务器后清除上一次创建的分享链接', async ({ page }) => {
+  await page.route('**/api/config', (route) => route.fulfill({ json: {
+    authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true,
+    turnstileEnabled: false, sshSharingEnabled: true,
+  } }));
+  const url = 'https://example.test/#fixture';
+  await page.route('**/api/servers/*/shares', (route) => route.fulfill({
+    json: route.request().method() === 'POST' ? { url } : [],
+  }));
+
+  await page.goto('/?lang=en-US');
+  await page.locator('#share-1').click();
+  await page.locator('#share-create-btn').click();
+  await expect(page.locator('#share-created-url')).toHaveValue(url);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#share-created-url')).toHaveCount(0);
+  await page.locator('#share-2').click();
+  await expect(page.locator('#share-manager-server')).toHaveText('Server 02');
+  await expect(page.locator('#share-created-link')).toBeHidden();
 });
 
 test('有无标签的同排服务器卡片将操作按钮对齐到底部', async ({ page }) => {

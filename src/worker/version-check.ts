@@ -15,7 +15,6 @@ interface CachedVersion {
   expiresAt: number;
 }
 let cached: CachedVersion | null = null;
-let pending: Promise<CachedVersion> | null = null;
 
 async function fetchLatestVersion(): Promise<string | null> {
   const controller = new AbortController();
@@ -72,14 +71,13 @@ async function fetchLatestVersion(): Promise<string | null> {
 
 async function getLatestVersion(): Promise<CachedVersion> {
   if (cached && Date.now() < cached.expiresAt) return cached;
-  if (pending) return pending;
-  pending = fetchLatestVersion().then((latestVersion) => {
+  // Worker fetches are scoped to the incoming request. Share settled data only.
+  const latestVersion = await fetchLatestVersion();
+  if (!cached || cached.expiresAt <= Date.now() || (latestVersion && !cached.latestVersion)) {
     const ttl = latestVersion ? VERSION_CHECK_INTERVAL_MS : VERSION_RETRY_INTERVAL_MS;
     cached = { latestVersion, expiresAt: Date.now() + ttl };
-    pending = null;
-    return cached;
-  });
-  return pending;
+  }
+  return cached;
 }
 
 export async function handleVersionCheck(request: Request): Promise<Response> {

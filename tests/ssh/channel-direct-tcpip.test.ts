@@ -75,4 +75,16 @@ describe('SSHChannel direct-tcpip', () => {
     expect(chunk1).not.toBeNull();
     expect(chunk1!.bytesConsumed).toBe(16_384);
   });
+
+  it('拒绝长度不足或声明载荷越界的 SSHChannel 报文', () => {
+    const channel = new SSHChannel();
+    expect(() => channel.handleOpenConfirmation(new Uint8Array(16))).toThrow(/Truncated/);
+    expect(() => channel.handleWindowAdjust(new Uint8Array(8))).toThrow(/Truncated/);
+    expect(() => channel.handleChannelData(new Uint8Array(8))).toThrow(/Truncated/);
+
+    // 声明 10 字节载荷，但实际报文仅有 2 字节数据
+    const overDeclared = new Uint8Array(11);
+    new DataView(overDeclared.buffer).setUint32(5, 10, false);
+    expect(() => channel.handleChannelData(overDeclared)).toThrow(/Truncated/);
+  });
 });

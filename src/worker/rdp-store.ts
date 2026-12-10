@@ -72,6 +72,7 @@ export class RdpStore {
     private readonly decrypt: (value: string, userId: number) => Promise<string>,
     private readonly state?: DurableObjectState,
     private readonly authorizeAdminTicket?: (route: string, revision: string) => Promise<boolean>,
+    private readonly verifyBrowserSession?: (token: string, userId: number) => boolean,
   ) {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS rdp_profiles (
       id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, revision INTEGER NOT NULL, name TEXT NOT NULL,
@@ -301,6 +302,17 @@ export class RdpStore {
     }
     if (route === 'desktop-ready' && isRdpId(body.lease)) {
       return this.recordDesktop(userId, body.lease) ? rdpJson({ success: true }) : error(409, 'session_ended');
+    }
+    if (route === 'renew-browser' && isRdpId(body.lease)) {
+      const { route: account, revision, session } = body;
+      if (typeof account !== 'string' || !/^(?:-1|[1-9]\d{0,15})$/.test(account) ||
+          typeof revision !== 'string' || !/^(?:-|[a-f0-9]{32})$/.test(revision) ||
+          typeof session !== 'string' || session.length > 512 || !session.startsWith(`${account}:`) ||
+          !this.authorizeAdminTicket || !this.verifyBrowserSession ||
+          !await this.authorizeAdminTicket(account, revision) || !this.verifyBrowserSession(session, userId)) {
+        return error(403, 'forbidden');
+      }
+      return this.renewLease(userId, body.lease) ? rdpJson({ success: true }) : error(404, 'session_ended');
     }
     if ((route === 'renew' || route === 'release') && isRdpId(body.lease)) {
       if (route === 'release') {

@@ -78,7 +78,7 @@ async function dropFixture(page: Page, fixture: 'mixed' | 'invalid' | 'unreadabl
         kind: 'file', webkitGetAsEntry: () => fixture === 'unreadable' ? null : entry,
       })),
     });
-    document.querySelector('#sftp-file-list')!.dispatchEvent(new DragEvent('drop', {
+    document.querySelector('[data-sftp-file-list]')!.dispatchEvent(new DragEvent('drop', {
       bubbles: true, cancelable: true, dataTransfer,
     }));
   }, fixture);
@@ -90,7 +90,7 @@ const mutations = (frames: Frame[]) => frames.filter((frame) => ['sftp_mkdir', '
 async function dropOSFiles(page: Page, files: string[]) {
   const session = await page.context().newCDPSession(page);
   try {
-    const area = await page.locator('#sftp-file-list').boundingBox();
+    const area = await page.locator('[data-sftp-file-list]').boundingBox();
     if (!area) throw new Error('SFTP drop area is not visible');
     const payload = { x: area.x + 30, y: area.y + 30, data: { items: [], files, dragOperationsMask: 1 } };
     for (const type of ['dragEnter', 'dragOver', 'drop'] as const) {
@@ -172,8 +172,8 @@ test('cancel while awaiting mkdir ignores unrelated and late replies, including 
   await mount(page, 'pending-mkdir');
   await dropFixture(page);
   await expect.poll(async () => mutations(await frames(page))).toHaveLength(1);
-  await expect(page.locator('#sftp-progress-text')).toHaveText('Preparing folder: /target/folder');
-  await page.locator('#sftp-transfer-cancel-btn').click();
+  await expect(page.locator('[data-sftp-progress-text]')).toHaveText('Preparing folder: /target/folder');
+  await page.locator('[data-sftp-transfer-cancel-btn]').click();
   await expect(page.getByText(/Batch cancelled/)).toBeVisible();
   await page.evaluate(() => {
     const { panel, frames } = (window as any).__folderUpload;
@@ -189,14 +189,14 @@ test('navigation does not retarget a batch; file cancellation waits for its own 
   await mount(page, 'pending-file');
   await dropFixture(page);
   await expect.poll(async () => (await frames(page)).filter(({ type }) => type === 'sftp_upload_start')).toHaveLength(1);
-  await expect(page.locator('#sftp-progress-text')).toContainText('inside.txt');
+  await expect(page.locator('[data-sftp-progress-text]')).toContainText('inside.txt');
   await page.evaluate(() => {
     const { panel } = (window as any).__folderUpload;
     panel.navigate('/other');
     panel.handleMessage({ type: 'sftp_list_result', path: '/other', entries: [] });
     panel.queueUploadFiles([new File(['later'], 'later.txt')]);
   });
-  await page.locator('#sftp-transfer-cancel-btn').click();
+  await page.locator('[data-sftp-transfer-cancel-btn]').click();
   await expect.poll(async () => (await frames(page)).filter(({ type }) => type === 'sftp_upload_cancel')).toHaveLength(1);
   await page.evaluate(() => {
     const { panel } = (window as any).__folderUpload;

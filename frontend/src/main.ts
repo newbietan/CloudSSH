@@ -170,8 +170,7 @@ function activateTerminalView(): void {
   document.getElementById('auth-section')!.classList.add('hidden');
   document.getElementById('user-space-section')!.classList.add('hidden');
   document.getElementById('user-space-section')!.classList.remove('flex');
-  document.getElementById('server-modal')?.classList.add('hidden');
-  document.getElementById('server-modal')?.classList.remove('flex');
+  serverList?.hideModal();
   document.getElementById('terminal-section')!.classList.remove('hidden');
   document.getElementById('terminal-section')!.classList.add('flex');
   document.body.classList.add('terminal-active');
@@ -198,15 +197,12 @@ function bindBackToTerminalButtons(): void {
   });
   // 支持 Esc 快速返回已有的终端会话
   document.addEventListener('keydown', (event) => {
-    // RDP owns the foreground, including its toolbar and fullscreen exit. Leave the SSH view untouched.
-    if (event.key !== 'Escape' || document.querySelector('dialog.rdp-workspace[open]')) return;
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
     const terminalHidden =
       document.getElementById('terminal-section')?.classList.contains('hidden') ?? true;
     if (!terminalHidden) return;
     if (!tabManager?.hasAnyTab()) return;
-    const activeModal = document.getElementById('server-modal');
-    // 若服务器编辑弹窗打开，优先关闭弹窗而非返回终端
-    if (activeModal && !activeModal.classList.contains('hidden')) return;
+    if (document.querySelector('dialog[open], [aria-modal="true"]:not(dialog, .hidden, [hidden])')) return;
     event.preventDefault();
     showTerminalSection();
   });
@@ -325,7 +321,8 @@ function showAuthSection(): boolean {
   if (!connectionForm) {
     connectionForm = new ConnectionForm({
       config: appConfig,
-      getTabManager,
+      openTerminal: (label, hostInfo) => showTerminalWithNewTab(label, hostInfo).tab,
+      closeTerminal: (id) => getTabManager().closeTab(id),
     });
   }
   syncConnectionBackButtons();
@@ -951,9 +948,9 @@ async function restoreCloudTheme(
   expectedSelectionRevision: number
 ): Promise<void> {
   try {
-    const ok = await customThemeStore.fetchFromCloud();
-    if (ok) {
-      if (themeSelectionRevision !== expectedSelectionRevision) return;
+    const result = await customThemeStore.fetchFromCloud();
+    if (result === 'unavailable' || themeSelectionRevision !== expectedSelectionRevision) return;
+    if (result === 'restored') {
       const active = customThemeStore.getActiveTheme();
       if (active) {
         localStorage.setItem('cloudssh_imported_theme', JSON.stringify(active.data));
@@ -964,23 +961,6 @@ async function restoreCloudTheme(
         if (active) {
           applyImportedTheme(active.data);
         }
-        syncThemeSelectors(CUSTOM_THEME_VALUE);
-      }
-      return;
-    }
-
-    const response = await fetch('/api/user/theme');
-    if (!response.ok) return;
-    const payload = (await response.json()) as { theme?: unknown };
-    const cloudTheme = normalizeImportedTheme(payload.theme);
-
-    if (cloudTheme) {
-      if (themeSelectionRevision !== expectedSelectionRevision) return;
-      localStorage.setItem('cloudssh_imported_theme', JSON.stringify(cloudTheme));
-      ensureCustomOption();
-      if (initialSelection === null || initialSelection === CUSTOM_THEME_VALUE) {
-        localStorage.setItem('cloudssh_theme_selection', CUSTOM_THEME_VALUE);
-        applyImportedTheme(cloudTheme);
         syncThemeSelectors(CUSTOM_THEME_VALUE);
       }
       return;
@@ -1017,29 +997,33 @@ function initPointerSpecularTracking(): void {
 
   let rafId: number | null = null;
   let targetCard: HTMLElement | null = null;
-  let px = 50;
-  let py = 0;
+  let pointerX = 0;
+  let pointerY = 0;
 
   document.addEventListener(
     'pointermove',
     (e: PointerEvent) => {
       const card = (e.target as HTMLElement | null)?.closest?.(
-        '.server-card, .cyber-box, .sftp-entry'
+        '.server-card, .sftp-entry'
       ) as HTMLElement | null;
       if (!card) {
         targetCard = null;
         return;
       }
-      const rect = card.getBoundingClientRect();
       targetCard = card;
-      px = Math.round(((e.clientX - rect.left) / rect.width) * 100);
-      py = Math.round(((e.clientY - rect.top) / rect.height) * 100);
+      pointerX = e.clientX;
+      pointerY = e.clientY;
 
       if (rafId === null) {
         rafId = requestAnimationFrame(() => {
           if (targetCard) {
-            targetCard.style.setProperty('--mx', `${px}%`);
-            targetCard.style.setProperty('--my', `${py}%`);
+            const rect = targetCard.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              const px = Math.round(((pointerX - rect.left) / rect.width) * 100);
+              const py = Math.round(((pointerY - rect.top) / rect.height) * 100);
+              targetCard.style.setProperty('--mx', `${px}%`);
+              targetCard.style.setProperty('--my', `${py}%`);
+            }
           }
           rafId = null;
         });
@@ -1123,12 +1107,9 @@ async function init(): Promise<void> {
     });
   }
 
-  const drawerBar = document.getElementById('terminal-drawer-segmented-bar');
-  if (drawerBar) {
-    initTerminalDrawerControl();
+  initTerminalDrawerControl();
   mcpManager.init();
   mobileDevicesManager.init();
-  }
   initMobileDrawerButtons();
 
   document.addEventListener('cloudssh:active-terminal-change', () => {
@@ -1138,7 +1119,7 @@ async function init(): Promise<void> {
 
   document.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('#agent-close-btn, #sftp-close-btn, #snippet-close-btn')) {
+    if (target?.closest('#agent-close-btn, [data-sftp-close-btn], #snippet-close-btn')) {
       setTimeout(() => syncDrawerSegmentedControl(), 50);
     }
   });

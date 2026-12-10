@@ -120,6 +120,9 @@ export class SSHChannel {
   }
 
   handleOpenConfirmation(payload: Uint8Array): void {
+    if (payload.length < 17) {
+      throw new Error(`Truncated SSH channel open confirmation (${payload.length} bytes)`);
+    }
     let offset = 1;
     offset += 4;
     this.remoteChannelID = readUint32(payload, offset);
@@ -248,6 +251,9 @@ export class SSHChannel {
   }
 
   handleWindowAdjust(payload: Uint8Array): number {
+    if (payload.length < 9) {
+      throw new Error(`Truncated SSH window adjust (${payload.length} bytes)`);
+    }
     const recipientChannelID = readUint32(payload, 1);
     if (recipientChannelID !== this.localChannelID) {
       return 0;
@@ -259,10 +265,16 @@ export class SSHChannel {
   }
 
   handleChannelData(payload: Uint8Array): Uint8Array {
+    if (payload.length < 9) {
+      throw new Error(`Truncated SSH channel data (${payload.length} bytes)`);
+    }
     let offset = 1;
     offset += 4;
     const dataLen = readUint32(payload, offset);
     offset += 4;
+    if (dataLen > payload.length - offset) {
+      throw new Error(`Truncated SSH channel data payload (${dataLen} > ${payload.length - offset})`);
+    }
     return payload.subarray(offset, offset + dataLen);
   }
 

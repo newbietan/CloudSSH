@@ -24,6 +24,8 @@ export class MobileShortcutsManager {
   private savedShortcuts: readonly MobileShortcutItem[] = [];
   private draftShortcuts: MobileShortcutItem[] = [];
   private isSaving = false;
+  private escapeAbort: AbortController | null = null;
+  private previousFocus: HTMLElement | null = null;
 
   getShortcuts(): MobileShortcutItem[] {
     return this.activeShortcuts.map((item) => ({ ...item }));
@@ -96,15 +98,42 @@ export class MobileShortcutsManager {
     if (!this.loggedIn) return;
     this.savedShortcuts = this.getShortcuts();
     this.draftShortcuts = this.getShortcuts();
+    this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (!this.modalEl) {
       this.createModalDOM();
     }
     this.renderDraftState();
     this.modalEl!.classList.remove('hidden');
+    this.escapeAbort?.abort();
+    this.escapeAbort = new AbortController();
+    document.addEventListener(
+      'keydown',
+      (event) => {
+        if (event.key !== 'Escape' || !this.modalEl || this.modalEl.classList.contains('hidden')) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        this.hideModal();
+      },
+      { signal: this.escapeAbort.signal }
+    );
+    this.modalEl!.querySelector<HTMLButtonElement>('.app-modal__close')?.focus();
   }
 
   hideModal(): void {
+    this.escapeAbort?.abort();
+    this.escapeAbort = null;
     this.modalEl?.classList.add('hidden');
+    const prev = this.previousFocus;
+    this.previousFocus = null;
+    if (prev?.isConnected) {
+      try {
+        prev.focus();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private readLocalCache(): MobileShortcutItem[] | null {

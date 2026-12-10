@@ -64,11 +64,10 @@ describe('public update check', () => {
     }));
   });
 
-  it('deduplicates concurrent requests and refreshes expired success caches', async () => {
+  it('uses settled results until the success cache expires', async () => {
     fetchMock.mockImplementation(async () => Response.json({ version: '2.8.0' }));
     const handle = await loadHandler();
-    const results = await Promise.all(Array.from({ length: 5 }, () => handle(request())));
-    expect(await results[4].json()).toEqual({ latestVersion: '2.8.0' });
+    expect(await (await handle(request())).json()).toEqual({ latestVersion: '2.8.0' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(VERSION_CHECK_INTERVAL_MS - 1);
     await handle(request());
@@ -76,6 +75,23 @@ describe('public update check', () => {
     await vi.advanceTimersByTimeAsync(1);
     fetchMock.mockImplementation(async () => Response.json({ version: '2.8.1' }));
     expect(await (await handle(request())).json()).toEqual({ latestVersion: '2.8.1' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps upstream I/O within each request and preserves settled success after a late failure', async () => {
+    let failFirst!: (reason: Error) => void;
+    const pending = new Promise<Response>((_resolve, reject) => { failFirst = reject; });
+    fetchMock.mockReturnValueOnce(pending).mockResolvedValueOnce(Response.json({ version: '2.8.0' }));
+    const handle = await loadHandler();
+
+    const first = handle(request());
+    const second = handle(request());
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(await (await second).json()).toEqual({ latestVersion: '2.8.0' });
+    failFirst(new Error('request ended'));
+
+    expect(await (await first).json()).toEqual({ latestVersion: '2.8.0' });
+    expect(await (await handle(request())).json()).toEqual({ latestVersion: '2.8.0' });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 

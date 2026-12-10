@@ -15,6 +15,7 @@ class FakeSql {
 
   exec(query: string, ...values: unknown[]): { toArray: () => unknown[] } {
     this.statements.push({ query, values });
+    if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
 
     if (query.includes('PRAGMA table_info(servers)')) {
       return {

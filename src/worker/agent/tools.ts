@@ -48,23 +48,17 @@ export function parseToolArguments(name: string, json: string): Record<string, s
   const definition = AGENT_TOOLS.find(item => item.name === name);
   if (!definition) throw new Error('Unknown tool');
 
-  let cleanJson = json.trim();
-  const mdMatch = cleanJson.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-  if (mdMatch) cleanJson = mdMatch[1].trim();
-
+  const cleanJson = json.trim();
   let value: unknown;
   try {
     value = JSON.parse(cleanJson);
   } catch {
+    const wrapped = /^```(?:json)?[^\S\n]*\n([\s\S]*?)\n?```$/i.exec(cleanJson);
     const firstBrace = cleanJson.indexOf('{');
     const lastBrace = cleanJson.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      try {
-        value = JSON.parse(cleanJson.slice(firstBrace, lastBrace + 1));
-      } catch {
-        throw new Error('Invalid tool arguments');
-      }
-    } else {
+    try {
+      value = JSON.parse(wrapped?.[1] ?? (firstBrace >= 0 ? cleanJson.slice(firstBrace, lastBrace + 1) : ''));
+    } catch {
       throw new Error('Invalid tool arguments');
     }
   }

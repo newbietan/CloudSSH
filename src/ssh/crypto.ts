@@ -10,7 +10,7 @@ function buildMacData(seqNum: number, packet: Uint8Array): Uint8Array {
 export class SSHAESGCMCipher {
   private key: CryptoKey | null = null;
   private iv: Uint8Array;
-  private rawKey: Uint8Array;
+  private rawKey: Uint8Array | null;
 
   constructor(rawKey: Uint8Array, iv: Uint8Array) {
     // Copy the IV so we own it; this is the mutable nonce state
@@ -19,13 +19,16 @@ export class SSHAESGCMCipher {
   }
 
   async init(): Promise<void> {
+    const rawKey = this.rawKey;
+    if (!rawKey) return;
     this.key = await crypto.subtle.importKey(
       'raw',
-      this.rawKey,
-      { name: 'AES-GCM', length: this.rawKey.length * 8 },
+      rawKey,
+      { name: 'AES-GCM', length: rawKey.length * 8 },
       false,
       ['encrypt', 'decrypt']
     );
+    this.rawKey = null;
   }
 
   /**
@@ -44,7 +47,7 @@ export class SSHAESGCMCipher {
   private getAlgorithm(aad?: Uint8Array): Record<string, unknown> {
     const algorithm: Record<string, unknown> = {
       name: 'AES-GCM',
-      iv: this.iv,
+      iv: new Uint8Array(this.iv),
       tagLength: 128,
     };
     if (aad) {
@@ -112,7 +115,7 @@ export class SSHAESGCMCipher {
 export class SSHAESCTRCipher {
   private key: CryptoKey | null = null;
   private counter: Uint8Array;
-  private rawKey: Uint8Array;
+  private rawKey: Uint8Array | null;
 
   constructor(rawKey: Uint8Array, iv: Uint8Array) {
     if (iv.length !== 16) {
@@ -123,13 +126,16 @@ export class SSHAESCTRCipher {
   }
 
   async init(): Promise<void> {
+    const rawKey = this.rawKey;
+    if (!rawKey) return;
     this.key = await crypto.subtle.importKey(
       'raw',
-      this.rawKey,
-      { name: 'AES-CTR', length: this.rawKey.length * 8 },
+      rawKey,
+      { name: 'AES-CTR', length: rawKey.length * 8 },
       false,
       ['encrypt', 'decrypt']
     );
+    this.rawKey = null;
   }
 
   private incCounter(blocks: number): void {
@@ -197,7 +203,7 @@ export class SSHAESCTRCipher {
 
 export class SSHHMAC {
   private key: CryptoKey | null = null;
-  private rawKey: Uint8Array;
+  private rawKey: Uint8Array | null;
   private hash: 'SHA-1' | 'SHA-256' | 'SHA-512';
   readonly length: number;
 
@@ -218,13 +224,16 @@ export class SSHHMAC {
   }
 
   async init(): Promise<void> {
+    const rawKey = this.rawKey;
+    if (!rawKey) return;
     this.key = await crypto.subtle.importKey(
       'raw',
-      this.rawKey,
+      rawKey,
       { name: 'HMAC', hash: this.hash },
       false,
       ['sign', 'verify']
     );
+    this.rawKey = null;
   }
 
   async sign(packet: Uint8Array, seqNum: number): Promise<Uint8Array> {

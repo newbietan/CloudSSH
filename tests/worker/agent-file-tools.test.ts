@@ -88,6 +88,11 @@ describe('File Security Rules (safety.ts)', () => {
 });
 
 describe('Tool Argument Parsing (tools.ts)', () => {
+  it('preserves Markdown fences inside valid structured file content', () => {
+    const content = '# Example\n\n```text\nhello\n```';
+    expect(parseToolArguments('write_file', JSON.stringify({ path: 'README.md', content })).content).toBe(content);
+  });
+
   it('parses read_file arguments correctly', () => {
     const parsed = parseToolArguments(
       'read_file',
@@ -124,6 +129,14 @@ describe('Tool Argument Parsing (tools.ts)', () => {
 });
 
 describe('ToolExecutor: read_file', () => {
+  it('preserves ordinary file content matching an internal diagnostic label', async () => {
+    const content = 'The sample output is __NOT_FOUND__.';
+    const { executor } = makeExecutor(async () => ({
+      stdout: `1\n---CLOUDSSH_FILE_DIV---\n${content}`, stderr: '', exitCode: 0,
+    }));
+    expect(JSON.parse(await executor.execute('read_file', { path: 'example.txt' })).content).toBe(content);
+  });
+
   it('rejects empty path', async () => {
     const { executor } = makeExecutor();
     const res = JSON.parse(await executor.execute('read_file', { path: '' }));

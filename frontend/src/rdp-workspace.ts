@@ -220,7 +220,7 @@ export class RdpWorkspace {
     frame.title = t('rdp.open');
     frame.src = `/rdp/${id}/client`;
     // Only the host toolbar may request fullscreen. No deferred SDL request on a canvas click.
-    frame.allow = "fullscreen 'none'; clipboard-read; clipboard-write";
+    frame.allow = "fullscreen 'none'; clipboard-read 'none'; clipboard-write 'none'";
     frame.dataset.connectSaved = 'true';
     frame.dataset.clipboardEnabled = clipboard.isEnabled() ? 'true' : 'false';
     frame.dataset.audioMuted = audio.isMuted() ? 'true' : 'false';

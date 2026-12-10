@@ -194,6 +194,8 @@ export function normalizeBatchDeleteKnowledgeInput(input: unknown):
   return { ok: true, value: { ids: Array.from(new Set(validIds)) } };
 }
 
+let timeFormatter: { timeZone: string; formatter: Intl.DateTimeFormat } | undefined;
+
 function getTimeParts(timestamp: number, timeZone?: string) {
   if (!timeZone) {
     const d = new Date(timestamp);
@@ -208,18 +210,13 @@ function getTimeParts(timestamp: number, timeZone?: string) {
     };
   }
   try {
-    const formatter = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: 'numeric',
-      second: 'numeric',
-      hour12: false,
-      weekday: 'short',
-    });
-    const parts = formatter.formatToParts(new Date(timestamp));
+    if (timeFormatter?.timeZone !== timeZone) {
+      timeFormatter = { timeZone, formatter: new Intl.DateTimeFormat('en-US', {
+        timeZone, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric',
+        minute: 'numeric', second: 'numeric', hour12: false, weekday: 'short',
+      }) };
+    }
+    const parts = timeFormatter.formatter.formatToParts(new Date(timestamp));
     const map: Record<string, string> = {};
     for (const p of parts) {
       map[p.type] = p.value;

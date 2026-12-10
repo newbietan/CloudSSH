@@ -4,10 +4,12 @@ import type { Env } from '../../src/types';
 import { UserDBDO } from '../../src/worker/user-db';
 import app from '../../src/worker/index';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
+import { githubSessionCookie } from './github-session-fixture';
+import { provisionFixtureUser } from './fixtures/provision-user-db';
 const worker = withUnboundAdmin(app);
 import type { McpActivity } from '../../src/mcp-schema';
 
-function fixture(env: Partial<Env> = {}) {
+async function fixture(env: Partial<Env> = {}) {
   const database = new DatabaseSync(':memory:');
   const sql = { exec(query: string, ...params: any[]) {
     let result: unknown[] = [];
@@ -29,7 +31,9 @@ function fixture(env: Partial<Env> = {}) {
   const waitUntil = (work: Promise<unknown>) => { background.push(work); };
   const reopen = () => new UserDBDO({ storage, waitUntil } as unknown as DurableObjectState, env as Env);
   const object = reopen();
-  database.exec(`INSERT INTO users(id, github_id, username) VALUES (7,42,'owner'),(8,43,'other');
+  await provisionFixtureUser(object, 42, 'owner');
+  database.exec(`UPDATE users SET id = 7 WHERE github_id = 42;
+    INSERT INTO users(id, github_id, username) VALUES (8,43,'other');
     INSERT INTO servers(id,user_id,name,host,port,username,credential,auth_method) VALUES
       (1,7,'target','target.example.com',22,'owner','','none'),
       (2,8,'other','other.example.com',22,'other','','none');`);
@@ -58,13 +62,14 @@ describe('MCP saved configuration and shared Alarm integration', () => {
     const idFromName = vi.fn((name: string) => name);
     const bindings = { GITHUB_CLIENT_ID: 'test', GITHUB_CLIENT_SECRET: 'test',
       MCP_EXECUTION: { idFromName, get: () => ({ fetch: invalidate }) } as never };
-    const f = fixture(bindings);
+    const f = await fixture(bindings);
     const env = { ...bindings, USER_DB: { idFromName: (name: string) => name, get: () => f.object } } as unknown as Env;
     const origin = 'https://cloudssh.test';
+    const cookie = githubSessionCookie(42, bindings.GITHUB_CLIENT_SECRET);
     const session = await f.object.fetch(new Request('http://internal/internal/session/create', {
-      method: 'POST', body: JSON.stringify({ user_id: 7 }),
+      method: 'POST', body: JSON.stringify({ user_id: 7, token: cookie.slice('session='.length) }),
     }));
-    const cookie = `session=${(await session.json<{ token: string }>()).token}`;
+    expect(session.ok).toBe(true);
     const created = await f.call({ action: 'create', input: { grants: [{ serverId: 1, scopes: ['read'] }] } });
     const old = await created.json<{ id: string }>();
     const oldKey = (await (await f.call({ action: 'credentials' })).json<{ token: string }>()).token;
@@ -115,7 +120,7 @@ describe('MCP saved configuration and shared Alarm integration', () => {
     }
   });
   it('upgrades legacy activity rows and only stores and displays whitelisted failure reasons', async () => {
-    const f = fixture();
+    const f = await fixture();
     const now = Date.now();
     f.database.exec('ALTER TABLE mcp_activity DROP COLUMN failure_reason');
     f.database.prepare(`INSERT INTO mcp_activity(id,user_id,client,server_id,tool,status,started_at)
@@ -138,7 +143,7 @@ describe('MCP saved configuration and shared Alarm integration', () => {
     expect(items.find(item => item.id === 'untrusted')).not.toHaveProperty('failureReason');
   });
   it('resolves only owned saved servers, requires existing trust, and does not issue browser tokens or reorder servers', async () => {
-    const f = fixture();
+    const f = await fixture();
     const created = await f.call({ action: 'create', input: { grants: [{ serverId: 1, scopes: ['exec'] }] } });
     expect(created.ok).toBe(true);
     const { token } = await (await f.call({ action: 'credentials' })).json() as { token: string };
@@ -161,7 +166,7 @@ describe('MCP saved configuration and shared Alarm integration', () => {
   it('deletes only the target associations, including late activity and pending tickets, without rotating tokens', async () => {
     const invalidate = vi.fn(async (_request: Request) => Response.json({ success: true }));
     const idFromName = vi.fn((name: string) => name);
-    const f = fixture({ MCP_EXECUTION: { idFromName, get: () => ({ fetch: invalidate }) } as never });
+    const f = await fixture({ MCP_EXECUTION: { idFromName, get: () => ({ fetch: invalidate }) } as never });
     const db = f.database;
     db.exec(`INSERT INTO servers(id,user_id,name,host,username,credential) VALUES(3,7,'keep','target.example.com','other','');
       INSERT INTO known_hosts(user_id,host,port,fingerprint) VALUES(7,'target.example.com',22,'SHA256:trusted');
@@ -215,7 +220,7 @@ describe('MCP saved configuration and shared Alarm integration', () => {
   });
 
   it('does not partially prune a forbidden, referenced, shared, or rolled-back deletion', async () => {
-    const f = fixture(); const db = f.database;
+    const f = await fixture(); const db = f.database;
     const grants = [{ serverId: 1, scopes: ['read'] }];
     await f.call({ action: 'create', input: { grants } });
     await f.call({ action: 'record', activity: { id: 'op', client: 'MCP', tool: 'sftp_read', serverId: 1,
@@ -240,7 +245,7 @@ describe('MCP saved configuration and shared Alarm integration', () => {
   });
 
   it('repairs historical dangling IDs on reconstruction, including legacy lists, without changing valid bindings', async () => {
-    const f = fixture(); const db = f.database;
+    const f = await fixture(); const db = f.database;
     await f.call({ action: 'create', input: { grants: [{ serverId: 1, scopes: ['read'] }] } });
     const { token } = await (await f.call({ action: 'credentials' })).json() as { token: string };
     db.exec(`UPDATE mcp_configs SET grants='[{"serverId":2,"scopes":["exec"]},{"serverId":99,"scopes":["exec"]},{"serverId":1,"scopes":["read"]}]';
@@ -256,7 +261,7 @@ describe('MCP saved configuration and shared Alarm integration', () => {
   });
 
   it('cannot issue a new ticket from an in-flight read after deletion commits', async () => {
-    const f = fixture();
+    const f = await fixture();
     f.database.exec("UPDATE servers SET auth_method='password', credential='test-only' WHERE id=1");
     let release!: (value: string) => void;
     let started!: () => void;
@@ -274,7 +279,7 @@ describe('MCP saved configuration and shared Alarm integration', () => {
   });
 
   it('schedules retention without delaying earlier memory work and rearms after memory processing', async () => {
-    const f = fixture();
+    const f = await fixture();
     const memoryDue = Date.now() + 5000;
     await f.storage.setAlarm(memoryDue);
     const activity: McpActivity = { id: 'op', client: 'test', serverId: 1, tool: 'ssh_exec', status: 'success',

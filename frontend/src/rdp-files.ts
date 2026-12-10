@@ -55,6 +55,7 @@ export function createRdpFilesControl(callbacks: {
   let maxFileBytes = RDP_SHARE_MAX_FILE_BYTES;
   let maxTotalBytes = RDP_SHARE_MAX_TOTAL_BYTES;
   let unreadRemote = 0;
+  let generation = 0;
 
   const element = document.createElement('details');
   element.className = 'rdp-tool rdp-files';
@@ -122,6 +123,7 @@ export function createRdpFilesControl(callbacks: {
 
   async function uploadFiles(files: readonly File[]) {
     if (!files.length) return;
+    const started = generation;
     let projectedTotal = totalBytes;
     for (const file of files) {
       const safeName = sanitizeRdpFileName(file.name);
@@ -140,9 +142,11 @@ export function createRdpFilesControl(callbacks: {
       statusLine.textContent = t('rdp.filesUploading').replace('{name}', safeName);
       try {
         const buffer = await file.arrayBuffer();
+        if (generation !== started) return;
         projectedTotal += buffer.byteLength;
         callbacks.onUpload(safeName, new Uint8Array(buffer));
       } catch {
+        if (generation !== started) return;
         statusLine.textContent = t('rdp.filesUploadFailed').replace('{name}', safeName);
       }
     }
@@ -252,8 +256,11 @@ export function createRdpFilesControl(callbacks: {
       if (!detail || typeof detail !== 'object') return;
       const { name, bytes } = detail as { name?: unknown; bytes?: unknown };
       if (typeof name !== 'string' || !ArrayBuffer.isView(bytes)) return;
-      const view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const blob = new Blob([view.slice().buffer], { type: 'application/octet-stream' });
+      const { buffer, byteOffset, byteLength } = bytes;
+      const data = Object.prototype.toString.call(buffer) === '[object ArrayBuffer]' ?
+        new Uint8Array(buffer as ArrayBuffer, byteOffset, byteLength) :
+        new Uint8Array(buffer, byteOffset, byteLength).slice();
+      const blob = new Blob([data], { type: 'application/octet-stream' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -264,6 +271,7 @@ export function createRdpFilesControl(callbacks: {
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
     },
     reset() {
+      generation++;
       element.open = false;
       totalBytes = 0;
       unreadRemote = 0;

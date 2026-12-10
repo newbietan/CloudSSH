@@ -15,6 +15,7 @@ import {
   SSH_FXP_ATTRS,
   SSH_FXP_HANDLE,
   SSH_FXP_STATUS,
+  SSH_S_IFLNK,
   SSH_S_IFREG,
 } from '../../src/ssh/sftp-types';
 import {
@@ -48,7 +49,7 @@ describe('SFTP 同名上传保护', () => {
     const rootDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
     const source = readFileSync(join(rootDir, 'src/worker/ssh-session.ts'), 'utf8');
     expect(source).toContain(
-      'this.sftpHandler.uploadStart(\n          msg.path,\n          msg.size || 0,\n          msg.overwrite === true'
+      'this.sftpHandler.uploadStart(\n          msg.path,\n          msg.size === undefined ? 0 : msg.size,\n          msg.overwrite === true'
     );
   });
 
@@ -173,7 +174,7 @@ describe('SFTP 同名上传保护', () => {
     };
     Object.assign(handler as unknown as Record<string, unknown>, { ready: true, sftp });
 
-    await handler.uploadStart('/home/deploy/archive.tar.gz', 1024, true);
+    await handler.uploadStart('/home/deploy/archive.tar.gz', 0, true);
     await handler.uploadEnd('abc123def456');
 
     expect(computeChecksum).toHaveBeenCalledWith('/home/deploy/archive.tar.gz');
@@ -184,6 +185,35 @@ describe('SFTP 同名上传保护', () => {
       hash: 'abc123def456',
       hashMatch: true,
     });
+  });
+
+  it('waits for queued writes and verifies the final file size before completing an upload', async () => {
+    const pending: Array<(status: Uint8Array) => void> = [];
+    const closeHandle = vi.fn().mockResolvedValue(Uint8Array.of(SSH_FXP_STATUS));
+    const writeFile = vi.fn(() => new Promise<Uint8Array>(resolve => pending.push(resolve)));
+    const { handler, sendJSON } = createHandler({
+      openFile: vi.fn().mockResolvedValue(Uint8Array.of(SSH_FXP_HANDLE)),
+      parseStatusResponse: vi.fn(() => ({ code: SSH_FX_OK, message: 'OK' })),
+      closeHandle,
+      writeFile,
+    });
+    Object.assign(handler, { maxInFlightWrites: 1 });
+
+    await handler.uploadStart('/tmp/upload.txt', 2, true);
+    const first = handler.onUploadChunk(Uint8Array.of(65));
+    const second = handler.onUploadChunk(Uint8Array.of(66));
+    const ended = handler.uploadEnd();
+    expect(writeFile).toHaveBeenCalledTimes(1);
+    expect(closeHandle).not.toHaveBeenCalled();
+
+    pending[0](Uint8Array.of(SSH_FXP_STATUS));
+    await vi.waitFor(() => expect(writeFile).toHaveBeenCalledTimes(2));
+    expect(closeHandle).not.toHaveBeenCalled();
+    pending[1](Uint8Array.of(SSH_FXP_STATUS));
+    await Promise.all([first, second, ended]);
+
+    expect(closeHandle).toHaveBeenCalledOnce();
+    expect(sendJSON).toHaveBeenCalledWith({ type: 'sftp_upload_complete', path: '/tmp/upload.txt', size: 2 });
   });
 
   it('隧道流水线允许 16 个写请求，完整 2MiB 队列仍受并发上限及逐块 ACK 约束', async () => {
@@ -355,6 +385,8 @@ describe('SFTP 目录递归删除 (rmdirRecursive)', () => {
         removedDirs.push(path);
         return new Uint8Array([SSH_FXP_STATUS]);
       }),
+      lstat: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_ATTRS])),
+      parseAttrsResponse: vi.fn(() => ({ permissions: 0o40755 })),
       openDir: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_HANDLE])),
       parseHandleResponse: vi.fn((resp: Uint8Array) => resp),
       closeHandle: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_STATUS])),
@@ -405,5 +437,65 @@ describe('SFTP 目录递归删除 (rmdirRecursive)', () => {
       path: '/test_dir',
       success: true,
     });
+  });
+
+  it('拒绝空路径、根目录、./.. 结尾及含 NUL 字节的 rmdir 路径，且不对符号链接递归删除', async () => {
+    const sendJSON = vi.fn();
+    const sftp = {
+      rmdir: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_STATUS])),
+      lstat: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_ATTRS])),
+      parseAttrsResponse: vi.fn(() => ({ permissions: SSH_S_IFLNK | 0o777 })),
+      parseStatusResponse: vi.fn(() => ({ code: SSH_FX_FAILURE, message: 'Not a directory' })),
+      openDir: vi.fn(),
+    };
+    const handler = new SFTPHandler(1, new SSHChannel(), vi.fn(), sendJSON, vi.fn(), vi.fn());
+    Object.assign(handler as unknown as Record<string, unknown>, { ready: true, sftp });
+
+    for (const badPath of ['', '/', '///', '.', '..', '/foo/.', '/foo/..', '/foo\0bar']) {
+      await handler.removeDirectory(badPath);
+    }
+    expect(sftp.rmdir).not.toHaveBeenCalled();
+    expect(sftp.lstat).not.toHaveBeenCalled();
+    expect(sendJSON).toHaveBeenCalledWith(expect.objectContaining({ type: 'sftp_error', operation: 'rmdir' }));
+
+    sendJSON.mockClear();
+    await handler.removeDirectory('/home/deploy/symlink/');
+    expect(sftp.rmdir).toHaveBeenCalledWith('/home/deploy/symlink', expect.any(Object));
+    expect(sftp.lstat).toHaveBeenCalledWith('/home/deploy/symlink', expect.any(Object));
+    expect(sftp.openDir).not.toHaveBeenCalled();
+    expect(sendJSON).toHaveBeenCalledWith(expect.objectContaining({ type: 'sftp_error', operation: 'rmdir' }));
+  });
+
+  it('uploadCancel 立即中止排队的后续分片，不再发起新的 writeFile 请求', async () => {
+    const writeResolvers: Array<() => void> = [];
+    const sendJSON = vi.fn();
+    const sftp = {
+      openFile: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_HANDLE])),
+      parseHandleResponse: vi.fn(() => new Uint8Array([1])),
+      writeFile: vi.fn(() => new Promise<Uint8Array>((resolve) => {
+        writeResolvers.push(() => resolve(new Uint8Array([SSH_FXP_STATUS])));
+      })),
+      parseStatusResponse: vi.fn(() => ({ code: SSH_FX_OK, message: 'OK' })),
+      closeHandle: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_STATUS])),
+      removeFile: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_STATUS])),
+    };
+    const handler = new SFTPHandler(1, new SSHChannel(), vi.fn(), sendJSON, vi.fn(), vi.fn());
+    Object.assign(handler, { ready: true, sftp, maxInFlightWrites: 1 });
+
+    await handler.uploadStart('/tmp/abort.bin', 1024, true);
+    const c1 = handler.onUploadChunk(new Uint8Array(64));
+    const c2 = handler.onUploadChunk(new Uint8Array(64));
+    const c3 = handler.onUploadChunk(new Uint8Array(64));
+    expect(sftp.writeFile).toHaveBeenCalledTimes(1);
+
+    const cancelling = handler.uploadCancel(true);
+    expect(writeResolvers).toHaveLength(1);
+    writeResolvers[0]();
+    await Promise.all([c1, c2, c3, cancelling]);
+
+    expect(sftp.writeFile).toHaveBeenCalledTimes(1);
+    expect(sftp.closeHandle).toHaveBeenCalledOnce();
+    expect(sftp.removeFile).toHaveBeenCalledWith('/tmp/abort.bin');
+    expect(sendJSON).toHaveBeenCalledWith({ type: 'sftp_upload_cancelled' });
   });
 });

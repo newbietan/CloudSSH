@@ -154,7 +154,8 @@ function supportsMobileConnectionRecovery(): boolean {
 export class SSHTerminal {
   private terminal: Terminal;
   private fitAddon: FitAddon;
-  private webglAddon!: WebglAddon;
+  private webglAddon: WebglAddon | null = null;
+  private webglUnavailable = false;
   private searchAddon: SearchAddon;
   private ws: WebSocket | null = null;
   private authChallengeDialog: AuthChallengeDialog | null = null;
@@ -165,6 +166,7 @@ export class SSHTerminal {
   private trzszFilter: TrzszFilter | null = null;
   private terminalOutputAck: TerminalOutputAck | null = null;
   private mounted: boolean = false;
+  private connectionGeneration = 0;
   private reconnectAttempts: number = 0;
   private maxReconnectAttempts: number = 5;
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -174,6 +176,7 @@ export class SSHTerminal {
   private canReconnect: boolean = true;
   private sessionReady: boolean = false;
   private restoreCursorBlinkAfterReturnPrompt: boolean = false;
+  private onSessionConnecting?: () => void;
   private onSessionClosed?: (event: CloseEvent, willReconnect: boolean) => void;
   private onSessionReady?: (resumed?: boolean) => void;
   private onAgentFrameHandler?: (msg: any) => void;
@@ -410,6 +413,10 @@ export class SSHTerminal {
           .catch((err: any) => console.error('[trzsz] Drag-drop upload error:', err));
       }
     });
+  }
+
+  setSessionConnectingHandler(handler: () => void): void {
+    this.onSessionConnecting = handler;
   }
 
   setSessionClosedHandler(handler: (event: CloseEvent, willReconnect: boolean) => void): void {
@@ -744,28 +751,33 @@ export class SSHTerminal {
   }
 
   mount(): void {
-    if (this.mounted) {
-      this.fit();
-      return;
+    if (!this.mounted) {
+      this.terminal.open(this.container);
+      this.mounted = true;
+      this.installIMEHandlers();
     }
-
-    this.terminal.open(this.container);
-    this.mounted = true;
-    this.installIMEHandlers();
-
-    // Load WebGL addon after terminal is opened
-    try {
-      this.webglAddon = new WebglAddon();
-      this.webglAddon.onContextLoss((e) => {
-        console.warn('WebGL context lost', e);
-        this.webglAddon.dispose();
-      });
-      this.terminal.loadAddon(this.webglAddon);
-    } catch (e) {
-      console.warn('WebGL addon failed to load, falling back to canvas/dom', e);
+    if (!this.webglAddon && !this.webglUnavailable) {
+      try {
+        const renderer = new WebglAddon();
+        this.webglAddon = renderer;
+        renderer.onContextLoss(() => {
+          if (this.webglAddon !== renderer) return;
+          this.webglUnavailable = true;
+          this.releaseWebglRenderer();
+        });
+        this.terminal.loadAddon(renderer);
+      } catch {
+        this.webglUnavailable = true;
+        this.releaseWebglRenderer();
+      }
     }
-
     this.fit();
+  }
+
+  releaseWebglRenderer(): void {
+    const renderer = this.webglAddon;
+    this.webglAddon = null;
+    renderer?.dispose();
   }
 
   private createSearchBox(): void {
@@ -844,19 +856,6 @@ export class SSHTerminal {
     iconSpan.textContent = icon;
     button.appendChild(iconSpan);
     return button;
-  }
-
-  private static renderStatusDot(
-    target: HTMLElement,
-    dotClass: string,
-    text: string,
-    dotTag: 'div' | 'span' = 'div'
-  ): void {
-    target.textContent = '';
-    const dot = document.createElement(dotTag);
-    dot.className = dotClass;
-    target.appendChild(dot);
-    target.append(` ${text}`);
   }
 
   toggleSearch(): void {
@@ -977,6 +976,7 @@ export class SSHTerminal {
     } finally {
       if (this.pendingHostKeyChangeSocket === socket) {
         this.pendingHostKeyChangeSocket = null;
+        if (this.ws === socket) this.lastConfig = null;
       }
     }
   }
@@ -1020,7 +1020,7 @@ export class SSHTerminal {
     this.resetActiveConnection();
     this.allowRemoteCopy = true;
     this.lastConfig = config;
-    this.lastHostInfo = null;
+    this.lastHostInfo = { host: config.host, port: config.port };
     this.reconnectWebSocketFactory = null;
     this.canReconnect = !options.verifyLegacyRsa;
     this.sessionReady = false;
@@ -1028,13 +1028,7 @@ export class SSHTerminal {
       this.showConnectingBanner();
     }
 
-    const termStatus = document.getElementById('term-status');
-    if (termStatus)
-      SSHTerminal.renderStatusDot(
-        termStatus,
-        'w-2 h-2 bg-primary-container animate-pulse',
-        t('terminal.connecting')
-      );
+    this.onSessionConnecting?.();
 
     let wsUrl: URL;
     try {
@@ -1056,6 +1050,7 @@ export class SSHTerminal {
       socket.binaryType = 'arraybuffer';
 
       socket.onopen = () => {
+        socket.onopen = null;
         if (socket !== this.ws) return;
         this.terminal.writeln(`\x1b[32m[+] ${t('terminal.wsSendingCredentials')}\x1b[0m`);
         socket.send(
@@ -1108,13 +1103,7 @@ export class SSHTerminal {
       this.showConnectingBanner();
     }
 
-    const termStatus = document.getElementById('term-status');
-    if (termStatus)
-      SSHTerminal.renderStatusDot(
-        termStatus,
-        'w-2 h-2 bg-primary-container animate-pulse',
-        t('terminal.connecting')
-      );
+    this.onSessionConnecting?.();
 
     const handleOpen = () => {
       if (ws !== this.ws) return;
@@ -1219,13 +1208,6 @@ export class SSHTerminal {
             this.shareResumeChallengeMissing = false;
             this.terminal.writeln(`\x1b[32m[*] ${t('terminal.sessionResumed')}\x1b[0m`);
             this.enableRemoteCopy(socket);
-            const termStatus = document.getElementById('term-status');
-            if (termStatus)
-              SSHTerminal.renderStatusDot(
-                termStatus,
-                'w-2 h-2 bg-[var(--color-primary)]',
-                t('terminal.connected')
-              );
             this.onSessionReady?.(true);
             this.startHeartbeat();
             return;
@@ -1313,6 +1295,7 @@ export class SSHTerminal {
 
     this.ws.onclose = (event) => {
       if (socket !== this.ws) return;
+      socket.onopen = null;
       outputAck.dispose();
 
       this.authChallengeDialog?.dismiss();
@@ -1325,23 +1308,8 @@ export class SSHTerminal {
       this.terminal.writeln(
         `\x1b[33m[*] ${t('terminal.connectionClosed', { code: event.code })}\x1b[0m`
       );
-      const termStatus = document.getElementById('term-status');
-      if (termStatus)
-        SSHTerminal.renderStatusDot(
-          termStatus,
-          'w-2 h-2 bg-[var(--error)]',
-          t('terminal.disconnected')
-        );
-      const statusText = document.getElementById('status-text');
-      if (statusText)
-        SSHTerminal.renderStatusDot(
-          statusText,
-          'w-2 h-2 bg-surface-dot inline-block',
-          t('auth.statusOffline'),
-          'span'
-        );
-
       const willReconnect = event.code !== 1000 && this.hasReconnectStrategy();
+      if (!willReconnect && this.pendingHostKeyChangeSocket !== socket) this.lastConfig = null;
       this.onSessionClosed?.(event, willReconnect);
       if (willReconnect) {
         this.scheduleReconnect();
@@ -1781,6 +1749,7 @@ export class SSHTerminal {
 
   private resetActiveConnection(): void {
     this.authChallengeDialog?.dismiss();
+    this.connectionGeneration++;
     this.cancelPendingPaste();
     this.remoteCopy?.dispose();
     this.remoteCopy = null;
@@ -1794,6 +1763,7 @@ export class SSHTerminal {
 
     const socket = this.ws;
     this.ws = null;
+    if (socket) socket.onopen = null;
     this.sftpAttachUrl = null;
     this.trzszFilter = null;
     this.sessionReady = false;
@@ -1986,14 +1956,14 @@ export class SSHTerminal {
       } else if (this.reconnectWebSocketFactory) {
         this.terminal.writeln(`\x1b[32m[+] ${t('terminal.reconnecting')}\x1b[0m`);
         const reconnectFactory = this.reconnectWebSocketFactory;
+        const generation = this.connectionGeneration;
         try {
           const socket = await reconnectFactory();
           // 用户可能在令牌请求期间主动关闭标签或发起另一条连接。
           // 这时丢弃迟到的 socket，避免页面被已经取消的重连重新拉起。
           if (
-            this.reconnectWebSocketFactory !== reconnectFactory ||
-            !this.canReconnect ||
-            this.reconnectAttempts >= this.maxReconnectAttempts
+            generation !== this.connectionGeneration ||
+            !this.canReconnect
           ) {
             socket.close(1000);
             return;
@@ -2003,6 +1973,7 @@ export class SSHTerminal {
             reconnectFactory,
           });
         } catch {
+          if (generation !== this.connectionGeneration) return;
           this.terminal.writeln(`\x1b[31m[!] ${t('terminal.reconnectFailed')}\x1b[0m`);
           if (this.hasReconnectStrategy()) this.scheduleReconnect();
         }
@@ -2085,8 +2056,8 @@ export class SSHTerminal {
 
     let actualFilename = filename;
     if (!actualFilename) {
-      const host = this.lastConfig?.host || 'terminal';
-      const port = this.lastConfig?.port || '';
+      const host = this.lastHostInfo?.host ?? 'terminal';
+      const port = this.lastHostInfo?.port ?? '';
       const dateStr = new Date().toISOString().replace(/[:.]/g, '-');
       actualFilename = `${host}_${port}_${dateStr}.txt`;
     }

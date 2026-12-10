@@ -37,9 +37,9 @@ function isBlockedHost(host: string): boolean {
   // IPv6 未指定地址
   if (v6 === '::' || v6 === '0:0:0:0:0:0:0:0') return true;
   // IPv6 链路本地 (fe80::/10)
-  if (/^fe[89ab]/i.test(v6)) return true;
+  if (v6.includes(':') && /^fe[89ab]/i.test(v6)) return true;
   // IPv6 唯一本地 (fc00::/7)
-  if (/^f[cd]/i.test(v6)) return true;
+  if (v6.includes(':') && /^f[cd]/i.test(v6)) return true;
   // IPv4-mapped IPv6 (::ffff:127.0.0.1 等)
   const v4mapped = v6.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
   if (v4mapped) return isBlockedHost(v4mapped[1]);
@@ -54,6 +54,7 @@ interface DetachedSessionRecord {
   chainSessions: SSHSession[];
   detachedAt: number;
   graceTimeout: ReturnType<typeof setTimeout>;
+  releaseKeepalive?: () => void;
   sftpAttachUrl?: string;
   /** 认领时绑定的设备公钥（SPKI base64url）；存在时恢复必须通过挑战验签。 */
   devicePubKey?: string;
@@ -77,6 +78,20 @@ function resumeReject(status: number, error: string): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+const resumeTokenEncoder = new TextEncoder();
+
+function resumeTokenMatches(expected: string, supplied: string): boolean {
+  if (expected.length !== supplied.length) return false;
+  const a = resumeTokenEncoder.encode(expected);
+  const b = resumeTokenEncoder.encode(supplied);
+  if (a.length !== b.length) return false;
+  if (typeof crypto.subtle.timingSafeEqual === 'function') return crypto.subtle.timingSafeEqual(a, b);
+  // Some local WebCrypto providers do not implement the Workers extension.
+  let difference = 0;
+  for (let index = 0; index < a.length; index++) difference |= a[index] ^ b[index];
+  return difference === 0;
 }
 
 export class SSHSessionDO {
@@ -369,7 +384,7 @@ export class SSHSessionDO {
           this.cleanupDetachedSession(sessionId);
         }, SESSION_GRACE_PERIOD_MS);
 
-        this.detachedSessions.set(sessionId, {
+        const record: DetachedSessionRecord = {
           sessionId,
           resumeToken,
           session,
@@ -380,13 +395,18 @@ export class SSHSessionDO {
           devicePubKey: this.sessionToDeviceKey.get(session),
           usedNonces: new Set<string>(),
           previousResumeToken: this.sessionToPrevResumeToken.get(session),
-        });
+        };
+        this.detachedSessions.set(sessionId, record);
 
         // 保持后台受保护
         if (this.state.waitUntil) {
           this.state.waitUntil(
             new Promise<void>((resolve) => {
-              setTimeout(resolve, SESSION_GRACE_PERIOD_MS + 1000);
+              const timeout = setTimeout(resolve, SESSION_GRACE_PERIOD_MS + 1000);
+              record.releaseKeepalive = () => {
+                clearTimeout(timeout);
+                resolve();
+              };
             })
           );
         }
@@ -446,9 +466,9 @@ export class SSHSessionDO {
     // 上一代 token 重试；直接锁死会造成永久 403。新旧两代均需过后续校验。
     const currentResumeToken = detached.resumeToken;
     const previousResumeToken = detached.previousResumeToken;
-    const tokenIsCurrent = currentResumeToken === resumeToken;
+    const tokenIsCurrent = resumeTokenMatches(currentResumeToken, resumeToken);
     const tokenIsPrevious =
-      !tokenIsCurrent && previousResumeToken !== undefined && previousResumeToken === resumeToken;
+      !tokenIsCurrent && previousResumeToken !== undefined && resumeTokenMatches(previousResumeToken, resumeToken);
     if (!tokenIsCurrent && !tokenIsPrevious) {
       this.resumeDebug(`reject invalid_token sid=${sessionId.slice(0, 16)}`);
       void this.auditResumeDenied(detached, 'invalid_token');
@@ -477,6 +497,18 @@ export class SSHSessionDO {
         void this.auditResumeDenied(detached, verification.reason);
         return resumeReject(403, 'Device verification failed');
       }
+      // Consume the exact detached generation after verification. Another
+      // request, expiry or revocation may have removed it while we awaited.
+      if (this.detachedSessions.get(sessionId) !== detached) {
+        void this.auditResumeDenied(detached, 'record_replaced');
+        return resumeReject(409, 'Session is no longer available for resume');
+      }
+      if (Date.now() >= policy.sessionExpiresAt ||
+          Date.now() - detached.detachedAt >= SESSION_GRACE_PERIOD_MS) {
+        this.destroyDetachedRecord(sessionId, detached);
+        void this.auditResumeDenied(detached, 'expired');
+        return resumeReject(403, 'Share session expired');
+      }
     }
 
     // 全部验证通过：轮换 resume token；被替换的一代降级为“上一代”继续容忍一次，
@@ -490,6 +522,7 @@ export class SSHSessionDO {
 
     // 取消销毁定时器
     clearTimeout(detached.graceTimeout);
+    detached.releaseKeepalive?.();
     this.detachedSessions.delete(sessionId);
 
     const pair = new WebSocketPair();
@@ -608,6 +641,7 @@ export class SSHSessionDO {
   /** 彻底销毁一个 detached 记录：取消定时器、关闭链路并清空全部凭据映射。 */
   private destroyDetachedRecord(sessionId: string, record: DetachedSessionRecord): void {
     clearTimeout(record.graceTimeout);
+    record.releaseKeepalive?.();
     this.detachedSessions.delete(sessionId);
     for (const item of [...record.chainSessions].reverse()) {
       item.close(false);
@@ -919,7 +953,12 @@ export class SSHSessionDO {
 
       await session.startHandshake();
     } catch (error) {
+      const failedSession = this.sessions.get(ws);
       for (const session of [...chainSessions].reverse()) session.close();
+      if (failedSession) {
+        this.deleteAttachTokensForSession(failedSession);
+        this.forgetSessionCredentials(failedSession);
+      }
       this.sessionChains.delete(ws);
       this.sessions.delete(ws);
       const errMsg = error instanceof Error ? error.message : String(error);

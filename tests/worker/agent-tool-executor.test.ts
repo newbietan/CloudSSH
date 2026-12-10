@@ -315,4 +315,27 @@ describe('fetch_web_content — 安全只读网页读取与清洗', () => {
     expect(parsed.content).toContain('内容过长已截断');
     expect(parsed.content.length).toBeLessThan(17_000);
   });
+
+  it('docker_manage(logs) 拦截组合/简写 -f 与 --follow=1/TRUE/t，但放行 --follow=false 与 --tail', async () => {
+    const { executor, execCommand } = makeExecutor({ stdout: 'ok', stderr: '', exitCode: 0 });
+    for (const options of ['-fn 50', '-ftn100', '--follow=1', '--follow=TRUE', '--follow=t']) {
+      const parsed = JSON.parse(await executor.execute('docker_manage', {
+        action: 'logs',
+        target: 'web',
+        options,
+      }));
+      expect(parsed.blocked, options).toBe(true);
+    }
+    expect(execCommand).not.toHaveBeenCalled();
+
+    for (const options of ['--follow=false', '--tail 50']) {
+      const parsed = JSON.parse(await executor.execute('docker_manage', {
+        action: 'logs',
+        target: 'web',
+        options,
+      }));
+      expect(parsed.blocked, options).not.toBe(true);
+    }
+    expect(execCommand).toHaveBeenCalledTimes(2);
+  });
 });
