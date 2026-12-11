@@ -118,6 +118,7 @@ export class RdpWorkspace {
     const viewport = document.createElement('div');
     viewport.className = 'rdp-viewport';
     const bar = document.createElement('header');
+    bar.className = 'rdp-toolbar';
     const title = document.createElement('h1');
     title.textContent = t('rdp.desktopTitle');
     // showModal() would otherwise focus Back while Full screen is disabled.
@@ -126,7 +127,7 @@ export class RdpWorkspace {
     const button = (label: string) => {
       const item = document.createElement('button');
       item.type = 'button';
-      item.className = 'cyber-button text-primary';
+      item.className = 'rdp-tool-btn';
       item.textContent = label;
       return item;
     };

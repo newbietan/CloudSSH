@@ -1316,6 +1316,37 @@ test('the RDP workspace provides clipboard, shared-drive file transfer, shortcut
   const tools = workspace.locator('.rdp-tools');
   await expect(tools).toBeVisible();
 
+  await test.step('the toolbar is compact and uses the same neutral style for every action', async () => {
+    const layout = await workspace.locator('.rdp-toolbar').evaluate(el => {
+      const actions = el.querySelectorAll('.rdp-tool > summary, .rdp-audio-btn, :scope > button');
+      return {
+        height: el.getBoundingClientRect().height,
+        touch: matchMedia('(pointer: coarse)').matches,
+        actions: Array.from(actions, action => {
+          const { y, width, height } = action.getBoundingClientRect();
+          const style = getComputedStyle(action);
+          return {
+            y, width, height,
+            appearance: [style.backgroundColor, style.border, style.borderRadius, style.color, style.fontSize],
+          };
+        }),
+      };
+    });
+    expect(layout.actions).toHaveLength(6);
+    const [reference] = layout.actions;
+    for (const action of layout.actions) {
+      expect(action.appearance).toEqual(reference.appearance);
+      expect(action.height).toBeCloseTo(reference.height, 0);
+      if (layout.touch) {
+        expect(action.width).toBeGreaterThanOrEqual(36);
+        expect(action.height).toBeGreaterThanOrEqual(36);
+      } else {
+        expect(action.y).toBeCloseTo(reference.y, 0);
+      }
+    }
+    if (!layout.touch) expect(layout.height).toBeLessThanOrEqual(44);
+  });
+
   await test.step('shortcut menu dispatches Ctrl+Alt+Del to the desktop canvas', async () => {
     await canvas.evaluate((el: HTMLCanvasElement) => {
       el.dataset.shortcuts = '';

@@ -5940,29 +5940,33 @@ html[data-rdp-entry] #app-loading { display: none; }
   margin: 0; padding: 0; border: 0; display: flex; flex-direction: column;
   background: var(--bg); color: var(--text); overflow: hidden;
 }
-.rdp-workspace header {
+.rdp-toolbar {
+  --rdp-control-height: 30px;
+  --rdp-toolbar-start: max(.55rem, env(safe-area-inset-left));
+  --rdp-toolbar-end: max(.55rem, env(safe-area-inset-right));
   position: relative; z-index: 1;
-  display: flex; flex: none; align-items: center; gap: clamp(.25rem, 1vw, .75rem);
-  padding: .4rem max(.8rem, env(safe-area-inset-right)) .4rem max(.8rem, env(safe-area-inset-left));
+  display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: .25rem;
+  padding-block: .1875rem;
+  padding-inline: var(--rdp-toolbar-start) var(--rdp-toolbar-end);
   border-bottom: 1px solid var(--border); background: var(--bg-elevated); color: var(--accent);
 }
-.rdp-workspace header h1 {
+.rdp-toolbar > h1 {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: 1rem; font-weight: bold;
+  font-size: .875rem; font-weight: bold; line-height: 1.25;
 }
-.rdp-workspace header > button { flex: none; min-height: 40px; padding: 0 clamp(.4rem, 1.5vw, .9rem); }
-.rdp-tools { display: flex; flex: none; align-items: center; gap: clamp(.2rem, .7vw, .4rem); }
+.rdp-tools { display: flex; flex: none; align-items: center; gap: inherit; }
 .rdp-tools[hidden] { display: none; }
 .rdp-tool > summary, .rdp-tool-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: .25rem;
-  min-height: 36px; padding: 0 clamp(.35rem, 1vw, .65rem); border: 1px solid var(--border);
+  flex: none; min-height: var(--rdp-control-height); padding: 0 .5rem; border: 1px solid var(--border);
   border-radius: var(--control-radius); background: var(--bg); color: var(--text);
-  font-size: .8125rem; line-height: 1.2; white-space: nowrap; cursor: pointer; list-style: none;
+  font-size: .75rem; line-height: 1.25; white-space: nowrap; cursor: pointer; list-style: none;
 }
 .rdp-tool > summary::-webkit-details-marker { display: none; }
-.rdp-tool > summary:hover, .rdp-tool[open] > summary, .rdp-tool-btn:hover {
+.rdp-tool > summary:hover, .rdp-tool[open] > summary, .rdp-tool-btn:hover:not(:disabled) {
   background: var(--accent-bg); border-color: var(--accent); color: var(--accent);
 }
+.rdp-tool-btn:disabled { opacity: .55; cursor: default; }
 .rdp-tool > summary:focus-visible, .rdp-tool-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .rdp-tool-badge {
   display: inline-flex; align-items: center; justify-content: center;
@@ -5974,14 +5978,14 @@ html[data-rdp-entry] #app-loading { display: none; }
   font-size: .6875rem; font-weight: 700; line-height: 1;
 }
 .rdp-tool-panel {
-  position: absolute; inset-block-start: calc(100% + 4px); inset-inline-end: max(.8rem, env(safe-area-inset-right));
-  width: min(22rem, calc(100% - max(.8rem, env(safe-area-inset-left)) - max(.8rem, env(safe-area-inset-right))));
+  position: absolute; inset-block-start: calc(100% + 4px); inset-inline-end: var(--rdp-toolbar-end);
+  width: min(22rem, calc(100% - var(--rdp-toolbar-start) - var(--rdp-toolbar-end)));
   max-height: calc(100dvh - 64px - env(safe-area-inset-bottom)); overflow: auto; overscroll-behavior: contain;
   background: var(--app-modal-fill); color: var(--on-surface); border: 1px solid var(--border-strong);
   border-radius: var(--control-radius); box-shadow: var(--shadow-floating); padding: .65rem .8rem;
   font-size: .8125rem; line-height: 1.45; z-index: 2;
 }
-.rdp-shortcuts-panel { width: min(14rem, calc(100% - 1.6rem)); display: grid; gap: .3rem; }
+.rdp-shortcuts-panel { width: min(14rem, calc(100% - var(--rdp-toolbar-start) - var(--rdp-toolbar-end))); display: grid; gap: .3rem; }
 .rdp-shortcut-item {
   width: 100%; min-height: 32px; padding: .35rem .6rem; border: 1px solid var(--border);
   border-radius: var(--control-radius); background: var(--bg); color: var(--text);
@@ -6036,8 +6040,8 @@ html[data-rdp-entry] #app-loading { display: none; }
 .rdp-latency { min-width: 2rem; }
 .rdp-latency > summary {
   display: flex; align-items: center; justify-content: center; gap: .25rem;
-  min-height: 40px; padding-inline: .25rem; border-radius: var(--control-radius);
-  font: 12px/1.25 ui-monospace, monospace; font-variant-numeric: tabular-nums;
+  min-height: var(--rdp-control-height); padding-inline: .25rem; border-radius: var(--control-radius);
+  font: .75rem/1.25 ui-monospace, monospace; font-variant-numeric: tabular-nums;
   color: var(--text-muted); cursor: pointer; list-style: none;
 }
 .rdp-latency > summary::-webkit-details-marker { display: none; }
@@ -6050,8 +6054,8 @@ html[data-rdp-entry] #app-loading { display: none; }
 .rdp-latency > summary:hover, .rdp-latency[open] > summary { background: var(--accent-bg); color: var(--accent); }
 .rdp-latency > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .rdp-latency-panel {
-  position: absolute; inset-block-start: calc(100% + 4px); inset-inline-end: max(.8rem, env(safe-area-inset-right));
-  width: min(22rem, calc(100% - max(.8rem, env(safe-area-inset-left)) - max(.8rem, env(safe-area-inset-right))));
+  position: absolute; inset-block-start: calc(100% + 4px); inset-inline-end: var(--rdp-toolbar-end);
+  width: min(22rem, calc(100% - var(--rdp-toolbar-start) - var(--rdp-toolbar-end)));
   max-height: calc(100dvh - 64px - env(safe-area-inset-bottom)); overflow: auto; overscroll-behavior: contain;
   background: var(--app-modal-fill); color: var(--on-surface); border: 1px solid var(--border-strong);
   border-radius: var(--control-radius); box-shadow: var(--shadow-floating); padding: .65rem .85rem;
@@ -6066,24 +6070,21 @@ html[data-rdp-entry] #app-loading { display: none; }
   margin-top: .5rem; padding-top: .5rem; border-top: 1px solid var(--border); color: var(--on-surface-variant);
   font-size: .75rem;
 }
-@media (pointer: coarse), (max-width: 520px) {
-  .rdp-workspace header { flex-wrap: wrap; row-gap: .25rem; }
-  .rdp-tools { order: 10; flex: 1 0 100%; flex-wrap: wrap; justify-content: flex-start; }
-  .rdp-latency { min-width: 44px; }
-  .rdp-latency > summary { min-height: 44px; font-size: 11px; }
-  .rdp-tool > summary, .rdp-tool-btn { min-height: 36px; padding: 0 .45rem; font-size: 12px; }
+@media (max-width: 640px) {
+  .rdp-tools { order: 1; flex: 1 0 100%; flex-wrap: wrap; }
+}
+@media (pointer: coarse) {
+  .rdp-toolbar { --rdp-control-height: 36px; }
+  .rdp-tool > summary, .rdp-tool-btn { min-width: var(--rdp-control-height); }
 }
 .rdp-resolution {
-  flex: none; max-width: min(10rem, 33vw); min-height: 40px;
-  padding-inline-start: .35rem; border: 1px solid var(--border); border-radius: 5px;
-  background: var(--bg); color: var(--text); font-size: .8125rem;
+  flex: none; max-width: min(10rem, 28vw); min-height: var(--rdp-control-height);
+  padding-block: 0; padding-inline-start: .35rem; border: 1px solid var(--border); border-radius: var(--control-radius);
+  background: var(--bg); color: var(--text); font-size: .75rem; line-height: 1.25;
 }
-.rdp-shell:fullscreen header { padding-block: 1px; }
+.rdp-shell:fullscreen .rdp-toolbar { padding-block: 1px; }
 @media (pointer: fine) {
-  .rdp-shell:fullscreen header > :is(button, select),
-  .rdp-shell:fullscreen header .rdp-latency > summary,
-  .rdp-shell:fullscreen header .rdp-tool > summary,
-  .rdp-shell:fullscreen header .rdp-tool-btn { min-height: 28px; padding-block: 0; }
+  .rdp-shell:fullscreen .rdp-toolbar { --rdp-control-height: 28px; }
 }
 /* Fit the whole Windows canvas below the toolbar. Fullscreen itself does not resize
    the running iframe; an explicit resolution selection may change its logical size. */
