@@ -6066,10 +6066,6 @@ html[data-rdp-entry] #app-loading { display: none; }
   display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; padding-block: .15rem;
 }
 .rdp-latency-panel dd { font: .8125rem/1.5 ui-monospace, monospace; text-align: end; white-space: nowrap; }
-.rdp-latency-hint {
-  margin-top: .5rem; padding-top: .5rem; border-top: 1px solid var(--border); color: var(--on-surface-variant);
-  font-size: .75rem;
-}
 @media (max-width: 640px) {
   .rdp-tools { order: 1; flex: 1 0 100%; flex-wrap: wrap; }
 }

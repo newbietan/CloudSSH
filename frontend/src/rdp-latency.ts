@@ -42,9 +42,7 @@ export function createRdpLatencyMeter() {
   const windows = row('rdp.latencyRdp', 'rdp');
   const receive = row('rdp.latencyReceive', 'receive');
   const kinds = row('rdp.latencyIcePath', 'ice');
-  const hint = document.createElement('p');
-  hint.className = 'rdp-latency-hint';
-  panel.append(title, rows, hint);
+  panel.append(title, rows);
   element.append(summary, panel);
   const close = () => { element.open = false; };
   element.addEventListener('keydown', (event) => {
@@ -89,7 +87,6 @@ export function createRdpLatencyMeter() {
       const validTypes = types && candidateKinds.has(types[0]) && candidateKinds.has(types[1]);
       kinds.item.hidden = !peer || !validTypes;
       if (peer && validTypes) setText(kinds.value, `${types[0]} / ${types[1]}`);
-      setText(hint, t(peer ? 'rdp.latencyPeerHint' : 'rdp.latencyRelayHint'));
       element.hidden = false;
     },
   };
