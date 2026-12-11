@@ -202,13 +202,13 @@ test.describe('桌面视口', () => {
       });
       await snippets.open();
 
-      const widthOf = (id: string): number =>
-        Math.round(document.getElementById(id)!.getBoundingClientRect().width);
+      const widthOf = (selector: string): number =>
+        Math.round(document.querySelector(selector)!.getBoundingClientRect().width);
 
       return {
-        agent: widthOf('agent-panel'),
-        sftp: widthOf('sftp-panel'),
-        snippet: widthOf('snippet-panel'),
+        agent: widthOf('#agent-panel'),
+        sftp: widthOf('[data-sftp-panel]'),
+        snippet: widthOf('#snippet-panel'),
       };
     });
 

@@ -1,12 +1,7 @@
 import { connect } from 'cloudflare:sockets';
-import { RDP_FRAME, RDP_WINDOW, isPublicRdpIPv4, isRdpPort, isRdpTunnelHost, parseRdpDirectHost, readRdpJson } from '../rdp-schema';
-import { isBlockedIP } from './dns-check';
-import { resolveRdpDirectHost } from './rdp-direct-dns';
+import { RDP_FRAME, RDP_WINDOW, isRdpPort, isRdpTunnelHost, parseRdpDirectHost } from '../rdp-schema';
+import { RdpDirectDnsError, resolveRdpDirectHost } from './rdp-direct-dns';
 import type { RdpLease } from './rdp-store';
-
-// Tunnel carriers do not expose drain or peer acknowledgments to Workers.
-// Bound the worst-case queued writes over the lifetime (keyboard/display control only).
-const MAX_TUNNEL_UPLOAD = 8 * 1024 * 1024;
 
 export interface RdpTransport {
   read(deliver: (data: Uint8Array) => Promise<void>): Promise<void>;
@@ -14,34 +9,13 @@ export interface RdpTransport {
   close(): void;
 }
 
-function publicV6(value: string): boolean {
-  try {
-    const ip = new URL(`http://[${value}]/`).hostname.slice(1, -1);
-    return /^[23]/.test(ip) && !isBlockedIP(ip) && !/^(2001:(?:db8|0|10|20):|2001::|2002:|3fff:)/i.test(ip);
-  } catch { return false; }
-}
-
 export async function checkRdpTunnelHost(host: string, signal: AbortSignal): Promise<void> {
   if (!isRdpTunnelHost(host)) throw new Error('invalid_tunnel');
-  const answers = await Promise.all([1, 28].map(async (type) => {
-    const response = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`, {
-      headers: { Accept: 'application/dns-json' }, redirect: 'manual', signal,
-    });
-    if (!response.ok) throw new Error('dns_failed');
-    // Same bounded reader used for Worker requests; never buffer an unbounded DNS reply.
-    const json = await readRdpJson(response);
-    const result = json as { Status?: unknown; Answer?: { type?: unknown; data?: unknown }[] } | null;
-    if (!result || result.Status !== 0 || (result.Answer !== undefined && !Array.isArray(result.Answer))) throw new Error('dns_failed');
-    const ips: string[] = [];
-    for (const answer of result.Answer ?? []) {
-      if (answer?.type !== type) continue;
-      const ip = answer.data;
-      if (typeof ip !== 'string' || !(type === 1 ? isPublicRdpIPv4(ip) : publicV6(ip))) throw new Error('dns_blocked');
-      ips.push(ip);
-    }
-    return ips.length;
-  }));
-  if (answers[0] + answers[1] === 0) throw new Error('dns_failed');
+  try { await resolveRdpDirectHost(host, signal); }
+  catch (error) {
+    signal.throwIfAborted();
+    throw new Error(error instanceof RdpDirectDnsError && error.code === 'direct_dns_blocked' ? 'dns_blocked' : 'dns_failed');
+  }
 }
 
 type DirectSocket = ReturnType<typeof connect>;
@@ -141,13 +115,14 @@ export async function openRdpTransport(lease: RdpLease, signal: AbortSignal): Pr
     void response.body?.cancel().catch(() => {});
     throw new Error('tunnel_unavailable');
   }
-  const ws: WebSocket = upstream;
+  const ws: WebSocket & { readonly bufferedAmount?: number } = upstream;
+  const initialQueue = ws.bufferedAmount;
+  const observesQueue = typeof initialQueue === 'number' && Number.isSafeInteger(initialQueue) && initialQueue >= 0;
   ws.binaryType = 'arraybuffer';
   let closed = false;
   let receiver: ((data: Uint8Array) => Promise<void>) | undefined;
   let chain = Promise.resolve();
   let queued = 0;
-  let uploaded = 0;
   let resolveDone!: () => void;
   let rejectDone!: (error: Error) => void;
   const done = new Promise<void>((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
@@ -179,13 +154,24 @@ export async function openRdpTransport(lease: RdpLease, signal: AbortSignal): Pr
   return {
     read(deliver) { receiver = deliver; return done; },
     async write(data) {
-      if (closed || data.length > RDP_FRAME || uploaded + data.length > MAX_TUNNEL_UPLOAD) {
-        throw new Error('tunnel_write_limit');
-      }
-      uploaded += data.length;
+      if (closed || data.length > RDP_FRAME) throw new Error('tunnel_write_limit');
       // Cloudflared uses a 16 KiB per-message copy buffer. This is the TLS byte stream, not RDP PDUs.
+      if (observesQueue) {
+        const deadline = Date.now() + 25_000;
+        // The runtime only reports pending output; there is no drain event. The relay serializes writes.
+        for (;;) {
+          const pending = ws.bufferedAmount;
+          if (closed || typeof pending !== 'number' || !Number.isSafeInteger(pending) || pending < 0) throw new Error('tunnel_closed');
+          if (pending + data.length <= RDP_WINDOW) break;
+          if (Date.now() >= deadline) throw new Error('tunnel_write_timeout');
+          await new Promise(resolve => setTimeout(resolve, 8));
+        }
+        ws.send(data);
+        return;
+      }
+      // Workers WebSockets do not expose bufferedAmount; retain carrier pacing while rdp-relay
+      // bounds unacknowledged inbound bytes via RDP_WINDOW so large transfers are never capped at 8 MiB.
       ws.send(data);
-      // Worker WebSockets have no writable drain signal; rate limit the carrier ingress.
       if (data.length >= 1024) await new Promise(resolve => setTimeout(resolve, Math.ceil(data.length / 1024)));
     },
     close,

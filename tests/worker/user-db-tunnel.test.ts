@@ -19,6 +19,7 @@ class FakeSql {
   exec(query: string, ...values: unknown[]): { toArray: () => unknown[] } {
     this.statements.push({ query, values });
 
+    if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
     if (query.includes('PRAGMA table_info(servers)')) {
       return {
         toArray: () => [
@@ -71,50 +72,25 @@ class FakeSql {
       return { toArray: () => [] };
     }
     if (query.startsWith('UPDATE servers SET')) {
-      if (this.storedServer) {
-        if (values.includes('direct')) {
-          this.storedServer.transport_type = 'direct';
-          this.storedServer.cf_tunnel_host = null;
-          this.storedServer.cf_access_client_id = null;
-          this.storedServer.cf_access_client_secret = null;
-        }
+      const row = this.storedServer;
+      if (!row || !query.includes('RETURNING') || values.at(-2) !== row.id || values.at(-1) !== row.user_id) {
+        return { toArray: () => [] };
       }
-      return { toArray: () => [] };
+      if (values.includes('direct')) {
+        row.transport_type = 'direct';
+        row.cf_tunnel_host = null;
+        row.cf_access_client_id = null;
+        row.cf_access_client_secret = null;
+      }
+      return { toArray: () => [{ ...row }] };
     }
     if (
-      query.includes('SELECT user_id, host, port, auth_method,') &&
-      query.includes('FROM servers WHERE id = ?')
+      (query.startsWith('SELECT ') && query.includes('FROM servers WHERE id = ?')) ||
+      query.includes('SELECT s.*,')
     ) {
-      return {
-        toArray: () => [
-          {
-            user_id: 7,
-            host: this.storedServer?.host ?? 'ssh.example.com',
-            port: 22,
-            auth_method: 'password',
-            credential_id: null,
-            region: null,
-            inferred_hint: null,
-            jump_server_id: null,
-            transport_type: this.storedServer?.transport_type ?? 'cf_tunnel',
-            cf_tunnel_host: this.storedServer?.cf_tunnel_host ?? 'ssh.example.com',
-            cf_access_client_id: this.storedServer?.cf_access_client_id ?? 'client-id',
-            cf_access_client_secret: this.storedServer?.cf_access_client_secret ?? 'enc-secret',
-          },
-        ],
-      };
+      return { toArray: () => (this.storedServer?.id === values[0] ? [{ ...this.storedServer }] : []) };
     }
-    if (
-      query.includes('SELECT * FROM servers WHERE id = ?') ||
-      query.includes('SELECT s.*,') ||
-      query === 'SELECT user_id, credential_id FROM servers WHERE id = ?'
-    ) {
-      return { toArray: () => (this.storedServer ? [this.storedServer] : []) };
-    }
-    if (
-      query.includes('FROM servers WHERE id = ?') ||
-      (query.includes('FROM servers s') && query.includes('WHERE s.id = ?'))
-    ) {
+    if (query.includes('FROM servers s') && query.includes('WHERE s.id = ?')) {
       return { toArray: () => [this.serverRow()] };
     }
     if (

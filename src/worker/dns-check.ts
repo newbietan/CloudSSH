@@ -52,6 +52,32 @@ function isIPLiteral(hostname: string): boolean {
   return isIPv4Literal(hostname) || isIPv6Literal(hostname);
 }
 
+export function normalizeNetworkHostname(hostname: string): string | null {
+  const trimmed = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!trimmed || trimmed.startsWith('.') || trimmed.endsWith('..') || /[\s/@#?\\%\[\]]/.test(trimmed)) {
+    return null;
+  }
+  const host = trimmed.replace(/\.$/, '');
+  if (!host || host.includes('..')) return null;
+  try {
+    const authority = isIPv6Literal(host) ? `[${host}]` : host;
+    const parsed = new URL(`http://${authority}`).hostname.replace(/^\[|\]$/g, '');
+    if (!parsed || parsed.startsWith('.') || parsed.endsWith('.') || parsed.includes('..')) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function isReservedHostname(host: string): boolean {
+  return host === 'localhost' || host.endsWith('.localhost') ||
+    host === 'ip6-localhost' || host === 'ip6-loopback' ||
+    host === 'broadcasthost' ||
+    host === 'metadata.google.internal' || host === 'metadata.goog';
+}
+
 // ──────────────────────── Unified IP block list ────────────────────────
 
 /**
@@ -64,13 +90,16 @@ export function isBlockedIP(ip: string): boolean {
   const h = ip
     .toLowerCase()
     .trim()
-    .replace(/^\[|\]$/g, '');
+    .replace(/^\[|\]$/g, '')
+    .split('%', 1)[0];
 
   // ---- IPv4 ----
   if (isIPv4Literal(h)) {
     if (h === '0.0.0.0' || h === '255.255.255.255') return true;
     if (/^(127\.|10\.|0\.|192\.168\.|169\.254\.)/.test(h)) return true;
     if (/^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(h)) return true;
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true;
+    if (Number(h.split('.', 1)[0]) >= 224) return true;
     return false;
   }
 
@@ -89,6 +118,8 @@ export function isBlockedIP(ip: string): boolean {
   // IPv4-mapped IPv6 — block ALL ::ffff: forms (covers dotted-decimal
   // '::ffff:127.0.0.1' AND hex '::ffff:7f00:1')
   if (/^::ffff:/.test(normalized)) return true;
+  if (/^::(?:[0-9a-f]{1,4}:)?[0-9a-f]{1,4}$/.test(normalized)) return true;
+  if (/^(?:ff[0-9a-f]{2}:|64:ff9b::|64:ff9b:1:)/.test(normalized)) return true;
 
   return false;
 }
@@ -114,71 +145,60 @@ function normalizeIPv6(addr: string): string {
  * Returns an empty array for IP literals (no DNS needed) or on failure.
  * Results are cached for DNS_CACHE_TTL to minimise latency on repeated calls.
  */
-async function resolveHostname(hostname: string): Promise<string[]> {
+class TruncatedDnsResponseError extends Error {
+  constructor(readonly partialAnswers: string[]) {
+    super('DNS response truncated');
+  }
+}
+
+async function resolveHostname(hostname: string): Promise<{ ips: string[]; truncated: boolean }> {
   // IP literals need no DNS — caller already ran the string-based check
-  if (isIPLiteral(hostname)) return [];
+  if (isIPLiteral(hostname)) return { ips: [], truncated: false };
 
   // Cache lookup
   const cached = DNS_CACHE.get(hostname);
   if (cached && Date.now() < cached.expiresAt) {
-    return cached.ips;
+    return { ips: cached.ips, truncated: false };
   }
 
+  const name = encodeURIComponent(hostname);
+  const outcomes = await Promise.allSettled([resolveRecord(name, 'A', 1), resolveRecord(name, 'AAAA', 28)]);
   const ips: string[] = [];
-
-  try {
-    // Resolve A + AAAA in parallel via Cloudflare DoH JSON API
-    const dohBase = 'https://cloudflare-dns.com/dns-query';
-    const [aRes, aaaaRes] = await Promise.all([
-      fetch(`${dohBase}?name=${encodeURIComponent(hostname)}&type=A`, {
-        headers: { Accept: 'application/dns-json' },
-        signal: AbortSignal.timeout(DOH_TIMEOUT_MS),
-        // Edge-cache the DNS response to cut latency on repeated lookups
-        cf: { cacheTtl: 60, cacheEverything: true } as any,
-      }),
-      fetch(`${dohBase}?name=${encodeURIComponent(hostname)}&type=AAAA`, {
-        headers: { Accept: 'application/dns-json' },
-        signal: AbortSignal.timeout(DOH_TIMEOUT_MS),
-        cf: { cacheTtl: 60, cacheEverything: true } as any,
-      }),
-    ]);
-
-    if (aRes.ok) {
-      const data = await aRes.json<{
-        Status: number;
-        Answer?: Array<{ type: number; data: string }>;
-      }>();
-      if (data.Status === 0) {
-        // NOERROR
-        for (const a of data.Answer ?? []) {
-          if (a.type === 1) ips.push(a.data); // A record
-        }
-      }
+  let truncated = false;
+  for (const result of outcomes) {
+    if (result.status === 'fulfilled') {
+      ips.push(...result.value);
+    } else if (result.reason instanceof TruncatedDnsResponseError) {
+      truncated = true;
+      ips.push(...result.reason.partialAnswers);
     }
-
-    if (aaaaRes.ok) {
-      const data = await aaaaRes.json<{
-        Status: number;
-        Answer?: Array<{ type: number; data: string }>;
-      }>();
-      if (data.Status === 0) {
-        // NOERROR
-        for (const a of data.Answer ?? []) {
-          if (a.type === 28) ips.push(a.data); // AAAA record
-        }
-      }
-    }
-  } catch {
-    // DNS resolution failed — return empty array (fail-open).
-    // The string-based check + redirect:manual are still in place.
-    // A failed DNS lookup cannot be used for rebinding (the connection
-    // itself would also fail to resolve).
   }
+  // Keep any successful family for this check, but retry both after a partial outage or truncation.
+  if (!truncated && ips.length && outcomes.every((result) => result.status === 'fulfilled')) {
+    evictCacheIfNeeded();
+    DNS_CACHE.set(hostname, { ips, expiresAt: Date.now() + DNS_CACHE_TTL });
+  }
+  return { ips, truncated };
+}
 
-  // Cache even empty results to avoid hammering DoH on persistent failures
-  evictCacheIfNeeded();
-  DNS_CACHE.set(hostname, { ips, expiresAt: Date.now() + DNS_CACHE_TTL });
-  return ips;
+async function resolveRecord(name: string, type: 'A' | 'AAAA', code: number): Promise<string[]> {
+  const response = await fetch(`https://cloudflare-dns.com/dns-query?name=${name}&type=${type}`, {
+    headers: { Accept: 'application/dns-json' },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(DOH_TIMEOUT_MS),
+    cf: { cacheTtl: 0 },
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error('DNS request failed');
+  }
+  const data = await response.json<{ Status: number; TC?: boolean; Answer?: { type: number; data: string }[] }>();
+  const answers = (data.Answer ?? [])
+    .filter((answer) => answer.type === code && typeof answer.data === 'string')
+    .map((answer) => answer.data);
+  if (data.TC) throw new TruncatedDnsResponseError(answers);
+  if (data.Status !== 0) throw new Error('DNS response incomplete');
+  return answers;
 }
 
 // ──────────────────────── Public API ────────────────────────
@@ -195,10 +215,10 @@ async function resolveHostname(hostname: string): Promise<string[]> {
 export async function checkHostResolved(
   hostname: string
 ): Promise<{ blocked: boolean; reason?: string }> {
-  const cleanHost = hostname
-    .toLowerCase()
-    .trim()
-    .replace(/^\[|\]$/g, '');
+  const cleanHost = normalizeNetworkHostname(hostname);
+  if (!cleanHost || isReservedHostname(cleanHost)) {
+    return { blocked: true, reason: '禁止连接无效或保留主机名 (SSRF 防护)' };
+  }
 
   if (isIPLiteral(cleanHost)) {
     // IP literal — re-check with unified isBlockedIP (catches IPv6 edge cases
@@ -210,7 +230,7 @@ export async function checkHostResolved(
   }
 
   // Domain — resolve and check every IP
-  const ips = await resolveHostname(cleanHost);
+  const { ips, truncated } = await resolveHostname(cleanHost);
 
   for (const ip of ips) {
     if (isBlockedIP(ip)) {
@@ -219,6 +239,13 @@ export async function checkHostResolved(
         reason: `域名 ${hostname} 解析到内网或保留地址 ${ip} (SSRF 防护)`,
       };
     }
+  }
+
+  if (truncated) {
+    return {
+      blocked: true,
+      reason: `域名 ${hostname} DNS 响应被截断，无法完成安全校验 (SSRF 防护)`,
+    };
   }
 
   return { blocked: false };

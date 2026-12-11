@@ -20,8 +20,10 @@ func desktopSendBudget(cwnd uint32) uint64 {
 // The browser ACKs WASM reads (not JS delivery). Keep that credit independent of SCTP's send budget.
 func attachStream(ctx context.Context, dc *webrtc.DataChannel, dial func() (net.Conn, error), selected func() (string, string, bool), congestionWindow func() uint32, connected func(), fail func(string)) {
 	var mu sync.Mutex
+	var ackMu sync.Mutex
 	var tcp net.Conn
-	var sent, ack, received uint64
+	var sent, ack, received, ackSent, lastDispatchedAck uint64
+	var ackTimer *time.Timer
 	wake := make(chan struct{}, 1)
 	writable := func() {
 		select {
@@ -75,6 +77,24 @@ func attachStream(ctx context.Context, dc *webrtc.DataChannel, dial func() (net.
 		}
 		return true
 	}
+	sendAck := func(bytes uint64) {
+		ackMu.Lock()
+		defer ackMu.Unlock()
+		if bytes <= lastDispatchedAck || ctx.Err() != nil {
+			return
+		}
+		lastDispatchedAck = bytes
+		writeControl(map[string]any{"type": "ack", "bytes": bytes})
+	}
+	stopAck := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		if ackTimer != nil {
+			ackTimer.Stop()
+			ackTimer = nil
+		}
+		mu.Unlock()
+	})
+	_ = stopAck
 	dc.OnClose(func() { fail("data channel closed") })
 	dc.OnError(func(error) { fail("data channel failed") })
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {
@@ -133,8 +153,41 @@ func attachStream(ctx context.Context, dc *webrtc.DataChannel, dial func() (net.
 			return
 		}
 		// Pion invokes OnMessage sequentially for this single ordered channel.
+		var flush *uint64
+		mu.Lock()
 		received += uint64(n)
-		writeControl(map[string]any{"type": "ack", "bytes": received})
+		if received-ackSent >= 4*frame {
+			if ackTimer != nil {
+				ackTimer.Stop()
+				ackTimer = nil
+			}
+			ackSent = received
+			v := ackSent
+			flush = &v
+		} else if ackTimer == nil && ctx.Err() == nil {
+			var t *time.Timer
+			t = time.AfterFunc(12*time.Millisecond, func() {
+				mu.Lock()
+				if ackTimer != t {
+					mu.Unlock()
+					return
+				}
+				ackTimer = nil
+				if ctx.Err() != nil || received <= ackSent {
+					mu.Unlock()
+					return
+				}
+				ackSent = received
+				v := ackSent
+				mu.Unlock()
+				sendAck(v)
+			})
+			ackTimer = t
+		}
+		mu.Unlock()
+		if flush != nil {
+			sendAck(*flush)
+		}
 	})
 	dc.OnOpen(func() {
 		local, remote, ok := selected()

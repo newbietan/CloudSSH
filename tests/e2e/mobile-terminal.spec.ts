@@ -29,20 +29,22 @@ test('窄屏匿名连接表单不横向溢出且输入框避免 iOS 自动缩放
 
 test('移动端终端使用紧凑布局并提供完整快捷键入口', async ({ page }) => {
   await mockAnonymousSession(page);
-  await page.goto('/?lang=zh-CN');
-  // 必须等匿名会话真实渲染完成再做手工 DOM 提示：init() 在 /api/auth/me 返回后
-  // 会调用 showAuthSection() → deactivateTerminalView() 重新隐藏 #terminal-section，
-  // 若早于该时机提升就会偶发被覆盖（并行执行时表现为 #mobile-terminal-toolbar 隐藏）。
-  await expect(page.locator('#connection-form')).toBeVisible();
-
-  await page.evaluate(() => {
-    document.getElementById('auth-section')?.classList.add('hidden');
-    const section = document.getElementById('terminal-section')!;
-    section.classList.remove('hidden');
-    section.classList.add('flex');
-    document.body.classList.add('terminal-active');
+  await page.route((url) => url.pathname === '/api/known-hosts', (route) =>
+    route.request().method() === 'GET' ? route.fulfill({ json: null }) : route.fallback()
+  );
+  await page.routeWebSocket('**/api/ssh', (socket) => {
+    socket.onMessage((message) => {
+      if (typeof message !== 'string') return;
+      const frame = JSON.parse(message);
+      if (frame.host) socket.send(JSON.stringify({ type: 'status', event: 'shell_ready' }));
+    });
   });
+  await page.goto('/?lang=zh-CN');
+  await page.locator('#host').fill('example.test');
+  await page.locator('#username').fill('fixture');
+  await page.locator('#connect-btn').click();
 
+  await expect(page.locator('body')).toHaveClass(/\bterminal-active\b/);
   await expect(page.locator('#mobile-terminal-toolbar')).toBeVisible();
   await expect(page.locator('#theme-selector')).toBeHidden();
   await expect(page.locator('.terminal-footer')).toBeHidden();
@@ -387,7 +389,7 @@ test('移动端 Agent 可返回终端且 SFTP 面板占满可用区域', async (
     (window as any).__mobileAgentPanel = agent;
 
     const sftp = document.createElement('div');
-    sftp.id = 'sftp-panel';
+    sftp.setAttribute('data-sftp-panel', '');
     sftp.style.cssText = 'position:fixed;top:0;right:0;';
     document.body.appendChild(sftp);
 
@@ -420,7 +422,7 @@ test('移动端 Agent 可返回终端且 SFTP 面板占满可用区域', async (
   await expect(backButton).toContainText('返回终端');
   await expect(backButton).toHaveAttribute('title', '返回终端');
   await expect(backButton).toHaveAttribute('aria-label', '返回终端');
-  await page.locator('#sftp-panel').evaluate((element) => element.remove());
+  await page.locator('[data-sftp-panel]').evaluate((element) => element.remove());
   await backButton.click();
   await expect(page.locator('#agent-panel')).toBeHidden();
   await expect(page.locator('#terminal-wrapper')).toBeVisible();

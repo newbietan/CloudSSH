@@ -41,6 +41,8 @@ interface TerminalFillTarget {
 }
 
 // Configure marked once at module load: GFM enabled, custom renderer for theme-aware styling
+let inlineLinkDepth = 0;
+
 marked.use({
   gfm: true,
   renderer: {
@@ -61,13 +63,23 @@ marked.use({
     codespan({ text }: Tokens.Codespan) {
       return `<code class="agent-md-inline-code">${escapeHtml(text)}</code>`;
     },
-    link({ href, title, text }: Tokens.Link) {
+    link({ href, title, tokens }: Tokens.Link) {
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
-      return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noopener noreferrer" class="agent-md-link">${text}</a>`;
+      inlineLinkDepth++;
+      try {
+        return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noopener noreferrer" class="agent-md-link">${this.parser.parseInline(tokens)}</a>`;
+      } finally {
+        inlineLinkDepth--;
+      }
     },
     image({ href, title, text }: Tokens.Image) {
+      const label = escapeHtml(text || title || href);
+      if (inlineLinkDepth > 0) return label;
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
-      return `<img src="${escapeHtml(href)}"${titleAttr} alt="${escapeHtml(text)}" class="agent-md-img" loading="lazy">`;
+      return `<a href="${escapeHtml(href)}"${titleAttr} target="_blank" rel="noopener noreferrer" class="agent-md-link">${label}</a>`;
+    },
+    html({ text }: Tokens.HTML | Tokens.Tag) {
+      return escapeHtml(text);
     },
   },
 });
@@ -95,6 +107,7 @@ export interface AgentReconnectCarryover {
 
 /** 30 分钟断点续接窗口（与服务端 CONSECUTIVE_TASK_WINDOW_MS 连续任务合并窗口严格对齐） */
 const SESSION_DRAFT_TTL_MS = 30 * 60 * 1000;
+const SECRET_MASK = '••••••••••••••••';
 
 export class AgentPanel {
   private panelEl: HTMLElement | null = null;
@@ -123,7 +136,10 @@ export class AgentPanel {
   private fillTerminalInput: ((command: string) => boolean) | null = null;
   private onLayoutChange?: () => void;
   private streamingEl: HTMLElement | null = null;
-  private streamingText: string = '';
+  private streamingNode: Text | null = null;
+  private scrollFrame: number | null = null;
+  private followMessages = true;
+  private autoScrollTop: number | null = null;
   private thinkingProcessEl: HTMLElement | null = null;
   private thinkingStepsEl: HTMLElement | null = null;
   private thinkingCurrentEl: HTMLElement | null = null;
@@ -150,6 +166,7 @@ export class AgentPanel {
   private isMemoryDrawerOpen: boolean = false;
   private activeMemoryTab: 'workLog' | 'knowledge' = 'workLog';
   private unifiedMemory: UnifiedServerMemory = { workLogs: [], knowledge: [] };
+  private memoryRequestId = 0;
   private isBatchMode: boolean = false;
   private selectedKnowledgeIds: Set<number> = new Set();
   private collapsedDateGroups: Set<string> = new Set(['older']);
@@ -236,9 +253,11 @@ export class AgentPanel {
   setServerId(serverId?: number): void {
     const prevServerId = this.serverId;
     this.serverId = serverId;
-    this.revealedSecretIds.clear();
-    this.exitBatchMode();
     if (prevServerId !== serverId) {
+      this.memoryRequestId++;
+      this.revealedSecretIds.clear();
+      this.unifiedMemory = { workLogs: [], knowledge: [] };
+      this.closeAddKnowledgeForm();
       this.restoredUserCount = 0;
       this.needsResumeContext = false;
       this.pendingResumeInterrupted = false;
@@ -248,6 +267,8 @@ export class AgentPanel {
       this.setConfirmedSession(false);
       this.loadSessionDraft();
     }
+    this.exitBatchMode();
+    if (prevServerId !== serverId) this.renderMemoryContent();
     if (this.isMemoryDrawerOpen) {
       void this.fetchServerMemory();
     } else if (this.isVisible && this.serverId) {
@@ -275,7 +296,7 @@ export class AgentPanel {
       .filter((label) => typeof label === 'string' && label.trim().length > 0)
       .slice(-12);
     const steps = liveSteps.length > 0 ? liveSteps : this.pendingResumeSteps.slice(-12);
-    const partial = boundAgentUtf8(this.streamingText.trim() || this.pendingPartialResponse, 2048);
+    const partial = boundAgentUtf8((this.streamingNode?.data ?? '').trim() || this.pendingPartialResponse, 2048);
     return { steps, partial };
   }
 
@@ -347,7 +368,7 @@ export class AgentPanel {
     if (state.requestId !== this.activeRequestId) {
       this.markLastActiveMessageAborted();
       this.streamingEl = null;
-      this.streamingText = '';
+      this.streamingNode = null;
       this.removeThinkingProcess();
       this.completedTextId = 0;
       this.streamingTextId = 0;
@@ -369,7 +390,7 @@ export class AgentPanel {
         this.handleStreamEnd(text);
         this.completedTextId = state.textId;
       } else {
-        this.streamingText = '';
+        if (this.streamingNode) this.streamingNode.data = '';
         this.handleStreamChunk(text);
         this.streamingTextId = state.textId;
       }
@@ -555,6 +576,15 @@ export class AgentPanel {
       onClose: () => this.hide(),
     });
     this.messagesEl = this.panelEl.querySelector('#agent-messages');
+    this.messagesEl?.addEventListener('scroll', () => {
+      const messages = this.messagesEl;
+      if (!messages?.clientHeight) return;
+      if (this.autoScrollTop !== null && Math.abs(messages.scrollTop - this.autoScrollTop) <= 1) {
+        return;
+      }
+      this.autoScrollTop = null;
+      this.followMessages = messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 48;
+    }, { passive: true });
     this.contextEl = this.panelEl.querySelector('#agent-context');
     this.inputEl = this.panelEl.querySelector('#agent-input') as HTMLTextAreaElement;
     this.sendBtn = this.panelEl.querySelector('#agent-send-btn');
@@ -686,6 +716,7 @@ export class AgentPanel {
     document.body.classList.add('agent-panel-open');
     this.inputEl?.focus();
     if (this.serverId) void this.fetchServerMemory();
+    this.scrollToBottom();
     requestAnimationFrame(() => this.onLayoutChange?.());
   }
 
@@ -879,7 +910,7 @@ export class AgentPanel {
 
     // Reset streaming + thinking process state
     this.streamingEl = null;
-    this.streamingText = '';
+    this.streamingNode = null;
     this.removeThinkingProcess();
     this.thinkingStepCount = 0;
     this.livePreviewCache = [];
@@ -969,7 +1000,7 @@ export class AgentPanel {
     if (this.streamingEl) {
       this.streamingEl.remove();
       this.streamingEl = null;
-      this.streamingText = '';
+      this.streamingNode = null;
     }
   }
 
@@ -1012,7 +1043,7 @@ export class AgentPanel {
       this.messagesEl.innerHTML = '';
     }
     this.streamingEl = null;
-    this.streamingText = '';
+    this.streamingNode = null;
     this.removeThinkingProcess();
     this.removeResumeChip();
     this.thinkingStepCount = 0;
@@ -1128,12 +1159,13 @@ export class AgentPanel {
     this.ensureThinkingProcess();
     this.reactivateThinkingProcess();
     const cmd = args?.command || '';
+    const previewArgs = tool === 'write_file' ? { path: typeof args?.path === 'string' ? args.path : undefined } : args;
     const label =
       tool === 'ask_user_confirmation'
         ? t('agent.requestConfirmation')
         : tool === 'execute_command' && cmd
           ? `$ ${cmd}`
-          : `${tool}(${JSON.stringify(args || {})})`;
+          : `${tool}(${JSON.stringify(previewArgs || {})})`;
     this.addThinkingStep(tool, label);
     this.updateLivePreview(label);
     if (this.isAgentRunning) this.saveSessionDraft(true);
@@ -1303,7 +1335,7 @@ export class AgentPanel {
     if (this.streamingEl) {
       this.streamingEl.remove();
       this.streamingEl = null;
-      this.streamingText = '';
+      this.streamingNode = null;
     }
     this.collapseThinkingProcess();
     this.sessionMessages.push({ role: 'response', content: content || '' });
@@ -1312,12 +1344,8 @@ export class AgentPanel {
   }
 
   private handleStreamChunk(content: string): void {
-    // First chunk: collapse thinking, create the streaming message element
     if (!this.streamingEl) {
       this.collapseThinkingProcess();
-    }
-    if (!this.streamingEl) {
-      this.streamingText = '';
       const el = document.createElement('div');
       el.className = 'agent-message agent-response';
 
@@ -1333,49 +1361,35 @@ export class AgentPanel {
         </div>
       `;
 
+      const cursor = document.createElement('span');
+      cursor.className = 'streaming-cursor';
+      cursor.setAttribute('aria-hidden', 'true');
+      this.streamingNode = document.createTextNode('');
+      el.querySelector('.agent-md-content')!.append(this.streamingNode, cursor);
       this.streamingEl = el;
       this.messagesEl?.appendChild(el);
     }
 
-    // Append plain text as it arrives; keep a live blinking cursor visible
-    this.streamingText += content;
-    const contentEl = this.streamingEl.querySelector('.agent-md-content');
-    if (contentEl) {
-      contentEl.textContent = this.streamingText;
-      if (!contentEl.querySelector('.streaming-cursor')) {
-        const cursor = document.createElement('span');
-        cursor.className = 'streaming-cursor';
-        contentEl.appendChild(cursor);
-      }
-    }
+    this.streamingNode?.appendData(content);
     this.scrollToBottom();
   }
 
   private handleStreamEnd(content: string): void {
     if (this.streamingEl) {
-      const finalContent = content || this.streamingText || '';
+      const finalContent = content || this.streamingNode?.data || '';
       // Remove raw text + cursor, replace with fully parsed Markdown
       const contentEl = this.streamingEl.querySelector('.agent-md-content');
       if (contentEl) {
         contentEl.classList.remove('whitespace-pre-wrap');
-        // renderMarkdown() wraps output in its own .agent-md-content div,
-        // so we extract the inner HTML to avoid nesting.
-        const tmp = document.createElement('div');
-        tmp.innerHTML = this.renderMarkdown(finalContent);
-        const inner = tmp.querySelector('.agent-md-content');
-        if (inner) {
-          // Sanitized renderMarkdown output only; missing wrapper falls back to text.
-          contentEl.innerHTML = inner.innerHTML;
-        } else {
-          contentEl.textContent = finalContent;
-        }
+        contentEl.innerHTML = this.renderMarkdown(finalContent);
         this.enhanceCodeBlocks(contentEl);
       }
       this.attachResponseActions(this.streamingEl, finalContent);
       this.sessionMessages.push({ role: 'response', content: finalContent });
       this.saveSessionDraft(this.isAgentRunning);
       this.streamingEl = null;
-      this.streamingText = '';
+      this.streamingNode = null;
+      this.scrollToBottom();
     } else {
       // Fallback: no streaming element (e.g., empty response)
       this.addAgentResponse(content || '');
@@ -1386,7 +1400,7 @@ export class AgentPanel {
     if (this.streamingEl) {
       this.streamingEl.remove();
       this.streamingEl = null;
-      this.streamingText = '';
+      this.streamingNode = null;
     }
     this.collapseThinkingProcess();
     this.sessionMessages.push({ role: 'error', content: message || t('feedback.danger') });
@@ -1559,10 +1573,10 @@ export class AgentPanel {
   private convertStreamToThoughtStep(): void {
     if (!this.streamingEl) return;
 
-    const thoughts = this.streamingText.trim();
+    const thoughts = (this.streamingNode?.data ?? '').trim();
     this.streamingEl.remove();
     this.streamingEl = null;
-    this.streamingText = '';
+    this.streamingNode = null;
 
     if (thoughts && this.thinkingProcessEl) {
       // 重新激活思考面板
@@ -1610,7 +1624,7 @@ export class AgentPanel {
 
     let renderedContent: string;
     if (isAgent) {
-      renderedContent = this.renderMarkdown(content || '');
+      renderedContent = `<div class="agent-md-content">${this.renderMarkdown(content || '')}</div>`;
     } else if (isExecuting) {
       renderedContent = `<div class="font-code text-[11px]" style="color:${themeColor};white-space:pre-wrap;word-break:break-all;">${escapeHtml(content)}</div>`;
     } else {
@@ -1640,7 +1654,7 @@ export class AgentPanel {
       this.enhanceCodeBlocks(el);
       this.attachResponseActions(el, content);
     }
-    this.scrollToBottom();
+    this.scrollToBottom(isUser && !options.restored);
   }
 
   private renderUserMessageContent(
@@ -1873,7 +1887,7 @@ export class AgentPanel {
 
     // 4. 重置流式与思考状态
     this.streamingEl = null;
-    this.streamingText = '';
+    this.streamingNode = null;
     this.removeThinkingProcess();
     this.thinkingStepCount = 0;
     this.livePreviewCache = [];
@@ -1898,21 +1912,23 @@ export class AgentPanel {
   }
 
   private renderMarkdown(text: string): string {
-    // marked parses full GFM; renderer hooks inject theme-aware classes.
-    // DOMPurify strips XSS (javascript:/vbscript:/data: URLs, event handlers, etc.).
     let raw: string;
+    inlineLinkDepth = 0;
     try {
       raw = marked.parse(text, { async: false }) as string;
     } catch {
-      // Fallback: escape and return raw as paragraph if parser fails
-      return `<div class="agent-md-content">${escapeHtml(text)}</div>`;
+      return escapeHtml(text);
+    } finally {
+      inlineLinkDepth = 0;
     }
-    const clean = DOMPurify.sanitize(raw, {
-      ADD_ATTR: ['target', 'rel', 'class', 'loading', 'data-code-language'],
-      ALLOW_UNKNOWN_PROTOCOLS: false,
-      USE_PROFILES: { html: true },
+    // Only GFM output is renderable. A navigable href never loads a resource by itself.
+    return DOMPurify.sanitize(raw, {
+      ALLOWED_TAGS: ['a', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'h1', 'h2', 'h3', 'h4',
+        'h5', 'h6', 'hr', 'input', 'li', 'ol', 'p', 'pre', 'span', 'strong', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul'],
+      ALLOWED_ATTR: ['align', 'aria-hidden', 'checked', 'class', 'data-code-language', 'disabled', 'href',
+        'rel', 'start', 'target', 'title', 'type'],
+      ALLOW_DATA_ATTR: false,
     });
-    return `<div class="agent-md-content">${clean}</div>`;
   }
 
   private enhanceCodeBlocks(root: ParentNode): void {
@@ -2068,12 +2084,17 @@ export class AgentPanel {
     });
   }
 
-  private scrollToBottom(): void {
-    if (this.messagesEl) {
-      requestAnimationFrame(() => {
-        this.messagesEl!.scrollTop = this.messagesEl!.scrollHeight;
-      });
-    }
+  private scrollToBottom(force = false): void {
+    if (force) this.followMessages = true;
+    if (!this.messagesEl || !this.followMessages || this.scrollFrame !== null) return;
+    this.scrollFrame = requestAnimationFrame(() => {
+      this.scrollFrame = null;
+      if (this.messagesEl && this.followMessages) {
+        this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+        const after = this.messagesEl.scrollTop;
+        this.autoScrollTop = after > 0 ? after : null;
+      }
+    });
   }
 
   private renderResumeChip(): void {
@@ -2279,6 +2300,13 @@ export class AgentPanel {
 
   dispose(): void {
     this.disposed = true;
+    this.memoryRequestId++;
+    if (this.scrollFrame !== null) cancelAnimationFrame(this.scrollFrame);
+    this.scrollFrame = null;
+    this.autoScrollTop = null;
+    this.streamingEl = null;
+    this.streamingNode = null;
+    this.unifiedMemory = { workLogs: [], knowledge: [] };
     this.clearStateSync();
     this.recoveredConfirmation = null;
     this.rejectPendingConfirmation(false);
@@ -2333,11 +2361,15 @@ export class AgentPanel {
     if (this.memoryDrawerEl) {
       this.memoryDrawerEl.classList.add('hidden');
     }
-    this.exitBatchMode();
+    const wasRevealed = this.revealedSecretIds.size > 0;
+    this.revealedSecretIds.clear();
+    if (this.isBatchMode) this.exitBatchMode();
+    else if (wasRevealed) this.renderMemoryContent();
     this.closeAddKnowledgeForm();
   }
 
   switchMemoryTab(tab: 'workLog' | 'knowledge'): void {
+    if (this.activeMemoryTab !== tab && this.memoryContentEl) this.memoryContentEl.scrollTop = 0;
     this.activeMemoryTab = tab;
     this.exitBatchMode();
     if (this.memoryTabWorkLogBtn && this.memoryTabKnowledgeBtn) {
@@ -2405,22 +2437,24 @@ export class AgentPanel {
   }
 
   private async handleBatchDelete(): Promise<void> {
-    if (this.selectedKnowledgeIds.size === 0 || !this.serverId) return;
-    const count = this.selectedKnowledgeIds.size;
+    const serverId = this.serverId;
+    if (this.selectedKnowledgeIds.size === 0 || !serverId) return;
+    const ids = Array.from(this.selectedKnowledgeIds);
+    const count = ids.length;
     const ok = await confirmAction({
       title: t('agent.batchDelete'),
       message: t('agent.batchDeleteConfirm', { count }),
       variant: 'danger',
     });
-    if (!ok) return;
+    if (!ok || this.disposed || this.serverId !== serverId) return;
 
     try {
-      const ids = Array.from(this.selectedKnowledgeIds);
-      const res = await fetch(`/api/servers/${this.serverId}/knowledge/batch`, {
+      const res = await fetch(`/api/servers/${serverId}/knowledge/batch`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids }),
       });
+      if (this.disposed || this.serverId !== serverId) return;
       if (res.ok) {
         notify(t('agent.batchDeleteSuccess', { count }), { variant: 'success' });
         this.exitBatchMode();
@@ -2430,7 +2464,9 @@ export class AgentPanel {
         notify((err as any).error || 'Failed to delete', { variant: 'danger' });
       }
     } catch {
-      notify('Failed to delete', { variant: 'danger' });
+      if (!this.disposed && this.serverId === serverId) {
+        notify('Failed to delete', { variant: 'danger' });
+      }
     }
   }
 
@@ -2476,26 +2512,28 @@ export class AgentPanel {
   }
 
   private async fetchServerMemory(): Promise<void> {
-    if (!this.serverId) {
-      this.unifiedMemory = { workLogs: [], knowledge: [] };
-      this.renderMemoryContent();
-      return;
-    }
-    try {
-      const res = await fetch(`/api/servers/${this.serverId}/memory`);
-      if (res.ok) {
-        this.unifiedMemory = (await res.json()) as UnifiedServerMemory;
-      } else {
-        this.unifiedMemory = { workLogs: [], knowledge: [] };
+    const requestId = ++this.memoryRequestId;
+    const serverId = this.serverId;
+    let memory: UnifiedServerMemory = { workLogs: [], knowledge: [] };
+    if (serverId) {
+      try {
+        const res = await fetch(`/api/servers/${serverId}/memory`, { signal: AbortSignal.timeout(10_000) });
+        if (res.ok) {
+          const data = (await res.json()) as UnifiedServerMemory | null;
+          if (data && Array.isArray(data.workLogs) && Array.isArray(data.knowledge)) memory = data;
+        }
+      } catch {
+        // A failed read leaves the drawer empty for this server.
       }
-    } catch {
-      this.unifiedMemory = { workLogs: [], knowledge: [] };
     }
+    if (this.disposed || requestId !== this.memoryRequestId) return;
+    this.unifiedMemory = memory;
     this.renderMemoryContent();
   }
 
   private renderMemoryContent(): void {
     if (!this.memoryContentEl) return;
+    const scrollTop = this.memoryContentEl.scrollTop;
     const locale = getLocale();
 
     if (this.memoryCountEl) {
@@ -2552,6 +2590,7 @@ export class AgentPanel {
         .join('');
 
       this.memoryContentEl.innerHTML = logsHtml;
+      this.memoryContentEl.scrollTop = scrollTop;
 
       this.memoryContentEl.querySelectorAll<HTMLElement>('.agent-log-summary').forEach((el) => {
         el.addEventListener('click', (e) => {
@@ -2563,19 +2602,20 @@ export class AgentPanel {
       this.memoryContentEl.querySelectorAll<HTMLButtonElement>('.agent-log-delete-btn').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const logId = Number(btn.dataset.id);
-          if (!logId || !this.serverId) return;
+          const serverId = this.serverId;
+          if (!logId || !serverId) return;
           const ok = await confirmAction({
             title: t('common.delete'),
             message: t('agent.memoryDeleteConfirm'),
             variant: 'danger',
           });
-          if (!ok) return;
+          if (!ok || this.disposed || this.serverId !== serverId) return;
 
           try {
-            const res = await fetch(`/api/servers/${this.serverId}/work-logs/${logId}`, {
+            const res = await fetch(`/api/servers/${serverId}/work-logs/${logId}`, {
               method: 'DELETE',
             });
-            if (res.ok) {
+            if (res.ok && !this.disposed && this.serverId === serverId) {
               notify(t('agent.memoryDeleted'), { variant: 'success' });
               void this.fetchServerMemory();
             }
@@ -2634,7 +2674,8 @@ export class AgentPanel {
             const meta = catBadges[k.category] || catBadges.note;
             const isSecret = k.category === 'credential' || isSensitiveKeyOrValue(k.key, k.value);
             const isRevealed = this.revealedSecretIds.has(k.id);
-            const displayValue = isSecret && !isRevealed ? '••••••••••••••••' : k.value;
+            const displayValue = isSecret && !isRevealed ? SECRET_MASK : k.value;
+            const valueTitle = isSecret ? '' : ` title="${escapeHtml(k.value)}"`;
             const isSelected = this.selectedKnowledgeIds.has(k.id);
 
             return `
@@ -2647,7 +2688,7 @@ export class AgentPanel {
                   }
                   <span class="px-1.5 py-0.5 rounded text-[10px] font-medium tracking-wide uppercase shrink-0 ${meta.tagClass}">${escapeHtml(meta.label)}</span>
                   <span class="font-mono font-semibold text-primary shrink-0 select-all">${escapeHtml(k.key)}:</span>
-                  <span class="font-mono text-muted group-hover:text-primary transition-colors truncate select-all flex-1 min-w-0" title="${escapeHtml(k.value)}">${escapeHtml(displayValue)}</span>
+                  <span class="agent-knowledge-value font-mono text-muted group-hover:text-primary transition-colors truncate select-all flex-1 min-w-0"${valueTitle}>${escapeHtml(displayValue)}</span>
                 </div>
                 <div class="flex items-center gap-0.5 shrink-0">
                   ${
@@ -2659,7 +2700,7 @@ export class AgentPanel {
                   `
                       : ''
                   }
-                  <button type="button" class="agent-knowledge-copy-btn text-muted hover:text-primary transition-colors p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer flex items-center justify-center" data-value="${escapeHtml(k.value)}" title="${t('agent.codeCopy')}">
+                  <button type="button" class="agent-knowledge-copy-btn text-muted hover:text-primary transition-colors p-1 rounded hover:bg-[var(--bg-hover)] cursor-pointer flex items-center justify-center" data-id="${k.id}" title="${t('agent.codeCopy')}">
                     <span class="material-symbols-outlined text-[15px]">content_copy</span>
                   </button>
                   ${
@@ -2704,6 +2745,7 @@ export class AgentPanel {
       .join('');
 
     this.memoryContentEl.innerHTML = groupsHtml;
+    this.memoryContentEl.scrollTop = scrollTop;
 
     this.memoryContentEl.querySelectorAll<HTMLElement>('.agent-knowledge-group-header').forEach((hdr) => {
       hdr.addEventListener('click', (e) => {
@@ -2711,12 +2753,10 @@ export class AgentPanel {
         if (target.closest('.agent-group-select-all')) return;
         const groupKey = hdr.dataset.group;
         if (!groupKey) return;
-        if (this.collapsedDateGroups.has(groupKey)) {
-          this.collapsedDateGroups.delete(groupKey);
-        } else {
-          this.collapsedDateGroups.add(groupKey);
-        }
-        this.renderMemoryContent();
+        const collapsed = !this.collapsedDateGroups.delete(groupKey);
+        if (collapsed) this.collapsedDateGroups.add(groupKey);
+        hdr.parentElement?.querySelector('.agent-knowledge-group-items')?.classList.toggle('hidden', collapsed);
+        hdr.querySelector('.material-symbols-outlined')?.classList.toggle('-rotate-90', collapsed);
       });
     });
 
@@ -2753,39 +2793,42 @@ export class AgentPanel {
     this.memoryContentEl.querySelectorAll<HTMLButtonElement>('.agent-secret-toggle-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const kId = Number(btn.dataset.id);
-        if (this.revealedSecretIds.has(kId)) {
-          this.revealedSecretIds.delete(kId);
-        } else {
-          this.revealedSecretIds.add(kId);
-        }
-        this.renderMemoryContent();
+        const entry = this.unifiedMemory.knowledge.find(({ id }) => id === kId);
+        const value = btn.closest('.agent-knowledge-item')?.querySelector('.agent-knowledge-value');
+        if (!entry || !value) return;
+        const revealed = !this.revealedSecretIds.delete(kId);
+        if (revealed) this.revealedSecretIds.add(kId);
+        value.textContent = revealed ? entry.value : SECRET_MASK;
+        btn.title = t(revealed ? 'agent.hideSecret' : 'agent.revealSecret');
+        const icon = btn.querySelector('.material-symbols-outlined');
+        if (icon) icon.textContent = revealed ? 'visibility_off' : 'visibility';
       });
     });
 
     this.memoryContentEl.querySelectorAll<HTMLButtonElement>('.agent-knowledge-copy-btn').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const val = btn.dataset.value || '';
-        await copyTextToClipboard(val);
-        notify(t('agent.copySuccess'), { variant: 'success' });
+        const entry = this.unifiedMemory.knowledge.find(({ id }) => id === Number(btn.dataset.id));
+        if (entry && await copyTextToClipboard(entry.value)) notify(t('agent.copySuccess'), { variant: 'success' });
       });
     });
 
     this.memoryContentEl.querySelectorAll<HTMLButtonElement>('.agent-knowledge-delete-btn').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const kId = Number(btn.dataset.id);
-        if (!kId || !this.serverId) return;
+        const serverId = this.serverId;
+        if (!kId || !serverId) return;
         const ok = await confirmAction({
           title: t('common.delete'),
           message: t('agent.memoryDeleteConfirm'),
           variant: 'danger',
         });
-        if (!ok) return;
+        if (!ok || this.disposed || this.serverId !== serverId) return;
 
         try {
-          const res = await fetch(`/api/servers/${this.serverId}/knowledge/${kId}`, {
+          const res = await fetch(`/api/servers/${serverId}/knowledge/${kId}`, {
             method: 'DELETE',
           });
-          if (res.ok) {
+          if (res.ok && !this.disposed && this.serverId === serverId) {
             notify(t('agent.memoryDeleted'), { variant: 'success' });
             void this.fetchServerMemory();
           }
@@ -2850,7 +2893,8 @@ export class AgentPanel {
   }
 
   private async handleSaveKnowledge(): Promise<void> {
-    if (!this.serverId || !this.memoryAddFormContainerEl) return;
+    const serverId = this.serverId;
+    if (!serverId || !this.memoryAddFormContainerEl) return;
     const catSelect = this.memoryAddFormContainerEl.querySelector<HTMLSelectElement>('#agent-knowledge-category');
     const keyInput = this.memoryAddFormContainerEl.querySelector<HTMLInputElement>('#agent-knowledge-key');
     const valInput = this.memoryAddFormContainerEl.querySelector<HTMLTextAreaElement>('#agent-knowledge-value');
@@ -2863,15 +2907,15 @@ export class AgentPanel {
     if (!normalized.ok) return;
 
     try {
-      const res = await fetch(`/api/servers/${this.serverId}/knowledge`, {
+      const res = await fetch(`/api/servers/${serverId}/knowledge`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(normalized.value),
       });
 
-      if (res.ok) {
+      if (res.ok && !this.disposed && this.serverId === serverId) {
         notify(t('agent.memorySaved'), { variant: 'success' });
-        this.closeAddKnowledgeForm();
+        if (this.memoryAddFormContainerEl?.contains(valInput)) this.closeAddKnowledgeForm();
         void this.fetchServerMemory();
       }
     } catch {

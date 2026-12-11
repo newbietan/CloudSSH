@@ -2,13 +2,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import type { Env, SSHConnectionConfig } from '../../src/types';
 import { UserDBDO } from '../../src/worker/user-db';
+import { provisionFixtureUser } from './fixtures/provision-user-db';
 
 const rsaPin = `SHA256:${'A'.repeat(43)}`;
 const edPin = `SHA256:${'B'.repeat(43)}`;
 const hop = 'hop.example.com';
 const path = `jump:1@${hop}:22|target.example.com`;
 
-function fixture() {
+async function fixture() {
   const db = new DatabaseSync(':memory:');
   const storage = { sql: { exec(query: string, ...params: Parameters<ReturnType<DatabaseSync['prepare']>['all']>) {
     if (/^\s*(SELECT|PRAGMA)\b/i.test(query)) {
@@ -20,7 +21,9 @@ function fixture() {
   } } };
   const open = () => new UserDBDO({ storage } as unknown as DurableObjectState, {} as Env);
   let userDb = open();
-  db.exec(`INSERT INTO users (id, github_id, username) VALUES (7, 42, 'owner'), (8, 43, 'other');
+  await provisionFixtureUser(userDb, 42, 'owner');
+  db.exec(`UPDATE users SET id = 7 WHERE github_id = 42;
+    INSERT INTO users (id, github_id, username) VALUES (8, 43, 'other');
     INSERT INTO servers (id, user_id, name, host, port, username, credential, auth_method, jump_server_id) VALUES
       (1, 7, 'hop', '${hop}', 22, 'fixture', '', 'none', NULL),
       (2, 7, 'target', 'target.example.com', 22, 'fixture', '', 'none', 1);`);
@@ -36,7 +39,7 @@ function fixture() {
 
 describe('known_hosts typed pins', () => {
   it('migrates an existing SQLite pin and rejects a stale legacy backfill', async () => {
-    const f = fixture();
+    const f = await fixture();
     expect((await f.write('POST', { host: path, fingerprint: rsaPin })).ok).toBe(true);
     f.db.exec('ALTER TABLE known_hosts DROP COLUMN key_type');
     f.reopen();
@@ -58,7 +61,7 @@ describe('known_hosts typed pins', () => {
   });
 
   it('issues a fresh RSA verification ticket only for the exact untyped route and pin', async () => {
-    const f = fixture();
+    const f = await fixture();
     expect((await f.write('PUT', { host: hop, fingerprint: edPin, previousFingerprint: null, keyType: 'ssh-ed25519' })).ok).toBe(true);
     expect((await f.write('POST', { host: path, fingerprint: rsaPin })).ok).toBe(true);
     const issue = (host: string, fingerprint: string) => f.request('/servers/2/connect', 'POST', {

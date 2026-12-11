@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -317,4 +318,122 @@ func TestLimitedDesktopInteraction(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStreamAckCoalescing(t *testing.T) {
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 10*time.Second, errors.New("coalesce test timed out"))
+	defer cancel()
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	fail := func(reason string) { stop(errors.New(reason)) }
+
+	browser, connector := shapedPeer(t, 0, 0), shapedPeer(t, 0, 0)
+	local, app := net.Pipe()
+	defer local.Close()
+	defer app.Close()
+
+	var serverDrain sync.WaitGroup
+	serverDrain.Add(1)
+	go func() {
+		defer serverDrain.Done()
+		_, _ = io.Copy(io.Discard, app)
+	}()
+
+	connector.OnDataChannel(func(dc *webrtc.DataChannel) {
+		attachStream(ctx, dc, func() (net.Conn, error) { return local, nil },
+			func() (string, string, bool) { return "host", "host", true },
+			func() uint32 { return window }, func() {}, fail)
+	})
+
+	dc, err := browser.CreateDataChannel(protocol, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyCh := make(chan struct{})
+	ackCh := make(chan uint64, 32)
+	dc.OnMessage(func(m webrtc.DataChannelMessage) {
+		if !m.IsString {
+			return
+		}
+		var msg struct {
+			Type  string `json:"type"`
+			Bytes uint64 `json:"bytes"`
+		}
+		if json.Unmarshal(m.Data, &msg) != nil {
+			return
+		}
+		switch msg.Type {
+		case "direct_ready":
+			close(readyCh)
+		case "ack":
+			ackCh <- msg.Bytes
+		}
+	})
+
+	offer, err := browser.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := connector.SetRemoteDescription(gatherTestSDP(ctx, t, browser, offer)); err != nil {
+		t.Fatal(err)
+	}
+	answer, err := connector.CreateAnswer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := browser.SetRemoteDescription(gatherTestSDP(ctx, t, connector, answer)); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-readyCh:
+	case <-ctx.Done():
+		t.Fatal(context.Cause(ctx))
+	}
+
+	// 5 small writes should coalesce into fewer than 5 monotonic ACKs totaling 500 bytes.
+	small := bytes.Repeat([]byte{0x41}, 100)
+	for i := 0; i < 5; i++ {
+		if err := dc.Send(small); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []uint64
+	for len(got) == 0 || got[len(got)-1] < 500 {
+		select {
+		case v := <-ackCh:
+			if len(got) > 0 && v < got[len(got)-1] {
+				t.Fatalf("non-monotonic ACK: %d < %d", v, got[len(got)-1])
+			}
+			got = append(got, v)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for coalesced ACKs, got=%v cause=%v", got, context.Cause(ctx))
+		}
+	}
+	if len(got) >= 5 {
+		t.Fatalf("expected coalesced ACKs (<5), got %d (%v)", len(got), got)
+	}
+
+	// Sending a 4*frame burst (64 KiB) must immediately advance ACK monotonically to 500 + 4*frame.
+	full := bytes.Repeat([]byte{0x42}, frame)
+	for i := 0; i < 4; i++ {
+		if err := dc.Send(full); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantTotal := uint64(500 + 4*frame)
+	last := got[len(got)-1]
+	for last < wantTotal {
+		select {
+		case v := <-ackCh:
+			if v < last {
+				t.Fatalf("non-monotonic burst ACK: %d < %d", v, last)
+			}
+			last = v
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for burst ACK %d, last=%d", wantTotal, last)
+		}
+	}
+	_ = app.Close()
+	serverDrain.Wait()
 }

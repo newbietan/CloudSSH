@@ -297,6 +297,7 @@ class UserDbFakeSql {
   }
 
   exec(sql: string, ...values: unknown[]): { toArray: () => unknown[]; one: () => unknown } {
+    if (sql.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }], one: () => ({ present: 1 }) };
     if (sql.includes('PRAGMA table_info(servers)')) {
       return { toArray: () => this.serverColumns.map((name) => ({ name })), one: () => ({}) };
     }

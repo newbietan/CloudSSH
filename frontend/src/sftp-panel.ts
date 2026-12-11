@@ -135,6 +135,9 @@ export class SFTPPanel {
     return this.editorCoordinator.getActiveEditor();
   }
   private localeCleanup: (() => void) | null = null;
+  private contextMenu: HTMLElement | null = null;
+  private contextMenuEvents: AbortController | null = null;
+  private progressTitle = '';
   private readonly keydownHandler = (e: KeyboardEvent): void => {
     if (!this.visible || document.querySelector('dialog[open]')) return;
     const target = e.target as HTMLElement | null;
@@ -187,7 +190,7 @@ export class SFTPPanel {
 
   private createPanel(): HTMLElement {
     const panel = document.createElement('div');
-    panel.id = 'sftp-panel';
+    panel.setAttribute('data-sftp-panel', '');
     panel.className =
       'fixed top-0 right-0 h-full z-[90] flex transition-transform duration-300 ease-in-out';
     panel.style.transform = 'translateX(100%)';
@@ -200,27 +203,27 @@ export class SFTPPanel {
             <span class="material-symbols-outlined text-primary-container" style="font-size: 18px; font-variation-settings: 'FILL' 1;">folder_open</span>
             <span class="text-xs font-bold tracking-[0.1em] text-primary-container" data-i18n="sftp.title">SFTP 文件管理器</span>
           </div>
-          <button id="sftp-close-btn" class="panel-close-btn" data-i18n-title="sftp.close" title="关闭 SFTP 面板">
+          <button data-sftp-close-btn class="panel-close-btn" data-i18n-title="sftp.close" title="关闭 SFTP 面板">
             <span class="material-symbols-outlined">close</span>
           </button>
         </div>
 
         <!-- Toolbar -->
         <div class="sftp-panel-toolbar flex items-center gap-2 px-3 py-2 border-b border-outline-variant bg-surface shrink-0">
-          <button id="sftp-back-btn" class="p-1 hover:bg-surface-variant rounded transition-colors cursor-pointer shrink-0" data-i18n-title="sftp.back" title="返回上一级">
+          <button data-sftp-back-btn class="p-1 hover:bg-surface-variant rounded transition-colors cursor-pointer shrink-0" data-i18n-title="sftp.back" title="返回上一级">
             <span class="material-symbols-outlined" style="font-size: 18px;">arrow_back</span>
           </button>
-          <button id="sftp-home-btn" class="p-1 hover:bg-surface-variant rounded transition-colors cursor-pointer shrink-0" data-i18n-title="sftp.home" title="主目录">
+          <button data-sftp-home-btn class="p-1 hover:bg-surface-variant rounded transition-colors cursor-pointer shrink-0" data-i18n-title="sftp.home" title="主目录">
             <span class="material-symbols-outlined" style="font-size: 18px;">home</span>
           </button>
-          <button id="sftp-refresh-btn" class="p-1 hover:bg-surface-variant rounded transition-colors cursor-pointer shrink-0" data-i18n-title="sftp.refresh" title="刷新">
+          <button data-sftp-refresh-btn class="p-1 hover:bg-surface-variant rounded transition-colors cursor-pointer shrink-0" data-i18n-title="sftp.refresh" title="刷新">
             <span class="material-symbols-outlined" style="font-size: 18px;">refresh</span>
           </button>
-          <div id="sftp-path-bar" class="flex-1 relative flex items-center min-w-0 h-[28px] rounded border border-outline-variant bg-surface-variant/20 focus-within:border-primary-container overflow-hidden">
-            <div id="sftp-breadcrumbs" class="flex items-center gap-0.5 px-2 text-[12px] overflow-x-auto no-scrollbar w-full h-full select-none cursor-text"></div>
-            <input id="sftp-path-input" class="hidden w-full h-full bg-transparent px-2 text-[12px] font-code outline-none terminal-input border-0" type="text" value="/" />
+          <div data-sftp-path-bar class="flex-1 relative flex items-center min-w-0 h-[28px] rounded border border-outline-variant bg-surface-variant/20 focus-within:border-primary-container overflow-hidden">
+            <div data-sftp-breadcrumbs class="flex items-center gap-0.5 px-2 text-[12px] overflow-x-auto no-scrollbar w-full h-full select-none cursor-text"></div>
+            <input data-sftp-path-input class="hidden w-full h-full bg-transparent px-2 text-[12px] font-code outline-none terminal-input border-0" type="text" value="/" />
           </div>
-          <button id="sftp-go-btn" class="p-1 hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container shrink-0" data-i18n-title="sftp.go" title="前往">
+          <button data-sftp-go-btn class="p-1 hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container shrink-0" data-i18n-title="sftp.go" title="前往">
             <span class="material-symbols-outlined" style="font-size: 18px;">arrow_forward</span>
           </button>
         </div>
@@ -228,79 +231,79 @@ export class SFTPPanel {
         <!-- Actions Bar -->
         <div class="sftp-panel-actions flex items-center gap-1 px-3 py-1 border-b border-outline-variant bg-surface shrink-0 overflow-hidden">
           <div class="sftp-touch-actions mobile-only">
-            <button id="sftp-open-btn" type="button" disabled data-i18n="sftp.contextOpen">Open</button>
-            <button id="sftp-multi-btn" type="button" aria-pressed="false" data-i18n="sftp.multiSelect">Select</button>
+            <button data-sftp-open-btn type="button" disabled data-i18n="sftp.contextOpen">Open</button>
+            <button data-sftp-multi-btn type="button" aria-pressed="false" data-i18n="sftp.multiSelect">Select</button>
           </div>
           <div class="sftp-actions-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto no-scrollbar p-0.5">
-            <button id="sftp-upload-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container" data-i18n-title="sftp.upload" title="上传文件">
+            <button data-sftp-upload-btn class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container" data-i18n-title="sftp.upload" title="上传文件">
               <span class="material-symbols-outlined" style="font-size: 14px;">upload_file</span>
               <span data-i18n="sftp.uploadAction">上传文件</span>
             </button>
-            <button id="sftp-new-file-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container" data-i18n-title="sftp.newFile" title="新建文件">
+            <button data-sftp-new-file-btn class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-primary-container" data-i18n-title="sftp.newFile" title="新建文件">
               <span class="material-symbols-outlined" style="font-size: 14px;">note_add</span>
               <span data-i18n="sftp.newFileAction">新建文件</span>
             </button>
-            <button id="sftp-mkdir-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-secondary-container" data-i18n-title="sftp.newFolder" title="新建文件夹">
+            <button data-sftp-mkdir-btn class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-secondary-container" data-i18n-title="sftp.newFolder" title="新建文件夹">
               <span class="material-symbols-outlined" style="font-size: 14px;">create_new_folder</span>
               <span data-i18n="sftp.mkdirAction">新建文件夹</span>
             </button>
-            <button id="sftp-download-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.download" title="下载" disabled>
+            <button data-sftp-download-btn class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.download" title="下载" disabled>
               <span class="material-symbols-outlined" style="font-size: 14px;">download</span>
               <span data-i18n="sftp.downloadAction">下载</span>
             </button>
-            <button id="sftp-edit-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.edit" title="在线编辑" disabled>
+            <button data-sftp-edit-btn class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.edit" title="在线编辑" disabled>
               <span class="material-symbols-outlined" style="font-size: 14px;">edit_note</span>
               <span data-i18n="sftp.editAction">编辑</span>
             </button>
-            <button id="sftp-delete-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-error-container rounded transition-colors cursor-pointer text-error disabled:opacity-30" data-i18n-title="common.delete" title="删除" disabled>
+            <button data-sftp-delete-btn class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-error-container rounded transition-colors cursor-pointer text-error disabled:opacity-30" data-i18n-title="common.delete" title="删除" disabled>
               <span class="material-symbols-outlined" style="font-size: 14px;">delete</span>
               <span data-i18n="sftp.deleteAction">删除</span>
             </button>
-            <button id="sftp-rename-btn" class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.rename" title="重命名" disabled>
+            <button data-sftp-rename-btn class="flex items-center gap-1 px-2 py-1 text-[11px] font-bold tracking-wider hover:bg-surface-variant rounded transition-colors cursor-pointer text-on-surface-variant disabled:opacity-30" data-i18n-title="sftp.rename" title="重命名" disabled>
               <span class="material-symbols-outlined" style="font-size: 14px;">drive_file_rename_outline</span>
               <span data-i18n="sftp.renameAction">重命名</span>
             </button>
           </div>
-          <input type="file" id="sftp-file-input" class="hidden" multiple />
+          <input type="file" data-sftp-file-input class="hidden" multiple />
         </div>
 
         <!-- Progress Bar -->
-        <div id="sftp-progress-container" class="hidden px-3 py-1.5 border-b border-outline-variant bg-surface shrink-0">
+        <div data-sftp-progress-container class="hidden px-3 py-1.5 border-b border-outline-variant bg-surface shrink-0">
           <div class="flex items-center justify-between text-[11px] mb-1">
-            <span id="sftp-progress-text" class="text-on-surface-variant truncate"></span>
+            <span data-sftp-progress-text class="text-on-surface-variant truncate"></span>
             <div class="flex items-center gap-2 shrink-0">
-              <span id="sftp-progress-percent" class="text-primary-container font-bold"></span>
-              <button id="sftp-transfer-cancel-btn" class="text-error hover:opacity-80 cursor-pointer flex items-center justify-center" data-i18n-title="sftp.cancelTransfer" title="取消传输">
+              <span data-sftp-progress-percent class="text-primary-container font-bold"></span>
+              <button data-sftp-transfer-cancel-btn class="text-error hover:opacity-80 cursor-pointer flex items-center justify-center" data-i18n-title="sftp.cancelTransfer" title="取消传输">
                 <span class="material-symbols-outlined" style="font-size: 14px;">close</span>
               </button>
             </div>
           </div>
           <div class="w-full h-1.5 bg-surface-variant rounded-full overflow-hidden">
-            <div id="sftp-progress-bar" class="h-full bg-primary-container rounded-full transition-all duration-200" style="width: 0%"></div>
+            <div data-sftp-progress-bar class="h-full bg-primary-container rounded-full transition-all duration-200" style="width: 0%"></div>
           </div>
         </div>
 
         <!-- Table Header (Sortable) -->
-        <div id="sftp-table-header" class="flex items-center gap-2 px-3 py-1.5 border-b border-outline-variant bg-surface-variant/20 text-[11px] font-medium text-on-surface-variant select-none shrink-0">
-          <button id="sftp-sort-name" type="button" class="flex-1 flex items-center gap-1 hover:text-primary-container cursor-pointer transition-colors text-left" data-i18n-title="sftp.sortByName" title="按名称排序">
+        <div data-sftp-table-header class="flex items-center gap-2 px-3 py-1.5 border-b border-outline-variant bg-surface-variant/20 text-[11px] font-medium text-on-surface-variant select-none shrink-0">
+          <button data-sftp-sort-name type="button" class="flex-1 flex items-center gap-1 hover:text-primary-container cursor-pointer transition-colors text-left" data-i18n-title="sftp.sortByName" title="按名称排序">
             <span data-i18n="sftp.name">名称</span>
             <span class="sftp-sort-icon material-symbols-outlined text-[14px]">arrow_upward</span>
           </button>
-          <button id="sftp-sort-size" type="button" class="w-16 flex items-center justify-end gap-1 hover:text-primary-container cursor-pointer transition-colors text-right shrink-0" data-i18n-title="sftp.sortBySize" title="按大小排序">
+          <button data-sftp-sort-size type="button" class="w-16 flex items-center justify-end gap-1 hover:text-primary-container cursor-pointer transition-colors text-right shrink-0" data-i18n-title="sftp.sortBySize" title="按大小排序">
             <span data-i18n="sftp.size">大小</span>
             <span class="sftp-sort-icon material-symbols-outlined text-[14px] hidden"></span>
           </button>
           <span class="w-20 text-right shrink-0 hidden md:block" data-i18n="sftp.permissions">权限</span>
-          <button id="sftp-sort-mtime" type="button" class="w-24 flex items-center justify-end gap-1 hover:text-primary-container cursor-pointer transition-colors text-right shrink-0 hidden lg:flex" data-i18n-title="sftp.sortByModified" title="按修改时间排序">
+          <button data-sftp-sort-mtime type="button" class="w-24 flex items-center justify-end gap-1 hover:text-primary-container cursor-pointer transition-colors text-right shrink-0 hidden lg:flex" data-i18n-title="sftp.sortByModified" title="按修改时间排序">
             <span data-i18n="sftp.modified">修改时间</span>
             <span class="sftp-sort-icon material-symbols-outlined text-[14px] hidden"></span>
           </button>
         </div>
 
         <!-- File List -->
-        <div id="sftp-file-list" class="flex-1 overflow-y-auto custom-scrollbar">
+        <div data-sftp-file-list class="flex-1 overflow-y-auto custom-scrollbar">
           <!-- Loading -->
-          <div id="sftp-loading" class="hidden flex-col gap-2 px-3 py-3" aria-hidden="true">
+          <div data-sftp-loading class="hidden flex-col gap-2 px-3 py-3" aria-hidden="true">
             <div class="flex items-center gap-2 py-0.5">
               <div class="skeleton-line shrink-0" style="width: 16px; height: 16px"></div>
               <div class="skeleton-line" style="width: 55%"></div>
@@ -327,7 +330,7 @@ export class SFTPPanel {
             </div>
           </div>
           <!-- Empty state -->
-          <div id="sftp-empty" class="hidden flex-col items-center justify-center py-12 text-on-surface-variant">
+          <div data-sftp-empty class="hidden flex-col items-center justify-center py-12 text-on-surface-variant">
             <div class="empty-state-badge mb-3" style="width: 60px; height: 60px" aria-hidden="true">
               <span class="material-symbols-outlined" style="font-size: 28px; font-variation-settings: 'FILL' 0;">folder_off</span>
             </div>
@@ -335,27 +338,27 @@ export class SFTPPanel {
             <span class="text-[10px] text-dim mt-1.5 tracking-wider" data-i18n="sftp.emptyHint">拖拽文件到此面板即可上传</span>
           </div>
           <!-- Error state -->
-          <div id="sftp-error" class="hidden flex flex-col items-center justify-center py-8 px-4 text-error">
+          <div data-sftp-error class="hidden flex flex-col items-center justify-center py-8 px-4 text-error">
             <span class="material-symbols-outlined mb-2" style="font-size: 28px;">error</span>
-            <span id="sftp-error-text" class="text-xs text-center"></span>
+            <span data-sftp-error-text class="text-xs text-center"></span>
           </div>
           <!-- Truncated warning -->
-          <div id="sftp-truncated-warning" class="hidden flex items-center justify-center py-2 px-3 bg-tertiary-container text-on-tertiary-container text-xs mb-2 rounded mx-2 mt-2">
+          <div data-sftp-truncated-warning class="hidden flex items-center justify-center py-2 px-3 bg-tertiary-container text-on-tertiary-container text-xs mb-2 rounded mx-2 mt-2">
             <span class="material-symbols-outlined mr-2" style="font-size: 16px;">warning</span>
             <span data-i18n="sftp.truncated">该目录文件过多，为保证性能，仅显示前 2000 项。</span>
           </div>
           <!-- Entries will be rendered here -->
-          <div id="sftp-selection-tools" class="sftp-selection-tools hidden">
-            <button id="sftp-select-all-btn" type="button" data-i18n="sftp.selectAll">Select all</button>
-            <button id="sftp-clear-selection-btn" type="button" data-i18n="sftp.clearSelection">Clear selection</button>
+          <div data-sftp-selection-tools class="sftp-selection-tools hidden">
+            <button data-sftp-select-all-btn type="button" data-i18n="sftp.selectAll">Select all</button>
+            <button data-sftp-clear-selection-btn type="button" data-i18n="sftp.clearSelection">Clear selection</button>
           </div>
-          <div id="sftp-entries" role="listbox" aria-multiselectable="true"></div>
+          <div data-sftp-entries role="listbox" aria-multiselectable="true"></div>
         </div>
 
         <!-- Status Bar -->
         <div class="flex items-center justify-between px-3 py-1.5 border-t border-outline-variant bg-elevated text-[10px] text-on-surface-variant shrink-0">
-          <span id="sftp-status-text" data-i18n="sftp.ready">就绪</span>
-          <span id="sftp-item-count"></span>
+          <span data-sftp-status-text data-i18n="sftp.ready">就绪</span>
+          <span data-sftp-item-count></span>
         </div>
       </div>
     `;
@@ -367,7 +370,7 @@ export class SFTPPanel {
 
   /** One listener set per panel; refreshed/sorted rows use the current rendered index. */
   private bindEntryEvents(): void {
-    const entriesContainer = this.container.querySelector<HTMLElement>('#sftp-entries')!;
+    const entriesContainer = this.container.querySelector<HTMLElement>('[data-sftp-entries]')!;
     const entryIndex = (event: Event): number | null => {
       let target = event.target;
       if (target instanceof Node && !(target instanceof Element)) target = target.parentElement;
@@ -410,6 +413,20 @@ export class SFTPPanel {
       }
       this.showContextMenu(event.clientX, event.clientY, entry);
     });
+    entriesContainer.addEventListener('keydown', (event) => {
+      if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+      const index = entryIndex(event);
+      if (index === null || this.multiSelect) return;
+      const entry = this.renderedEntries[index];
+      const row = this.entryRows.get(entry.name);
+      if (!row) return;
+      event.preventDefault();
+      if (!this.selectedEntries.has(entry.name)) {
+        this.selectEntry(index, { additive: false, range: false });
+      }
+      const bounds = row.getBoundingClientRect();
+      this.showContextMenu(bounds.left, bounds.bottom, entry);
+    });
   }
 
   private bindKeyboard(): void {
@@ -417,28 +434,28 @@ export class SFTPPanel {
   }
 
   bindEvents(): void {
-    const closeBtn = this.container.querySelector('#sftp-close-btn')!;
-    const backBtn = this.container.querySelector('#sftp-back-btn')!;
-    const homeBtn = this.container.querySelector('#sftp-home-btn')!;
-    const refreshBtn = this.container.querySelector('#sftp-refresh-btn')!;
-    const goBtn = this.container.querySelector('#sftp-go-btn')!;
-    const uploadBtn = this.container.querySelector('#sftp-upload-btn')!;
-    const newFileBtn = this.container.querySelector('#sftp-new-file-btn')!;
-    const mkdirBtn = this.container.querySelector('#sftp-mkdir-btn')!;
-    const downloadBtn = this.container.querySelector('#sftp-download-btn')!;
-    const editBtn = this.container.querySelector('#sftp-edit-btn')!;
-    const deleteBtn = this.container.querySelector('#sftp-delete-btn')!;
-    const renameBtn = this.container.querySelector('#sftp-rename-btn')!;
-    const cancelTransferBtn = this.container.querySelector('#sftp-transfer-cancel-btn')!;
-    const fileInput = this.container.querySelector('#sftp-file-input') as HTMLInputElement;
-    const pathInput = this.container.querySelector('#sftp-path-input') as HTMLInputElement;
-    const pathBar = this.container.querySelector('#sftp-path-bar');
+    const closeBtn = this.container.querySelector('[data-sftp-close-btn]')!;
+    const backBtn = this.container.querySelector('[data-sftp-back-btn]')!;
+    const homeBtn = this.container.querySelector('[data-sftp-home-btn]')!;
+    const refreshBtn = this.container.querySelector('[data-sftp-refresh-btn]')!;
+    const goBtn = this.container.querySelector('[data-sftp-go-btn]')!;
+    const uploadBtn = this.container.querySelector('[data-sftp-upload-btn]')!;
+    const newFileBtn = this.container.querySelector('[data-sftp-new-file-btn]')!;
+    const mkdirBtn = this.container.querySelector('[data-sftp-mkdir-btn]')!;
+    const downloadBtn = this.container.querySelector('[data-sftp-download-btn]')!;
+    const editBtn = this.container.querySelector('[data-sftp-edit-btn]')!;
+    const deleteBtn = this.container.querySelector('[data-sftp-delete-btn]')!;
+    const renameBtn = this.container.querySelector('[data-sftp-rename-btn]')!;
+    const cancelTransferBtn = this.container.querySelector('[data-sftp-transfer-cancel-btn]')!;
+    const fileInput = this.container.querySelector('[data-sftp-file-input]') as HTMLInputElement;
+    const pathInput = this.container.querySelector('[data-sftp-path-input]') as HTMLInputElement;
+    const pathBar = this.container.querySelector('[data-sftp-path-bar]');
 
     closeBtn.addEventListener('click', () => this.requestHide());
-    this.container.querySelector('#sftp-multi-btn')?.addEventListener('click', () => this.setMultiSelect(!this.multiSelect));
-    this.container.querySelector('#sftp-select-all-btn')?.addEventListener('click', () => this.selectAllEntries());
-    this.container.querySelector('#sftp-clear-selection-btn')?.addEventListener('click', () => this.clearSelection());
-    this.container.querySelector('#sftp-open-btn')?.addEventListener('click', () => {
+    this.container.querySelector('[data-sftp-multi-btn]')?.addEventListener('click', () => this.setMultiSelect(!this.multiSelect));
+    this.container.querySelector('[data-sftp-select-all-btn]')?.addEventListener('click', () => this.selectAllEntries());
+    this.container.querySelector('[data-sftp-clear-selection-btn]')?.addEventListener('click', () => this.clearSelection());
+    this.container.querySelector('[data-sftp-open-btn]')?.addEventListener('click', () => {
       const selected = [...this.selectedEntries.values()];
       if (selected.length === 1) void this.openEntry(selected[0]);
     });
@@ -474,9 +491,9 @@ export class SFTPPanel {
     renameBtn.addEventListener('click', () => this.showRenameDialog());
     cancelTransferBtn.addEventListener('click', () => this.cancelCurrentTransfer());
 
-    const sortNameBtn = this.container.querySelector('#sftp-sort-name');
-    const sortSizeBtn = this.container.querySelector('#sftp-sort-size');
-    const sortMtimeBtn = this.container.querySelector('#sftp-sort-mtime');
+    const sortNameBtn = this.container.querySelector('[data-sftp-sort-name]');
+    const sortSizeBtn = this.container.querySelector('[data-sftp-sort-size]');
+    const sortMtimeBtn = this.container.querySelector('[data-sftp-sort-mtime]');
     sortNameBtn?.addEventListener('click', () => this.toggleSort('name'));
     sortSizeBtn?.addEventListener('click', () => this.toggleSort('size'));
     sortMtimeBtn?.addEventListener('click', () => this.toggleSort('mtime'));
@@ -492,7 +509,7 @@ export class SFTPPanel {
     });
 
     // Drag-and-drop on the file list
-    const fileList = this.container.querySelector('#sftp-file-list')!;
+    const fileList = this.container.querySelector('[data-sftp-file-list]')!;
     fileList.addEventListener('dragover', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -555,6 +572,7 @@ export class SFTPPanel {
   }
 
   hide(): void {
+    this.hideContextMenu();
     this.setMultiSelect(false);
     this.closeActiveEditor();
     this.resetEditState();
@@ -973,11 +991,11 @@ export class SFTPPanel {
     this.listReady = this.pendingLists === 0;
     this.entries = entries;
 
-    const pathInput = this.container.querySelector('#sftp-path-input') as HTMLInputElement;
+    const pathInput = this.container.querySelector('[data-sftp-path-input]') as HTMLInputElement;
     if (pathInput) pathInput.value = path;
     this.renderBreadcrumbs(path);
 
-    const warningEl = this.container.querySelector('#sftp-truncated-warning');
+    const warningEl = this.container.querySelector('[data-sftp-truncated-warning]');
     if (warningEl) {
       if (isTruncated) {
         warningEl.classList.remove('hidden');
@@ -995,8 +1013,8 @@ export class SFTPPanel {
 
   // Render file entries
   private renderEntries(): void {
-    const entriesContainer = this.container.querySelector('#sftp-entries')!;
-    const emptyState = this.container.querySelector('#sftp-empty')!;
+    const entriesContainer = this.container.querySelector('[data-sftp-entries]')!;
+    const emptyState = this.container.querySelector('[data-sftp-empty]')!;
     this.entryRows.clear();
     this.highlightedNames.clear();
     this.renderedEntries = [];
@@ -1074,8 +1092,8 @@ export class SFTPPanel {
   private setMultiSelect(enabled: boolean): void {
     this.multiSelect = enabled;
     this.container.classList.toggle('sftp-multi-select', enabled);
-    this.container.querySelector('#sftp-multi-btn')?.setAttribute('aria-pressed', String(enabled));
-    this.container.querySelector('#sftp-selection-tools')?.classList.toggle('hidden', !enabled);
+    this.container.querySelector('[data-sftp-multi-btn]')?.setAttribute('aria-pressed', String(enabled));
+    this.container.querySelector('[data-sftp-selection-tools]')?.classList.toggle('hidden', !enabled);
   }
 
   private clearSelection(): void {
@@ -1115,10 +1133,10 @@ export class SFTPPanel {
   }
 
   private updateActionButtons(): void {
-    const downloadBtn = this.container.querySelector('#sftp-download-btn') as HTMLButtonElement;
-    const editBtn = this.container.querySelector('#sftp-edit-btn') as HTMLButtonElement;
-    const deleteBtn = this.container.querySelector('#sftp-delete-btn') as HTMLButtonElement;
-    const renameBtn = this.container.querySelector('#sftp-rename-btn') as HTMLButtonElement;
+    const downloadBtn = this.container.querySelector('[data-sftp-download-btn]') as HTMLButtonElement;
+    const editBtn = this.container.querySelector('[data-sftp-edit-btn]') as HTMLButtonElement;
+    const deleteBtn = this.container.querySelector('[data-sftp-delete-btn]') as HTMLButtonElement;
+    const renameBtn = this.container.querySelector('[data-sftp-rename-btn]') as HTMLButtonElement;
 
     const selected = [...this.selectedEntries.values()];
     const hasSelection = selected.length > 0;
@@ -1126,7 +1144,7 @@ export class SFTPPanel {
     editBtn.disabled = !(selected.length === 1 && !selected[0].isDir);
     deleteBtn.disabled = !hasSelection;
     renameBtn.disabled = selected.length !== 1;
-    const openBtn = this.container.querySelector<HTMLButtonElement>('#sftp-open-btn');
+    const openBtn = this.container.querySelector<HTMLButtonElement>('[data-sftp-open-btn]');
     if (openBtn) openBtn.disabled = selected.length !== 1;
     this.setIdleStatus(
       hasSelection ? t('sftp.selectedCount', { count: selected.length }) : this.getItemsStatus()
@@ -1137,11 +1155,15 @@ export class SFTPPanel {
     this.hideContextMenu();
 
     const menu = document.createElement('div');
-    menu.id = 'sftp-context-menu';
+    menu.setAttribute('data-sftp-context-menu', '');
+    menu.setAttribute('role', 'menu');
     menu.className =
       'fixed z-[200] bg-elevated border border-outline-variant shadow-lg py-1 text-[12px]';
     menu.style.left = x + 'px';
     menu.style.top = y + 'px';
+    this.contextMenu = menu;
+    this.contextMenuEvents = new AbortController();
+    const { signal } = this.contextMenuEvents;
 
     const selected = [...this.selectedEntries.values()];
     const items: Array<{ label: string; icon: string; action: () => void; className?: string }> =
@@ -1192,24 +1214,27 @@ export class SFTPPanel {
     menu.innerHTML = items
       .map(
         (item) => `
-      <div class="flex items-center gap-2 px-3 py-1.5 hover:bg-surface-variant cursor-pointer ${item.className || ''}">
-        <span class="material-symbols-outlined" style="font-size: 14px;">${item.icon}</span>
+      <button type="button" role="menuitem" tabindex="-1" class="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface-variant focus-visible:bg-surface-variant cursor-pointer ${item.className || ''}">
+        <span class="material-symbols-outlined" style="font-size: 14px;" aria-hidden="true">${item.icon}</span>
         ${item.label}
-      </div>
+      </button>
     `
       )
       .join('');
 
     // Bind actions
-    const menuItems = menu.querySelectorAll('div');
+    const menuItems = [...menu.querySelectorAll('button')];
+    const returnFocus = () => this.entryRows.get(entry.name)?.focus();
     menuItems.forEach((el, idx) => {
       el.addEventListener('click', () => {
-        items[idx].action();
         this.hideContextMenu();
+        returnFocus();
+        items[idx].action();
       });
     });
 
     document.body.appendChild(menu);
+    menuItems[0]?.focus();
 
     // Viewport boundary check: adjust position if menu overflows
     const menuRect = menu.getBoundingClientRect();
@@ -1220,19 +1245,37 @@ export class SFTPPanel {
       menu.style.top = Math.max(0, window.innerHeight - menuRect.height - 4) + 'px';
     }
 
-    // Close on click outside
-    const closeMenu = (e: MouseEvent) => {
-      if (!menu.contains(e.target as Node)) {
+    menu.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' || event.key === 'Tab') {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+        }
         this.hideContextMenu();
-        document.removeEventListener('click', closeMenu);
+        returnFocus();
+        return;
       }
-    };
-    setTimeout(() => document.addEventListener('click', closeMenu), 0);
+      const index = menuItems.indexOf(document.activeElement as HTMLButtonElement);
+      const last = menuItems.length - 1;
+      switch (event.key) {
+        case 'ArrowDown': menuItems[index === last ? 0 : index + 1].focus(); break;
+        case 'ArrowUp': menuItems[index <= 0 ? last : index - 1].focus(); break;
+        case 'Home': menuItems[0].focus(); break;
+        case 'End': menuItems[last].focus(); break;
+        default: return;
+      }
+      event.preventDefault();
+    });
+    document.addEventListener('pointerdown', (event) => {
+      if (!menu.contains(event.target as Node)) this.hideContextMenu();
+    }, { signal });
   }
 
   private hideContextMenu(): void {
-    const menu = document.getElementById('sftp-context-menu');
-    if (menu) menu.remove();
+    this.contextMenuEvents?.abort();
+    this.contextMenuEvents = null;
+    this.contextMenu?.remove();
+    this.contextMenu = null;
   }
 
   private queueDroppedUpload(data: DataTransfer): void {
@@ -2029,9 +2072,9 @@ export class SFTPPanel {
     if (this.downloadCancelRequested) return;
     if (isArchive || this.downloadIsArchive) {
       const percent = total > 0 ? Math.min(100, (loaded / total) * 100) : 0;
-      const progressPercent = this.container.querySelector('#sftp-progress-percent')!;
-      const progressBar = this.container.querySelector('#sftp-progress-bar')! as HTMLElement;
-      const progressText = this.container.querySelector('#sftp-progress-text')!;
+      const progressPercent = this.container.querySelector('[data-sftp-progress-percent]')!;
+      const progressBar = this.container.querySelector('[data-sftp-progress-bar]')! as HTMLElement;
+      const progressText = this.container.querySelector('[data-sftp-progress-text]')!;
 
       progressPercent.textContent = Math.round(percent) + '%';
       progressBar.style.width = percent + '%';
@@ -2332,7 +2375,7 @@ export class SFTPPanel {
   private updateSortHeaderUI(): void {
     const fields: SFTPSortField[] = ['name', 'size', 'mtime'];
     for (const f of fields) {
-      const btn = this.container.querySelector(`#sftp-sort-${f}`);
+      const btn = this.container.querySelector(`[data-sftp-sort-${f}]`);
       if (!btn) continue;
       const icon = btn.querySelector('.sftp-sort-icon') as HTMLElement | null;
       if (!icon) continue;
@@ -2352,7 +2395,7 @@ export class SFTPPanel {
 
   // Breadcrumbs
   private renderBreadcrumbs(path: string): void {
-    const breadcrumbsEl = this.container.querySelector('#sftp-breadcrumbs');
+    const breadcrumbsEl = this.container.querySelector('[data-sftp-breadcrumbs]');
     if (!breadcrumbsEl) return;
 
     const crumbs = parsePathBreadcrumbs(path);
@@ -2381,8 +2424,8 @@ export class SFTPPanel {
   }
 
   private showPathInput(): void {
-    const breadcrumbsEl = this.container.querySelector('#sftp-breadcrumbs');
-    const pathInput = this.container.querySelector('#sftp-path-input') as HTMLInputElement | null;
+    const breadcrumbsEl = this.container.querySelector('[data-sftp-breadcrumbs]');
+    const pathInput = this.container.querySelector('[data-sftp-path-input]') as HTMLInputElement | null;
     if (!breadcrumbsEl || !pathInput) return;
     breadcrumbsEl.classList.add('hidden');
     pathInput.classList.remove('hidden');
@@ -2392,8 +2435,8 @@ export class SFTPPanel {
   }
 
   private showBreadcrumbs(): void {
-    const breadcrumbsEl = this.container.querySelector('#sftp-breadcrumbs');
-    const pathInput = this.container.querySelector('#sftp-path-input') as HTMLInputElement | null;
+    const breadcrumbsEl = this.container.querySelector('[data-sftp-breadcrumbs]');
+    const pathInput = this.container.querySelector('[data-sftp-path-input]') as HTMLInputElement | null;
     if (!breadcrumbsEl || !pathInput) return;
     pathInput.classList.add('hidden');
     breadcrumbsEl.classList.remove('hidden');
@@ -2438,21 +2481,21 @@ export class SFTPPanel {
 
   // UI helpers
   private showLoading(): void {
-    this.container.querySelector('#sftp-loading')!.classList.remove('hidden');
-    this.container.querySelector('#sftp-loading')!.classList.add('flex');
-    this.container.querySelector('#sftp-empty')!.classList.add('hidden');
-    this.container.querySelector('#sftp-error')!.classList.add('hidden');
-    this.container.querySelector('#sftp-entries')!.innerHTML = '';
+    this.container.querySelector('[data-sftp-loading]')!.classList.remove('hidden');
+    this.container.querySelector('[data-sftp-loading]')!.classList.add('flex');
+    this.container.querySelector('[data-sftp-empty]')!.classList.add('hidden');
+    this.container.querySelector('[data-sftp-error]')!.classList.add('hidden');
+    this.container.querySelector('[data-sftp-entries]')!.innerHTML = '';
   }
 
   private hideLoading(): void {
-    this.container.querySelector('#sftp-loading')!.classList.add('hidden');
-    this.container.querySelector('#sftp-loading')!.classList.remove('flex');
+    this.container.querySelector('[data-sftp-loading]')!.classList.add('hidden');
+    this.container.querySelector('[data-sftp-loading]')!.classList.remove('flex');
   }
 
   private showError(message: string): void {
-    const errorEl = this.container.querySelector('#sftp-error')!;
-    const errorText = this.container.querySelector('#sftp-error-text')!;
+    const errorEl = this.container.querySelector('[data-sftp-error]')!;
+    const errorText = this.container.querySelector('[data-sftp-error-text]')!;
     errorText.textContent = formatSFTPErrorMessage(message);
     errorEl.classList.remove('hidden');
     errorEl.classList.add('flex');
@@ -2461,15 +2504,16 @@ export class SFTPPanel {
   }
 
   private hideError(): void {
-    this.container.querySelector('#sftp-error')!.classList.add('hidden');
-    this.container.querySelector('#sftp-error')!.classList.remove('flex');
+    this.container.querySelector('[data-sftp-error]')!.classList.add('hidden');
+    this.container.querySelector('[data-sftp-error]')!.classList.remove('flex');
   }
 
   private showProgress(text: string, percent: number): void {
-    const container = this.container.querySelector('#sftp-progress-container')!;
-    const progressText = this.container.querySelector('#sftp-progress-text')!;
-    const progressPercent = this.container.querySelector('#sftp-progress-percent')!;
-    const progressBar = this.container.querySelector('#sftp-progress-bar')! as HTMLElement;
+    this.progressTitle = text;
+    const container = this.container.querySelector('[data-sftp-progress-container]')!;
+    const progressText = this.container.querySelector('[data-sftp-progress-text]')!;
+    const progressPercent = this.container.querySelector('[data-sftp-progress-percent]')!;
+    const progressBar = this.container.querySelector('[data-sftp-progress-bar]')! as HTMLElement;
 
     container.classList.remove('hidden');
     progressText.textContent = text;
@@ -2497,9 +2541,9 @@ export class SFTPPanel {
 
   private updateProgressWithSpeed(loaded: number, total: number, bytesPerSec?: number): void {
     const percent = total > 0 ? (loaded / total) * 100 : 0;
-    const progressPercent = this.container.querySelector('#sftp-progress-percent')!;
-    const progressBar = this.container.querySelector('#sftp-progress-bar')! as HTMLElement;
-    const progressText = this.container.querySelector('#sftp-progress-text')!;
+    const progressPercent = this.container.querySelector('[data-sftp-progress-percent]')!;
+    const progressBar = this.container.querySelector('[data-sftp-progress-bar]')! as HTMLElement;
+    const progressText = this.container.querySelector('[data-sftp-progress-text]')!;
 
     progressPercent.textContent = Math.round(percent) + '%';
     progressBar.style.width = percent + '%';
@@ -2513,27 +2557,25 @@ export class SFTPPanel {
         ? ` · ${this.formatETA(Math.ceil(remainingBytes / bytesPerSec))}`
         : '';
 
-    const baseTitle = progressText.textContent?.replace(/\(.*/, '').trim() || '';
-    progressText.textContent = `${baseTitle} (${loadedStr} / ${totalStr}${speedStr}${etaStr})`;
+    progressText.textContent = `${this.progressTitle} (${loadedStr} / ${totalStr}${speedStr}${etaStr})`;
   }
 
   private updateProgress(loaded: number, total: number): void {
     const percent = total > 0 ? (loaded / total) * 100 : 0;
-    const progressPercent = this.container.querySelector('#sftp-progress-percent')!;
-    const progressBar = this.container.querySelector('#sftp-progress-bar')! as HTMLElement;
-    const progressText = this.container.querySelector('#sftp-progress-text')!;
+    const progressPercent = this.container.querySelector('[data-sftp-progress-percent]')!;
+    const progressBar = this.container.querySelector('[data-sftp-progress-bar]')! as HTMLElement;
+    const progressText = this.container.querySelector('[data-sftp-progress-text]')!;
 
     progressPercent.textContent = Math.round(percent) + '%';
     progressBar.style.width = percent + '%';
 
     const loadedStr = this.formatSize(loaded);
     const totalStr = this.formatSize(total);
-    progressText.textContent =
-      progressText.textContent?.replace(/\(.*/, '') + ` (${loadedStr} / ${totalStr})`;
+    progressText.textContent = `${this.progressTitle} (${loadedStr} / ${totalStr})`;
   }
 
   private hideProgress(): void {
-    this.container.querySelector('#sftp-progress-container')!.classList.add('hidden');
+    this.container.querySelector('[data-sftp-progress-container]')!.classList.add('hidden');
   }
 
   private setIdleStatus(fallback: string): void {
@@ -2571,13 +2613,13 @@ export class SFTPPanel {
   }
 
   private setStatus(text: string): void {
-    (this.container.querySelector('#sftp-status-text') as HTMLElement).textContent = text;
+    (this.container.querySelector('[data-sftp-status-text]') as HTMLElement).textContent = text;
   }
 
   private updateItemCount(_count: number): void {
     const dirs = this.entries.filter((e) => e.isDir).length;
     const files = this.entries.filter((e) => !e.isDir).length;
-    (this.container.querySelector('#sftp-item-count') as HTMLElement).textContent = t(
+    (this.container.querySelector('[data-sftp-item-count]') as HTMLElement).textContent = t(
       'sftp.itemCounts',
       { dirs, files }
     );
@@ -2604,6 +2646,7 @@ export class SFTPPanel {
   }
 
   dispose(): void {
+    this.hideContextMenu();
     this.localeCleanup?.();
     this.localeCleanup = null;
     this.resetUploadQueue();

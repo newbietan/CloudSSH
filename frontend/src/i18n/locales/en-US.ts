@@ -1145,8 +1145,6 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'rdp.latencyRdp': 'RDP (reported by Windows)',
   'rdp.latencyReceive': 'Browser read backlog (peak)',
   'rdp.latencyIcePath': 'ICE path',
-  'rdp.latencyPeerHint': 'Link RTT comes from the selected ICE path. Without a recent sample, the toolbar shows Channel. Channel delay includes queuing and processing. Backlog is the most data waiting for FreeRDP to read between samples. Neither measures screen response.',
-  'rdp.latencyRelayHint': 'Relay measures the time to reach CloudSSH and back. Backlog is the most data waiting for FreeRDP to read between samples. Neither measures screen response.',
   'rdp.returning': 'Returning to your servers…',
   'rdp.exitFullscreen': 'Exit full screen',
   'rdp.disconnectBack': 'Disconnect and return to your servers',

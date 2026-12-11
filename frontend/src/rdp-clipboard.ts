@@ -7,6 +7,31 @@ const RDP_CLIPBOARD_MAX_DIMENSION = 4096;
 const STORAGE_KEY = 'cloudssh_rdp_clipboard_sync';
 const utf8 = new TextEncoder();
 
+function toArrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return Object.prototype.toString.call(bytes.buffer) === '[object ArrayBuffer]'
+    ? new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength)
+    : bytes.slice();
+}
+
+async function clipboardBytesKey(bytes: ArrayBuffer | Uint8Array): Promise<string> {
+  const view = bytes instanceof Uint8Array ? toArrayBufferView(bytes) : new Uint8Array(bytes);
+  if (globalThis.crypto?.subtle) {
+    try {
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', view));
+      let hex = `${view.byteLength}:`;
+      for (let i = 0; i < digest.length; i++) hex += digest[i].toString(16).padStart(2, '0');
+      return hex;
+    } catch { /* fall through to lightweight fingerprint */ }
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < view.byteLength; i++) {
+    h1 = Math.imul(h1 ^ view[i], 0x01000193);
+    h2 = Math.imul(h2 ^ view[view.byteLength - 1 - i], 0x85ebca6b);
+  }
+  return `${view.byteLength}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
 export interface RdpClipboardRemoteEvent {
   kind: 'text' | 'image';
   text?: string;
@@ -20,7 +45,7 @@ export interface RdpClipboardSendPayload {
 }
 
 /** Wrap a Windows CF_DIB payload with a 14-byte BITMAPFILEHEADER so browsers can decode it as BMP. */
-export function dibToBmpBytes(dib: Uint8Array): Uint8Array | null {
+export function dibToBmpBytes(dib: Uint8Array): Uint8Array<ArrayBuffer> | null {
   if (dib.byteLength < 40 || dib.byteLength > RDP_CLIPBOARD_MAX_IMAGE_BYTES) return null;
   const view = new DataView(dib.buffer, dib.byteOffset, dib.byteLength);
   const headerSize = view.getUint32(0, true);
@@ -31,7 +56,7 @@ export function dibToBmpBytes(dib: Uint8Array): Uint8Array | null {
   const bitCount = view.getUint16(14, true);
   const compression = view.getUint32(16, true);
   const colorsUsed = view.getUint32(32, true);
-  if (planes !== 1 || width <= 0 || height <= 0 || width > 8192 || height > 8192) return null;
+  if (planes !== 1 || width <= 0 || height <= 0 || width > RDP_CLIPBOARD_MAX_DIMENSION || height > RDP_CLIPBOARD_MAX_DIMENSION) return null;
   if (![1, 4, 8, 16, 24, 32].includes(bitCount)) return null;
   let paletteBytes = 0;
   if (bitCount <= 8) {
@@ -50,6 +75,16 @@ export function dibToBmpBytes(dib: Uint8Array): Uint8Array | null {
   out.setUint32(10, pixelOffset, true);
   bmp.set(dib, 14);
   return bmp;
+}
+
+/** Bound remote PNG dimensions before handing the image to a browser decoder. */
+export function isRdpClipboardPng(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 33 || bytes.byteLength > RDP_CLIPBOARD_MAX_IMAGE_BYTES) return false;
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (header.getUint32(0) !== 0x89504e47 || header.getUint32(4) !== 0x0d0a1a0a ||
+      header.getUint32(8) !== 13 || header.getUint32(12) !== 0x49484452) return false;
+  const width = header.getUint32(16), height = header.getUint32(20);
+  return width > 0 && height > 0 && width <= RDP_CLIPBOARD_MAX_DIMENSION && height <= RDP_CLIPBOARD_MAX_DIMENSION;
 }
 
 /** Encode RGBA pixels into a standard bottom-up 32-bit BI_RGB CF_DIB accepted by Windows rdpclip. */
@@ -122,7 +157,7 @@ export async function dibToPngBlob(dib: Uint8Array): Promise<Blob | null> {
   let rendered = false;
   if (typeof createImageBitmap === 'function') {
     try {
-      const bitmap = await createImageBitmap(new Blob([bmp.slice().buffer], { type: 'image/bmp' }));
+      const bitmap = await createImageBitmap(new Blob([bmp], { type: 'image/bmp' }));
       try {
         if (bitmap.width > 0 && bitmap.height > 0 && bitmap.width <= RDP_CLIPBOARD_MAX_DIMENSION && bitmap.height <= RDP_CLIPBOARD_MAX_DIMENSION) {
           canvas.width = bitmap.width;
@@ -190,10 +225,17 @@ export function createRdpClipboardControl(callbacks: {
 }) {
   let enabled = readStoredClipboardSync();
   let lastText = '';
+  let lastImageKey: string | null = null;
+  let lastDibKey: string | null = null;
   let lastRemoteText: string | null = null;
+  let lastRemoteImageKey: string | null = null;
   let lastRemoteBlob: Blob | null = null;
   let lastRemoteImageUrl: string | null = null;
   let syncing = false;
+  let generation = 0;
+  let remoteUpdate = 0;
+  const isCurrent = (started: number) => enabled && generation === started;
+  const invalidate = () => { generation++; syncing = false; };
 
   const element = document.createElement('details');
   element.className = 'rdp-tool rdp-clipboard';
@@ -290,65 +332,103 @@ export function createRdpClipboardControl(callbacks: {
 
   async function readBrowserClipboard(interactive: boolean): Promise<boolean> {
     if (!enabled || syncing || !navigator.clipboard) return false;
-    if (!interactive) {
-      try {
-        const perm = await navigator.permissions?.query({ name: 'clipboard-read' as PermissionName });
-        if (perm?.state !== 'granted') return false;
-      } catch {
-        return false;
-      }
-    }
+    const started = generation;
     syncing = true;
     try {
+      if (!interactive) {
+        const perm = await navigator.permissions?.query({ name: 'clipboard-read' as PermissionName });
+        if (!isCurrent(started) || perm?.state !== 'granted') return false;
+      }
       let text = '';
       let dib: Uint8Array | null = null;
+      let imageKey: string | null = null;
+      let dibKey: string | null = null;
+      let sawImage = false;
       if (typeof navigator.clipboard.read === 'function') {
         try {
           const items = await navigator.clipboard.read();
           for (const item of items) {
+            if (!isCurrent(started)) return false;
             if (!text && item.types.includes('text/plain')) {
               const blob = await item.getType('text/plain');
               if (blob.size <= RDP_CLIPBOARD_MAX_TEXT_BYTES) text = await blob.text();
             }
-            if (!dib) {
+            if (!sawImage && !dib) {
               const imageType = item.types.find(type => type === 'image/png' || type === 'image/jpeg' || type === 'image/webp');
               if (imageType) {
+                sawImage = true;
                 const blob = await item.getType(imageType);
-                dib = await blobToDib(blob);
+                if (!isCurrent(started)) return false;
+                if (blob.size > 0 && blob.size <= RDP_CLIPBOARD_MAX_IMAGE_BYTES) {
+                  const raw = await blob.arrayBuffer();
+                  if (!isCurrent(started)) return false;
+                  imageKey = await clipboardBytesKey(raw);
+                  if (!isCurrent(started)) return false;
+                  if (interactive || imageKey !== lastImageKey) {
+                    dib = await blobToDib(blob);
+                    if (!isCurrent(started)) return false;
+                    if (dib) {
+                      dibKey = await clipboardBytesKey(dib);
+                      if (!isCurrent(started)) return false;
+                      if (!interactive && dibKey === lastDibKey) {
+                        lastImageKey = imageKey;
+                        dib = null;
+                      }
+                    }
+                  }
+                }
               }
             }
           }
         } catch {
-          if (typeof navigator.clipboard.readText === 'function') {
+          if (isCurrent(started) && typeof navigator.clipboard.readText === 'function') {
             text = await navigator.clipboard.readText();
           }
         }
       } else if (typeof navigator.clipboard.readText === 'function') {
         text = await navigator.clipboard.readText();
       }
+      if (!isCurrent(started)) return false;
       if (text && utf8.encode(text).length > RDP_CLIPBOARD_MAX_TEXT_BYTES) {
         if (interactive) setStatus(t('rdp.clipboardTooLarge'));
         return false;
       }
-      if (!text && !dib) {
+      if (!text && !sawImage) {
+        if (interactive) setStatus(t('rdp.clipboardEmpty'));
+        lastText = '';
+        lastImageKey = null;
+        lastDibKey = null;
+        return false;
+      }
+      if (!text) lastText = '';
+      if (!sawImage) {
+        lastImageKey = null;
+        lastDibKey = null;
+      }
+      const sendText = interactive || text !== lastText ? text : '';
+      const sendDib = dib;
+      if (!interactive && !sendText && !sendDib) return false;
+      if (!sendText && !sendDib) {
         if (interactive) setStatus(t('rdp.clipboardEmpty'));
         return false;
       }
-      if (!interactive && !dib && text === lastText) return false;
       if (text) lastText = text;
-      callbacks.onSend({ text: text || undefined, dib: dib ?? undefined });
+      if (imageKey && dib) lastImageKey = imageKey;
+      if (dibKey && dib) lastDibKey = dibKey;
+      callbacks.onSend({ text: sendText || undefined, dib: sendDib ?? undefined });
       if (interactive) setStatus(t('rdp.clipboardSent'));
       return true;
     } catch {
-      if (interactive) setStatus(t('rdp.clipboardReadDenied'));
+      if (interactive && isCurrent(started)) setStatus(t('rdp.clipboardReadDenied'));
       return false;
     } finally {
-      syncing = false;
+      if (generation === started) syncing = false;
     }
   }
 
   toggleInput.addEventListener('change', () => {
     enabled = toggleInput.checked;
+    invalidate();
     saveStoredClipboardSync(enabled);
     callbacks.onToggle(enabled);
     setStatus(enabled ? '' : t('rdp.clipboardPaused'));
@@ -380,8 +460,10 @@ export function createRdpClipboardControl(callbacks: {
     const imageFile = Array.from(files).find(file => file.type.startsWith('image/'));
     if (!imageFile) return;
     event.preventDefault();
+    const started = generation;
     void (async () => {
-      const dib = await blobToDib(imageFile);
+      const dib = await blobToDib(imageFile).catch(() => null);
+      if (!isCurrent(started)) return;
       if (!dib) { setStatus(t('rdp.clipboardTooLarge')); return; }
       callbacks.onSend({ dib });
       setStatus(t('rdp.clipboardImageSent'));
@@ -389,17 +471,23 @@ export function createRdpClipboardControl(callbacks: {
   });
 
   copyRemoteBtn.addEventListener('click', () => {
+    const started = generation;
+    const update = remoteUpdate;
+    const stillCurrent = () => generation === started && remoteUpdate === update;
     void (async () => {
       if (lastRemoteBlob && typeof ClipboardItem === 'function' && navigator.clipboard?.write) {
         try {
           await navigator.clipboard.write([new ClipboardItem({ 'image/png': lastRemoteBlob })]);
+          if (!stillCurrent()) return;
           setBadge(false);
           setStatus(t('rdp.clipboardCopied'));
           return;
         } catch { /* fall through */ }
       }
+      if (!stillCurrent()) return;
       if (lastRemoteText !== null) {
         const ok = await copyTextToClipboard(lastRemoteText);
+        if (!stillCurrent()) return;
         if (ok) {
           setBadge(false);
           setStatus(t('rdp.clipboardCopied'));
@@ -432,10 +520,15 @@ export function createRdpClipboardControl(callbacks: {
     async handleRemote(detail: unknown) {
       if (!enabled || !detail || typeof detail !== 'object') return;
       const item = detail as RdpClipboardRemoteEvent;
+      const started = generation;
       if (item.kind === 'text' && typeof item.text === 'string') {
         if (utf8.encode(item.text).length > RDP_CLIPBOARD_MAX_TEXT_BYTES) return;
+        const update = ++remoteUpdate;
         revokeImage();
         lastRemoteBlob = null;
+        lastRemoteImageKey = null;
+        lastImageKey = null;
+        lastDibKey = null;
         lastRemoteText = item.text;
         lastText = item.text;
         remoteSection.hidden = false;
@@ -444,22 +537,34 @@ export function createRdpClipboardControl(callbacks: {
         try {
           if (document.hasFocus() && navigator.clipboard?.writeText) {
             await navigator.clipboard.writeText(item.text);
+            if (!isCurrent(started) || remoteUpdate !== update) return;
             setBadge(false);
             setStatus(t('rdp.clipboardSyncedFromRemote'));
             return;
           }
         } catch { /* browser requires explicit user gesture */ }
+        if (!isCurrent(started) || remoteUpdate !== update) return;
         setBadge(!element.open);
         setStatus(t('rdp.clipboardClickToCopy'));
       } else if (item.kind === 'image' && ArrayBuffer.isView(item.bytes) && item.bytes.byteLength > 0) {
         const imageBytes = new Uint8Array(item.bytes.buffer, item.bytes.byteOffset, item.bytes.byteLength);
-        if (imageBytes.byteLength > RDP_CLIPBOARD_MAX_IMAGE_BYTES) return;
+        if (imageBytes.byteLength > RDP_CLIPBOARD_MAX_IMAGE_BYTES || (item.isPng && !isRdpClipboardPng(imageBytes))) return;
+        const update = ++remoteUpdate;
+        const payloadKey = await clipboardBytesKey(imageBytes);
+        if (!isCurrent(started) || remoteUpdate !== update) return;
+        const remoteKey = `${item.isPng ? 'png' : 'dib'}:${payloadKey}`;
+        if (remoteKey === lastRemoteImageKey) return;
         const blob = item.isPng
-          ? new Blob([imageBytes.slice().buffer], { type: 'image/png' })
+          ? new Blob([toArrayBufferView(imageBytes)], { type: 'image/png' })
           : await dibToPngBlob(imageBytes);
-        if (!blob) return;
+        if (!blob || !isCurrent(started) || remoteUpdate !== update) return;
+        const pngKey = item.isPng ? payloadKey : await clipboardBytesKey(await blob.arrayBuffer());
+        if (!isCurrent(started) || remoteUpdate !== update) return;
         revokeImage();
         lastRemoteText = null;
+        lastRemoteImageKey = remoteKey;
+        lastImageKey = pngKey;
+        lastDibKey = item.isPng ? null : payloadKey;
         lastRemoteBlob = blob;
         lastRemoteImageUrl = URL.createObjectURL(blob);
         remoteSection.hidden = false;
@@ -469,19 +574,25 @@ export function createRdpClipboardControl(callbacks: {
         try {
           if (document.hasFocus() && typeof ClipboardItem === 'function' && navigator.clipboard?.write) {
             await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+            if (!isCurrent(started) || remoteUpdate !== update) return;
             setBadge(false);
             setStatus(t('rdp.clipboardSyncedFromRemote'));
             return;
           }
         } catch { /* browser requires explicit user gesture */ }
+        if (!isCurrent(started) || remoteUpdate !== update) return;
         setBadge(!element.open);
         setStatus(t('rdp.clipboardClickToCopy'));
       }
     },
     reset() {
+      invalidate();
       element.open = false;
       lastText = '';
+      lastImageKey = null;
+      lastDibKey = null;
       lastRemoteText = null;
+      lastRemoteImageKey = null;
       lastRemoteBlob = null;
       revokeImage();
       remotePreview.textContent = '';

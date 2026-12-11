@@ -265,6 +265,42 @@ test('手机回到前台后淘汰僵尸连接并为保存服务器刷新令牌',
   expect(recovered.sockets[1].url).toContain('token=42:test-2');
 });
 
+test('保存服务器能完成第五次重连', async ({ page }) => {
+  await page.clock.install();
+  let connectRequests = 0;
+  await page.route('**/api/servers/7/connect', (route) => {
+    connectRequests++;
+    if (connectRequests > 1 && connectRequests < 6) {
+      return route.fulfill({ status: 503, json: { error: 'Unavailable' } });
+    }
+    return route.fulfill({
+      json: { wsUrl: mockSocketURL(`/api/ssh?token=42:test-${connectRequests}`, route.request().url()) },
+    });
+  });
+
+  await page.goto('/?lang=zh-CN');
+  await page.locator('#connect-7').click();
+  const status = page.locator('#term-status');
+  await expect(status).toContainText('已连接');
+  await page.evaluate(async () => {
+    const { getTabManager } = await (window as any).eval("import('/src/main.ts')");
+    getTabManager().getActiveTab().terminal.ws.close(1011);
+  });
+  await expect(status).toContainText('连接中');
+
+  for (const [index, delay] of [2000, 4000, 8000, 16000, 30000].entries()) {
+    await page.clock.fastForward(delay);
+    await expect.poll(() => connectRequests).toBe(index + 2);
+    if (index < 4) {
+      await expect.poll(() => page.evaluate(async () => {
+        const { getTabManager } = await (window as any).eval("import('/src/main.ts')");
+        return getTabManager().getActiveTab().terminal.reconnectAttempts;
+      })).toBe(index + 2);
+    }
+  }
+  await expect(status).toContainText('已连接');
+});
+
 test('主机指纹变更必须明确确认后更新精确路由并刷新保存服务器令牌', async ({ page }) => {
   const oldFingerprint = `SHA256:${'A'.repeat(43)}`;
   const newFingerprint = `SHA256:${'B'.repeat(43)}`;

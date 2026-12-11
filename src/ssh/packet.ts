@@ -15,6 +15,7 @@ export class SSHPacketParser {
   private readOffset: number = 0;
   private bufferedLength: number = 0;
   private seqNum: number = 0;
+  private partialPacketLength: number | null = null;
 
   feed(data: Uint8Array): void {
     if (data.length === 0) {
@@ -129,6 +130,9 @@ export class SSHPacketParser {
       if (!lengthBytes) return null;
 
       const packetLength = readUint32(lengthBytes, 0);
+      if (packetLength < 5 || packetLength % blockSize !== 0) {
+        throw new Error('Invalid SSH GCM packet length');
+      }
       if (packetLength > MAX_PACKET_SIZE) {
         throw new Error(
           `Packet length ${packetLength} exceeds maximum allowed size ${MAX_PACKET_SIZE}`
@@ -164,23 +168,32 @@ export class SSHPacketParser {
       };
     }
 
-    const encryptedHeader = this.peekBytes(blockSize);
-    if (!encryptedHeader) return null;
+    let packetLength = this.partialPacketLength;
+    if (packetLength === null) {
+      const encryptedHeader = this.peekBytes(blockSize);
+      if (!encryptedHeader) return null;
 
-    const header = await decrypt(encryptedHeader, this.seqNum, undefined, false);
-    if (!header) throw new Error('SSH packet header decryption failed');
+      const header = await decrypt(encryptedHeader, this.seqNum, undefined, false);
+      if (!header) throw new Error('SSH packet header decryption failed');
 
-    const packetLength = readUint32(header, 0);
-    if (packetLength > MAX_PACKET_SIZE) {
-      throw new Error(
-        `Packet length ${packetLength} exceeds maximum allowed size ${MAX_PACKET_SIZE}`
-      );
+      packetLength = readUint32(header, 0);
+      if (packetLength > MAX_PACKET_SIZE) {
+        throw new Error(
+          `Packet length ${packetLength} exceeds maximum allowed size ${MAX_PACKET_SIZE}`
+        );
+      }
+      if (packetLength < 5 || (4 + packetLength) % blockSize !== 0) {
+        throw new Error('Invalid SSH packet length');
+      }
     }
 
-    const totalBlocks = Math.ceil((4 + packetLength) / blockSize);
-    const totalSize = totalBlocks * blockSize;
+    const totalSize = 4 + packetLength;
 
-    if (this.bufferedLength < totalSize + macLength) return null;
+    if (this.bufferedLength < totalSize + macLength) {
+      this.partialPacketLength = packetLength;
+      return null;
+    }
+    this.partialPacketLength = null;
 
     const encryptedPacket = this.readBytes(totalSize);
     const mac = this.readBytes(macLength);
@@ -213,6 +226,7 @@ export class SSHPacketParser {
   }
 
   clear(): void {
+    this.partialPacketLength = null;
     this.chunks = [];
     this.chunkIndex = 0;
     this.readOffset = 0;

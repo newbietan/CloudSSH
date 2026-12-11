@@ -1,6 +1,6 @@
 {
   "name": "cloudssh-frontend",
-  "version": "2.14.8",
+  "version": "2.14.9",
   "type": "module",
   "scripts": {
     "dev": "vite",

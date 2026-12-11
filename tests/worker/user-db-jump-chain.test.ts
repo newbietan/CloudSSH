@@ -12,6 +12,7 @@ class JumpSql {
   constructor(private readonly rows: Record<number, JumpFixture>) {}
 
   exec(query: string, ...values: unknown[]): { toArray: () => unknown[] } {
+    if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
     if (query.includes('PRAGMA table_info(servers)')) {
       return {
         toArray: () =>
@@ -165,8 +166,10 @@ describe('UserDB jump connection resolution', () => {
         },
       ],
     ]);
+    let connectionTouches = 0;
     const sql = {
       exec(query: string, ...values: unknown[]) {
+        if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
         if (query.includes('PRAGMA table_info(servers)')) {
           return {
             toArray: () =>
@@ -174,9 +177,7 @@ describe('UserDB jump connection resolution', () => {
           };
         }
         if (
-          query === 'SELECT * FROM servers WHERE id = ?' ||
-          query === 'SELECT user_id FROM servers WHERE id = ?' ||
-          query === 'SELECT user_id, credential_id FROM servers WHERE id = ?' ||
+          (query.startsWith('SELECT ') && query.includes('FROM servers WHERE id = ?')) ||
           (query.includes('FROM servers s') && query.includes('WHERE s.id = ?'))
         ) {
           const row = servers.get(Number(values[0]));
@@ -192,6 +193,7 @@ describe('UserDB jump connection resolution', () => {
         if (query.includes('FROM ssh_shares WHERE id = ?')) {
           return { toArray: () => [{ user_id: 7, server_id: 3, share_ref: 'share-ref', status: 'claimed' }] };
         }
+        if (query.startsWith('UPDATE servers SET last_connected_at')) connectionTouches++;
         return { toArray: () => [] };
       },
     };
@@ -242,6 +244,7 @@ describe('UserDB jump connection resolution', () => {
       method: 'POST', body: JSON.stringify({ user_id: 7, share_id: 'share-id', share_ref: 'share-ref', session_expires_at: Date.now() + 60_000 }),
     }));
     expect(shared.status).toBe(200);
+    expect(connectionTouches).toBe(1);
     await expect(shared.json()).resolves.toMatchObject({
       authMethod: useNone ? 'none' : 'publickey',
       jumpHosts: [expect.objectContaining({ authMethod: useNone ? 'none' : 'password' }), expect.objectContaining({ authMethod: 'password', password: useNone ? '' : 'cred-a' })],

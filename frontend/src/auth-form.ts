@@ -8,7 +8,8 @@ import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
 import { stretchAdminPassword } from './password-stretch';
 import { populateRegionSelect } from './regions';
 import { requestCloudflareSshCertificate } from './cf-ssh-ca';
-import type { TabManager } from './tab-manager';
+import type { TabInfo } from './tab-manager';
+import type { SSHHostInfo } from './terminal';
 import { type ColorScheme, getActiveColorScheme, onColorSchemeChange } from './theme';
 import { notify } from './ui-feedback';
 
@@ -68,8 +69,8 @@ async function decryptCredentials(
 export interface ConnectionFormOptions {
   /** 首屏已经确认的运行时配置，禁止先渲染匿名表单再异步替换。 */
   config: AppConfig;
-  /** 获取 TabManager 实例 */
-  getTabManager: () => TabManager;
+  openTerminal: (label: string, hostInfo: SSHHostInfo) => TabInfo;
+  closeTerminal: (id: string) => void;
 }
 
 export class ConnectionForm {
@@ -472,7 +473,10 @@ export class ConnectionForm {
       }
       this.adminDialogTurnstileId = null;
     }
-    document.getElementById('admin-login-dialog')?.remove();
+    const dialog = document.getElementById('admin-login-dialog');
+    const passwordInput = dialog?.querySelector<HTMLInputElement>('input[type="password"]');
+    if (passwordInput) passwordInput.value = '';
+    dialog?.remove();
   }
 
   private renderTurnstile(): void {
@@ -1027,25 +1031,17 @@ export class ConnectionForm {
     // 重新渲染历史列表
     this.renderRecentConnections();
 
-    // 通过 TabManager 创建新标签并切换到终端视图
-    const tm = this.options.getTabManager();
-    const displayLabel = `${username}@${host}`;
-
-    // 切换到终端视图
-    document.getElementById('auth-section')!.classList.add('hidden');
-    document.getElementById('terminal-section')!.classList.remove('hidden');
-    document.getElementById('terminal-section')!.classList.add('flex');
-
-    const tab = tm.createTab(displayLabel, { host, port, username });
-    const terminal = tab.terminal;
-
-    terminal.mount();
+    // The active connection owns the submitted credentials after the form is hidden.
+    (document.getElementById('password') as HTMLInputElement).value = '';
+    (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
+    const tab = this.options.openTerminal(`${username}@${host}`, { host, port, username });
 
     try {
       // 加载已知主机指纹（TOFU 验证）
       const knownHost = await loadKnownHost(host, port);
+      if (!tab.containerEl.isConnected) return;
 
-      await terminal.connect({
+      await tab.terminal.connect({
         host,
         port,
         username,
@@ -1057,15 +1053,8 @@ export class ConnectionForm {
         expectedHostKeyType: knownHost?.keyType,
         locationHint: regionValue || undefined,
       });
-
-      // 连接成功后清空敏感凭据字段，避免返回匿名连接页时密码/私钥残留（安全）
-      (document.getElementById('password') as HTMLInputElement).value = '';
-      (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
     } catch {
-      // 连接失败时关闭该标签
-      tm.closeTab(tab.id);
-      document.getElementById('status-text')!.innerHTML =
-        `<span class="w-2 h-2 bg-surface-dot inline-block"></span> ${t('auth.statusOffline')}`;
+      this.options.closeTerminal(tab.id);
     }
   }
 }

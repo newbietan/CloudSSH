@@ -4,7 +4,7 @@ const localTag = 0x04034b50;
 const centralTag = 0x02014b50;
 const endTag = 0x06054b50;
 const names = new Set(['cloudssh-rdp-connector-windows-amd64.exe', 'LICENSES.txt', 'SHA256SUMS']);
-const charset = new TextDecoder();
+const charset = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 const encoder = new TextEncoder();
 const memberName = encoder.encode(RDP_CONNECTOR_BINDING_FILENAME);
 

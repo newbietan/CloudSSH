@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dibToBmpBytes, rgbaToDib } from '../frontend/src/rdp-clipboard';
+import { dibToBmpBytes, isRdpClipboardPng, rgbaToDib } from '../frontend/src/rdp-clipboard';
 import { formatRdpFileSize, sanitizeRdpFileName } from '../frontend/src/rdp-files';
 import { RDP_SHORTCUTS } from '../frontend/src/rdp-shortcuts';
 
@@ -39,6 +39,19 @@ describe('RDP clipboard DIB helpers', () => {
     const bad = new Uint8Array(40);
     new DataView(bad.buffer).setUint32(0, 40, true);
     expect(dibToBmpBytes(bad)).toBeNull();
+  });
+
+  it('checks a PNG IHDR and bounds both dimensions before preview', () => {
+    const png = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jFdoAAAAASUVORK5CYII=', 'base64'));
+    expect(isRdpClipboardPng(png)).toBe(true);
+    expect(isRdpClipboardPng(png.subarray(0, 24))).toBe(false);
+    const header = new DataView(png.buffer);
+    header.setUint32(20, 4096);
+    expect(isRdpClipboardPng(png)).toBe(true);
+    header.setUint32(20, 4097);
+    expect(isRdpClipboardPng(png)).toBe(false);
+    header.setUint32(20, 0);
+    expect(isRdpClipboardPng(png)).toBe(false);
   });
 });
 

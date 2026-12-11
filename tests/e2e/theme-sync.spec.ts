@@ -58,8 +58,7 @@ for (const failure of [503, 'network'] as const) {
     const api = await mockThemeLibrary(page, { methods: ['GET'], failures: { GET: failure } });
     await page.goto('/?lang=en-US');
     await expect(page.locator('#user-space-section')).toBeVisible();
-    // The current compatibility path tries one legacy GET after the library GET fails.
-    await expect.poll(() => api.requests.length).toBe(2);
+    await expect.poll(() => api.requests.length).toBe(1);
     expect(
       api.requests.every((request) => request.method === 'GET' && request.status === failure)
     ).toBe(true);
@@ -79,7 +78,7 @@ test('PUT 失败明确返回 false，保留本地资产而不伪造云端持久�
   await expect(page.locator('#user-space-section')).toBeVisible();
   await expect
     .poll(() => api.requests.filter((request) => request.method === 'GET').length)
-    .toBe(2);
+    .toBe(1);
   const result = await page.evaluate(async (data) => {
     const { customThemeStore: store } = await (window as any).eval(
       "import('/src/custom-theme-manager.ts')"

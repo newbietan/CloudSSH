@@ -1,4 +1,5 @@
 import { ALLOWED_LOCATION_HINTS } from '../types';
+import { isBlockedIP, isReservedHostname, normalizeNetworkHostname } from './dns-check';
 
 /**
  * 自动推断 SSH 目标服务器对应的 Cloudflare DO locationHint。
@@ -144,18 +145,20 @@ export async function inferLocationHint(host: string): Promise<InferResult> {
   const debug: string[] = [];
   debug.push(`[IP-GEO] 开始推断 host=${host}`);
 
-  if (!host) {
-    debug.push(`[IP-GEO] host 为空，跳过`);
+  const hostname = normalizeNetworkHostname(host);
+  if (!hostname || isReservedHostname(hostname) || isBlockedIP(hostname)) {
+    debug.push('[IP-GEO] 无效或非公开主机，跳过');
     return { hint: undefined, debug };
   }
 
   try {
     // 使用第三方 IPinfo 查询目标主机的地理信息
-    const url = `https://ipinfo.io/${encodeURIComponent(host)}/json`;
+    const url = `https://ipinfo.io/${encodeURIComponent(hostname)}/json`;
     debug.push(`[IP-GEO] 请求 ipinfo.io: ${url}`);
     const res = await fetch(url, {
       cf: { cacheTtl: 86400, cacheEverything: true }, // CF 边缘缓存 24h
       signal: AbortSignal.timeout(IPINFO_TIMEOUT_MS),
+      redirect: 'manual',
     });
     debug.push(
       `[IP-GEO] ipinfo.io 响应状态: ${res.status}, CF-Cache-Status: ${res.headers.get('cf-cache-status') || 'N/A'}`
@@ -163,6 +166,7 @@ export async function inferLocationHint(host: string): Promise<InferResult> {
 
     if (!res.ok) {
       debug.push(`[IP-GEO] ipinfo.io 请求失败: HTTP ${res.status}`);
+      await res.body?.cancel();
       return { hint: undefined, debug };
     }
 
@@ -184,8 +188,12 @@ export async function inferLocationHint(host: string): Promise<InferResult> {
     if (data.loc && typeof data.loc === 'string') {
       const parts = data.loc.split(',');
       if (parts.length === 2) {
-        latitude = parseFloat(parts[0]);
-        longitude = parseFloat(parts[1]);
+        const lat = parseFloat(parts[0]);
+        const lon = parseFloat(parts[1]);
+        if (Number.isFinite(lat) && Number.isFinite(lon)) {
+          latitude = lat;
+          longitude = lon;
+        }
       }
     }
 

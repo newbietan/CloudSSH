@@ -29,7 +29,7 @@ import { python } from '@codemirror/lang-python';
 import { yaml } from '@codemirror/lang-yaml';
 import { classHighlighter } from '@lezer/highlight';
 import { search, searchKeymap, highlightSelectionMatches } from '@codemirror/search';
-import { Compartment, EditorState, type Extension } from '@codemirror/state';
+import { Compartment, EditorState, type Extension, type Text } from '@codemirror/state';
 import {
   EditorView,
   drawSelection,
@@ -246,13 +246,12 @@ class RemoteEditor implements RemoteEditorHandle {
   private readonly wrapCompartment = new Compartment();
   private wrapButton: HTMLButtonElement | null = null;
   private wrapEnabled = false;
-  private baseline: string;
+  private baseline: Text;
   private saving = false;
   private closed = false;
 
   constructor(options: RemoteEditorOptions) {
     this.options = options;
-    this.baseline = options.content.text;
     this.wrapEnabled = readStoredWrapPreference() ?? detectDefaultWrap();
 
     this.dialog = this.buildDialog();
@@ -301,6 +300,7 @@ class RemoteEditor implements RemoteEditorHandle {
       parent: bodyEl,
       state: this.buildState(),
     });
+    this.baseline = this.view.state.doc;
 
     this.updateStatus();
     this.syncWrapButton();
@@ -322,7 +322,7 @@ class RemoteEditor implements RemoteEditorHandle {
             <h2 class="app-modal__title remote-editor__title"></h2>
             <span class="remote-editor__path"></span>
           </div>
-          <button type="button" class="app-modal__close remote-editor__close" data-i18n-title="common.close" aria-label="关闭">
+          <button type="button" class="app-modal__close remote-editor__close" data-i18n-title="common.close" data-i18n-aria-label="common.close">
             <span class="material-symbols-outlined" aria-hidden="true">close</span>
           </button>
         </header>
@@ -386,15 +386,16 @@ class RemoteEditor implements RemoteEditorHandle {
   }
 
   isDirty(): boolean {
-    return this.view.state.doc.toString() !== this.baseline;
+    const { doc } = this.view.state;
+    return doc.length !== this.baseline.length || !doc.eq(this.baseline);
   }
 
   getContent(): string {
     return this.view.state.doc.toString();
   }
 
-  markSaved(content = this.getContent()): void {
-    this.baseline = content;
+  markSaved(content?: string): void {
+    this.baseline = content === undefined ? this.view.state.doc : this.view.state.toText(content);
     this.updateStatus();
   }
 
@@ -431,10 +432,11 @@ class RemoteEditor implements RemoteEditorHandle {
         ? t('sftp.editorEncodingGb18030')
         : t('sftp.editorEncodingUtf8');
     const eol = this.options.content.eol === '\r\n' ? 'CRLF' : 'LF';
-    const state = this.isDirty() ? t('sftp.editorStatusDirty') : t('sftp.editorStatusSaved');
+    const dirty = this.isDirty();
+    const state = dirty ? t('sftp.editorStatusDirty') : t('sftp.editorStatusSaved');
     this.statusEl.textContent = `${encoding} · ${eol} · ${state}`;
     if (!this.options.readOnly && !this.saving) {
-      this.saveButton.disabled = !this.isDirty();
+      this.saveButton.disabled = !dirty;
     }
   }
 
@@ -449,13 +451,12 @@ class RemoteEditor implements RemoteEditorHandle {
     this.saveButton.disabled = true;
     const savedLabel = this.saveButton.textContent;
     this.saveButton.textContent = t('sftp.editorSaving');
-    const content = this.getContent();
+    const { doc } = this.view.state;
     try {
       const ok = await this.options.onSave();
-      if (ok) this.baseline = content;
+      if (ok) this.baseline = doc;
     } finally {
       this.saving = false;
-      this.saveButton.disabled = this.options.readOnly || !this.isDirty();
       this.saveButton.textContent = savedLabel ?? t('common.save');
       this.updateStatus();
     }

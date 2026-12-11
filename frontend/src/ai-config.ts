@@ -5,6 +5,28 @@ import { type AIModelBudgets } from '../../src/ai-model-policy';
 import { responseErrorMessage } from './agent/response-errors';
 import { t, translateDocument } from './i18n';
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function readAiJson(response: Response): Promise<Record<string, unknown>> {
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400) ||
+      response.headers.get('Content-Type')?.includes('text/html')) {
+    throw new Error(t('api.htmlResponse'));
+  }
+  const data: unknown = await response.json().catch(error => {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  });
+  if (!isJsonObject(data)) throw new Error(t('api.invalidResponse', { status: String(response.status) }));
+  return data;
+}
+
+function aiError(data: Record<string, unknown>): string {
+  if (typeof data.code === 'string') return responseErrorMessage(data.code);
+  return typeof data.error === 'string' && data.error ? data.error : t('api.requestFailed');
+}
+
 export class AIConfigPanel {
   private modalEl: HTMLElement | null = null;
   private hasConfiguredKey = false;
@@ -13,6 +35,7 @@ export class AIConfigPanel {
   private generation = 0;
   private loadingConfig = false;
   private savingConfig = false;
+  private loadingModels = false;
   private loadedModels: Array<{ id: string } & Partial<AIModelBudgets>> = [];
   private isDropdownOpen = false;
   private outsideClickListener: ((e: MouseEvent) => void) | null = null;
@@ -22,6 +45,7 @@ export class AIConfigPanel {
     const generation = ++this.generation;
     this.setConfigLoading(true);
     this.savingConfig = false;
+    this.loadingModels = false;
     this.savedModel = null;
     this.closeDropdown();
     this.clearStatus();
@@ -76,7 +100,7 @@ export class AIConfigPanel {
             <label class="block text-xs font-bold tracking-[0.1em] text-muted mb-2" data-i18n="aiConfig.apiKey">API 密钥</label>
             <div class="flex items-center">
               <span class="material-symbols-outlined text-muted mr-2" style="font-size:16px;">key</span>
-              <input id="ai-api-key" class="terminal-input text-[13px]" placeholder="sk-..." type="password">
+              <input id="ai-api-key" class="terminal-input text-[13px]" placeholder="sk-..." type="password" autocomplete="new-password" spellcheck="false">
             </div>
             <div id="ai-key-hint" class="hidden"></div>
           </div>
@@ -430,25 +454,26 @@ export class AIConfigPanel {
 
   private async loadConfig(generation: number): Promise<void> {
     try {
-      const res = await fetch('/api/ai/config', { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+      const res = await fetch('/api/ai/config', { cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(10_000) });
       if (!res.ok) throw new Error('config_load_failed');
-      const data = (await res.json()) as any;
+      const data = await readAiJson(res);
       if (generation !== this.generation) return;
-      if (!data.configured) {
+      if (data.configured !== true || typeof data.base_url !== 'string' || typeof data.model !== 'string') {
         this.clearSavedConfig();
         return;
       }
       const baseUrlEl = this.modalEl?.querySelector<HTMLInputElement>('#ai-base-url');
       const modelEl = this.modalEl?.querySelector<HTMLInputElement>('#ai-model');
       const hintEl = this.modalEl?.querySelector<HTMLElement>('#ai-key-hint');
-      const baseUrl = data.base_url || '';
+      const baseUrl = data.base_url;
       if (!this.isSameBaseUrl(this.savedBaseUrl, baseUrl)) this.loadedModels = [];
       this.savedBaseUrl = baseUrl;
       if (baseUrlEl) baseUrlEl.value = baseUrl;
-      if (modelEl) modelEl.value = data.model || '';
-      this.savedModel = modelEl?.value.trim() ?? '';
-      this.hasConfiguredKey = Boolean(data.api_key_last4);
-      if (hintEl) hintEl.dataset.last4 = data.api_key_last4 || '';
+      if (modelEl) modelEl.value = data.model;
+      this.savedModel = data.model.trim();
+      const last4 = typeof data.api_key_last4 === 'string' ? data.api_key_last4.slice(-4) : '';
+      this.hasConfiguredKey = Boolean(last4);
+      if (hintEl) hintEl.dataset.last4 = last4;
       this.updateKeyHint();
       this.updateClearButtonVisibility();
     } catch {
@@ -463,11 +488,13 @@ export class AIConfigPanel {
     this.savedModel = null;
     this.hasConfiguredKey = false;
     this.loadedModels = [];
+    const hintEl = this.modalEl?.querySelector<HTMLElement>('#ai-key-hint');
+    if (hintEl) delete hintEl.dataset.last4;
     this.updateKeyHint();
   }
 
   private async fetchModels(): Promise<void> {
-    if (this.loadingConfig) return;
+    if (this.loadingConfig || this.loadingModels) return;
     const generation = this.generation;
     const baseUrlEl = this.modalEl?.querySelector('#ai-base-url') as HTMLInputElement;
     const apiKeyEl = this.modalEl?.querySelector('#ai-api-key') as HTMLInputElement;
@@ -500,6 +527,7 @@ export class AIConfigPanel {
       }
     }
 
+    this.loadingModels = true;
     if (fetchBtn) fetchBtn.disabled = true;
     this.showFetchStatus(t('aiConfig.loadingModels'));
 
@@ -511,26 +539,33 @@ export class AIConfigPanel {
 
       const res = await fetch('/api/ai/models', {
         method: 'POST',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(20_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
 
-      const data = (await res.json()) as any;
+      const data = await readAiJson(res);
       if (generation !== this.generation || !this.isSameBaseUrl(this.readDraft().baseUrl, root)) return;
 
-      if (data.error) {
-        this.showFetchStatus(data.code ? responseErrorMessage(data.code) : data.error, true);
+      if (!res.ok || typeof data.error === 'string') {
+        this.showFetchStatus(aiError(data), true);
         return;
       }
 
-      if (data.fallback && data.models?.length === 0) {
-        const reason = data.reason ? ` (${data.reason})` : '';
+      if (!Array.isArray(data.models)) throw new Error(t('api.invalidResponse', { status: String(res.status) }));
+      const models: unknown[] = data.models;
+      if (data.fallback === true && models.length === 0) {
+        const reason = typeof data.reason === 'string' && data.reason ? ` (${data.reason})` : '';
         this.showFetchStatus(t('aiConfig.manualModel', { reason }), false);
         return;
       }
 
-      const models: Array<{ id: string } & Partial<AIModelBudgets>> = data.models || [];
-      this.loadedModels = models.filter(model => typeof model.id === 'string' && model.id);
+      this.loadedModels = models.flatMap(model => isJsonObject(model) && typeof model.id === 'string' && model.id
+        ? [{ id: model.id,
+            context_window: typeof model.context_window === 'number' ? model.context_window : undefined,
+            max_output_tokens: typeof model.max_output_tokens === 'number' ? model.max_output_tokens : undefined }]
+        : []);
       const modelIds = this.loadedModels.map(model => model.id);
 
       if (modelIds.length > 0) {
@@ -549,14 +584,17 @@ export class AIConfigPanel {
         this.showFetchStatus(t('aiConfig.modelsLoaded', { count: 0 }), false);
       }
     } catch (e) {
-      if (generation === this.generation) this.showFetchStatus(
+      if (generation === this.generation && this.isSameBaseUrl(this.readDraft().baseUrl, root)) this.showFetchStatus(
         t('aiConfig.loadFailed', {
           message: e instanceof Error ? e.message : t('aiConfig.networkError'),
         }),
         true
       );
     } finally {
-      if (generation === this.generation && fetchBtn) fetchBtn.disabled = false;
+      if (generation === this.generation) {
+        this.loadingModels = false;
+        if (fetchBtn) fetchBtn.disabled = false;
+      }
     }
   }
 
@@ -615,15 +653,20 @@ export class AIConfigPanel {
 
       const res = await fetch('/api/ai/config', {
         method: 'PUT',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
 
+      const data = await readAiJson(res);
       if (generation !== this.generation) return;
-      if (res.ok) {
+      if (res.ok && data.success === true) {
         this.hasConfiguredKey = true;
         this.savedBaseUrl = baseUrl;
         this.savedModel = model;
+        const hintEl = this.modalEl?.querySelector<HTMLElement>('#ai-key-hint');
+        if (hintEl && apiKey) hintEl.dataset.last4 = apiKey.slice(-4);
         if (apiKeyEl?.value.trim() === apiKey) apiKeyEl.value = '';
         this.updateKeyHint();
         if (successEl) {
@@ -631,16 +674,13 @@ export class AIConfigPanel {
           successEl.classList.remove('hidden');
         }
         setTimeout(() => { if (generation === this.generation && !this.hasChanges()) this.hide(); }, 1500);
-      } else {
-        const data = (await res.json()) as any;
-        if (generation === this.generation && errorEl) {
-          errorEl.textContent = data.code ? responseErrorMessage(data.code) : data.error || t('feedback.danger');
-          errorEl.classList.remove('hidden');
-        }
+      } else if (errorEl) {
+        errorEl.textContent = aiError(data);
+        errorEl.classList.remove('hidden');
       }
-    } catch {
+    } catch (error) {
       if (generation === this.generation && errorEl) {
-        errorEl.textContent = t('aiConfig.networkError');
+        errorEl.textContent = error instanceof Error ? error.message : t('aiConfig.networkError');
         errorEl.classList.remove('hidden');
       }
     } finally {

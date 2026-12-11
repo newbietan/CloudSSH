@@ -32,10 +32,13 @@ export interface DerNode {
 }
 
 const CONSTRUCTED_FLAG = 0x20;
+const MAX_DER_BYTES = 64 * 1024;
+const MAX_DER_DEPTH = 16;
 
 /** 解析整段 DER，要求恰好消耗全部字节。 */
 export function parseDer(data: Uint8Array, context = 'DER'): DerNode {
-  const [node, end] = readTLV(data, 0, context);
+  if (data.length > MAX_DER_BYTES) throw new DerError(`${context}: DER 体积超出限制`);
+  const [node, end] = readTLV(data, 0, context, 0);
   if (end !== data.length) {
     throw new DerError(`${context}: 数据末尾存在多余字节（${data.length - end}）`);
   }
@@ -45,8 +48,10 @@ export function parseDer(data: Uint8Array, context = 'DER'): DerNode {
 function readTLV(
   data: Uint8Array,
   offset: number,
-  context: string
+  context: string,
+  depth: number
 ): [DerNode, number] {
+  if (depth > MAX_DER_DEPTH) throw new DerError(`${context}: DER 嵌套深度超出限制`);
   if (offset + 2 > data.length) {
     throw new DerError(`${context}: TLV 头越界`);
   }
@@ -84,14 +89,14 @@ function readTLV(
   }
   const value = data.subarray(pos, pos + length);
   const end = pos + length;
-  const children = (tag & CONSTRUCTED_FLAG) === 0 ? null : parseChildren(value, context);
+  const children = (tag & CONSTRUCTED_FLAG) === 0 ? null : parseChildren(value, context, depth + 1);
   return [{ tag, value, children }, end];
 }
 
-function parseChildren(data: Uint8Array, context: string): DerNode[] {
+function parseChildren(data: Uint8Array, context: string, depth: number): DerNode[] {
   const children: DerNode[] = [];
   for (let offset = 0; offset < data.length; ) {
-    const [node, end] = readTLV(data, offset, context);
+    const [node, end] = readTLV(data, offset, context, depth);
     children.push(node);
     offset = end;
   }

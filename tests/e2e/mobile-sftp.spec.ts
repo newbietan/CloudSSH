@@ -35,7 +35,7 @@ async function mount(page: Page, withTabs = false) {
   }, withTabs);
 }
 
-const selected = (page: Page) => page.locator('#sftp-entries [aria-selected="true"]').count();
+const selected = (page: Page) => page.locator('[data-sftp-entries] [aria-selected="true"]').count();
 
 for (const theme of BUILT_IN_THEME_NAMES) {
   for (const width of [320, 390]) {
@@ -58,8 +58,8 @@ for (const theme of BUILT_IN_THEME_NAMES) {
         }, { theme, locale });
         for (const end of [false, true]) {
           if (end) {
-            await page.locator('#sftp-multi-btn').tap();
-            await expect(page.locator('#sftp-multi-btn')).toHaveAttribute('aria-pressed', 'true');
+            await page.locator('[data-sftp-multi-btn]').tap();
+            await expect(page.locator('[data-sftp-multi-btn]')).toHaveAttribute('aria-pressed', 'true');
           }
           const geometry = await bar.evaluate((node, end) => {
             const fixed = node.querySelector('.sftp-touch-actions')!;
@@ -67,7 +67,7 @@ for (const theme of BUILT_IN_THEME_NAMES) {
             scroller.scrollLeft = 0;
             const before = fixed.getBoundingClientRect();
             const box = node.getBoundingClientRect();
-            const label = node.querySelector('#sftp-upload-btn [data-i18n]')!.getBoundingClientRect();
+            const label = node.querySelector('[data-sftp-upload-btn] [data-i18n]')!.getBoundingClientRect();
             // Put the upload label at the bar's left edge, then also exercise the far end.
             scroller.scrollLeft = end ? scroller.scrollWidth : label.left - box.left - 4;
             const after = fixed.getBoundingClientRect();
@@ -125,22 +125,22 @@ for (const theme of BUILT_IN_THEME_NAMES) {
 
 test('pure touch can select disjoint files, toggle checkboxes, select all and explicitly open a directory', async ({ page }) => {
   await mount(page);
-  await page.locator('#sftp-multi-btn').tap();
+  await page.locator('[data-sftp-multi-btn]').tap();
   await page.locator('.sftp-entry').nth(1).tap();
   await page.locator('.sftp-entry').nth(3).tap();
   expect(await selected(page)).toBe(2);
-  await expect(page.locator('#sftp-open-btn')).toBeDisabled();
+  await expect(page.locator('[data-sftp-open-btn]')).toBeDisabled();
   await page.locator('.sftp-entry').nth(1).locator('input').tap();
   expect(await selected(page)).toBe(1);
-  await page.locator('#sftp-select-all-btn').tap();
+  await page.locator('[data-sftp-select-all-btn]').tap();
   expect(await selected(page)).toBe(5);
-  await page.locator('#sftp-clear-selection-btn').tap();
+  await page.locator('[data-sftp-clear-selection-btn]').tap();
   expect(await selected(page)).toBe(0);
-  await page.locator('#sftp-multi-btn').tap();
+  await page.locator('[data-sftp-multi-btn]').tap();
   await page.locator('.sftp-entry').first().tap();
-  await page.locator('#sftp-open-btn').tap();
+  await page.locator('[data-sftp-open-btn]').tap();
   expect(await page.evaluate(() => (window as any).__sftpTouch.messages)).toContainEqual({ type: 'sftp_list', path: '/files/file-0.txt' });
-  await expect(page.locator('#sftp-multi-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('[data-sftp-multi-btn]')).toHaveAttribute('aria-pressed', 'false');
 });
 
 test('multi-select never opens on double click and selected deletion reuses batch operations', async ({ page }) => {
@@ -149,12 +149,12 @@ test('multi-select never opens on double click and selected deletion reuses batc
     const panel = (window as any).__sftpTouch.panel;
     panel.openEntry = () => { throw new Error('must not open in multi-select'); };
   });
-  await page.locator('#sftp-multi-btn').tap();
+  await page.locator('[data-sftp-multi-btn]').tap();
   await page.locator('.sftp-entry').nth(1).dispatchEvent('dblclick');
   await page.locator('.sftp-entry').nth(1).tap();
   await page.locator('.sftp-entry').nth(3).tap();
   // The normal delete button may need horizontal scrolling; Playwright scrolls it into view.
-  await page.locator('#sftp-delete-btn').tap();
+  await page.locator('[data-sftp-delete-btn]').tap();
   await page.locator('.app-dialog__button--confirm').tap();
   await expect.poll(() => page.evaluate(() => (window as any).__sftpTouch.messages.filter((m: any) => m.type === 'sftp_delete').length)).toBe(2);
 });
@@ -162,13 +162,13 @@ test('multi-select never opens on double click and selected deletion reuses batc
 test('active transfer close asks once, cancel preserves the panel and approval uses normal cleanup', async ({ page }) => {
   await mount(page);
   await page.evaluate(() => { (window as any).__sftpTouch.panel.downloadActive = true; });
-  await page.locator('#sftp-close-btn').tap();
+  await page.locator('[data-sftp-close-btn]').tap();
   await expect(page.getByRole('dialog')).toBeVisible();
   await page.evaluate(() => (window as any).__sftpTouch.panel.requestHide());
   await page.locator('.app-dialog__button--cancel').tap();
   expect(await page.evaluate(() => (window as any).__sftpTouch.panel.isVisible())).toBe(true);
   expect(await page.evaluate(() => (window as any).__sftpTouch.messages)).toEqual([]);
-  await page.locator('#sftp-close-btn').tap();
+  await page.locator('[data-sftp-close-btn]').tap();
   await page.locator('.app-dialog__button--confirm').tap();
   await expect.poll(() => page.evaluate(() => (window as any).__sftpTouch.panel.isVisible())).toBe(false);
   expect(await page.evaluate(() => (window as any).__sftpTouch.messages)).toContainEqual({ type: 'sftp_close' });

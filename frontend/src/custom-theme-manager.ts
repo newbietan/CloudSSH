@@ -251,16 +251,17 @@ export class CustomThemeStore {
     }
   }
 
-  public async fetchFromCloud(): Promise<boolean> {
-    if (!this.isLoggedIn) return false;
+  public async fetchFromCloud(): Promise<'restored' | 'empty' | 'unavailable'> {
+    if (!this.isLoggedIn) return 'unavailable';
     try {
       const response = await fetch('/api/user/theme');
-      if (!response.ok) return false;
+      if (!response.ok || !this.isLoggedIn) return 'unavailable';
       const result = (await response.json()) as {
         themes?: Array<{ id: string; name: string; data: unknown; createdAt: number }>;
         activeId?: string | null;
         theme?: unknown;
       };
+      if (!this.isLoggedIn) return 'unavailable';
 
       if (Array.isArray(result.themes) && result.themes.length > 0) {
         const list: CustomThemeItem[] = [];
@@ -283,9 +284,10 @@ export class CustomThemeStore {
               : list[0].id;
           this.persistToLocalStorage();
           this.notifyListeners();
-          return true;
+          return 'restored';
         }
-      } else if (result.theme) {
+      }
+      if (result.theme) {
         // 单主题兜底
         const normalized = normalizeImportedTheme(result.theme);
         if (normalized) {
@@ -299,12 +301,12 @@ export class CustomThemeStore {
           this.activeId = 'legacy';
           this.persistToLocalStorage();
           this.notifyListeners();
-          return true;
+          return 'restored';
         }
       }
-      return false;
+      return 'empty';
     } catch {
-      return false;
+      return 'unavailable';
     }
   }
 }
@@ -347,10 +349,6 @@ export class CustomThemeModal {
   private onClosedCallback?: () => void;
   private unsubscribeStore?: () => void;
   private previousActiveElement: HTMLElement | null = null;
-
-  constructor() {
-    this.render();
-  }
 
   private render(): void {
     if (this.modalEl) return;
@@ -592,6 +590,7 @@ export class CustomThemeModal {
     this.refreshList();
     this.modalEl!.classList.remove('hidden');
 
+    this.unsubscribeStore?.();
     this.unsubscribeStore = customThemeStore.subscribe(() => {
       this.refreshList();
     });

@@ -118,6 +118,7 @@ export class RdpWorkspace {
     const viewport = document.createElement('div');
     viewport.className = 'rdp-viewport';
     const bar = document.createElement('header');
+    bar.className = 'rdp-toolbar';
     const title = document.createElement('h1');
     title.textContent = t('rdp.desktopTitle');
     // showModal() would otherwise focus Back while Full screen is disabled.
@@ -126,7 +127,7 @@ export class RdpWorkspace {
     const button = (label: string) => {
       const item = document.createElement('button');
       item.type = 'button';
-      item.className = 'cyber-button text-primary';
+      item.className = 'rdp-tool-btn';
       item.textContent = label;
       return item;
     };
@@ -220,7 +221,7 @@ export class RdpWorkspace {
     frame.title = t('rdp.open');
     frame.src = `/rdp/${id}/client`;
     // Only the host toolbar may request fullscreen. No deferred SDL request on a canvas click.
-    frame.allow = "fullscreen 'none'; clipboard-read; clipboard-write";
+    frame.allow = "fullscreen 'none'; clipboard-read 'none'; clipboard-write 'none'";
     frame.dataset.connectSaved = 'true';
     frame.dataset.clipboardEnabled = clipboard.isEnabled() ? 'true' : 'false';
     frame.dataset.audioMuted = audio.isMuted() ? 'true' : 'false';

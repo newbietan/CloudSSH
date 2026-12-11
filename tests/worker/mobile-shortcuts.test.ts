@@ -5,10 +5,14 @@ import {
   normalizeMobileShortcutsPayload,
 } from '../../src/mobile-shortcuts-schema';
 import type { Env, UserInfo } from '../../src/types';
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+import { githubSessionCookie } from './github-session-fixture';
+
+const GITHUB_SECRET = 'shortcuts-fixture';
 
 async function loadWorker() {
   const mod = await import('../../src/worker/index');
-  return mod.default;
+  return withUnboundAdmin(mod.default);
 }
 
 interface ShortcutsStubOptions {
@@ -74,6 +78,8 @@ function makeEnv(userDbStub: ReturnType<typeof makeShortcutsStub>): Env {
     fetch: vi.fn(async () => new Response('{"error":"not mocked"}', { status: 500 })),
   };
   return {
+    GITHUB_CLIENT_ID: 'shortcuts-fixture',
+    GITHUB_CLIENT_SECRET: GITHUB_SECRET,
     SSH_SESSION: {
       idFromName: () => 'do-ssh',
       get: () => fallback,
@@ -116,7 +122,7 @@ function makeRequest(
   return new Request(url.toString(), init);
 }
 
-const SESSION_TOKEN = '12345:abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345678';
+const SESSION_TOKEN = githubSessionCookie(12345, GITHUB_SECRET).slice('session='.length);
 
 describe('mobile-shortcuts-schema 校验与规范化', () => {
   it('buildDefaultMobileShortcuts 生成完整默认快捷键列表', () => {

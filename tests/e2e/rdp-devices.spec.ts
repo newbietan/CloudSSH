@@ -1216,7 +1216,7 @@ for (const [errCode, expected] of [
   });
 }
 
-test('the RDP workspace provides clipboard, shared-drive file transfer, shortcuts, and audio controls', async ({ page }) => {
+test('the RDP workspace provides clipboard, shared-drive file transfer, shortcuts, and audio controls', async ({ page, browserName }) => {
   const profile = { id, name: 'Office Windows', revision: 1, tags: [], host: '8.8.8.8', route: 'direct', hasLogin: true, fingerprint: 'ab'.repeat(32) };
   const get = (path: string, json: unknown) => page.route(path, r => r.request().method() === 'GET' ? r.fulfill({ json }) : r.fallback());
   await get('**/api/config', { turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github', rdpEnabled: true });
@@ -1316,6 +1316,37 @@ test('the RDP workspace provides clipboard, shared-drive file transfer, shortcut
   const tools = workspace.locator('.rdp-tools');
   await expect(tools).toBeVisible();
 
+  await test.step('the toolbar is compact and uses the same neutral style for every action', async () => {
+    const layout = await workspace.locator('.rdp-toolbar').evaluate(el => {
+      const actions = el.querySelectorAll('.rdp-tool > summary, .rdp-audio-btn, :scope > button');
+      return {
+        height: el.getBoundingClientRect().height,
+        touch: matchMedia('(pointer: coarse)').matches,
+        actions: Array.from(actions, action => {
+          const { y, width, height } = action.getBoundingClientRect();
+          const style = getComputedStyle(action);
+          return {
+            y, width, height,
+            appearance: [style.backgroundColor, style.border, style.borderRadius, style.color, style.fontSize],
+          };
+        }),
+      };
+    });
+    expect(layout.actions).toHaveLength(6);
+    const [reference] = layout.actions;
+    for (const action of layout.actions) {
+      expect(action.appearance).toEqual(reference.appearance);
+      expect(action.height).toBeCloseTo(reference.height, 0);
+      if (layout.touch) {
+        expect(action.width).toBeGreaterThanOrEqual(36);
+        expect(action.height).toBeGreaterThanOrEqual(36);
+      } else {
+        expect(action.y).toBeCloseTo(reference.y, 0);
+      }
+    }
+    if (!layout.touch) expect(layout.height).toBeLessThanOrEqual(44);
+  });
+
   await test.step('shortcut menu dispatches Ctrl+Alt+Del to the desktop canvas', async () => {
     await canvas.evaluate((el: HTMLCanvasElement) => {
       el.dataset.shortcuts = '';
@@ -1342,6 +1373,7 @@ test('the RDP workspace provides clipboard, shared-drive file transfer, shortcut
     await audioBtn.click();
     await expect(audioBtn).toHaveText('Audio');
     expect(await frame.locator('html').evaluate(() => Reflect.get(window, 'Module').freerdpAudioMuted)).toBe(false);
+    expect(await frame.locator('html').evaluate(() => Reflect.get(window, 'Module').freerdpAudioContext instanceof AudioContext)).toBe(true);
   });
 
   await test.step('clipboard panel sends text to Windows and receives text from Windows', async () => {
@@ -1387,5 +1419,25 @@ test('the RDP workspace provides clipboard, shared-drive file transfer, shortcut
     await expect(tools.locator('.rdp-files-list')).not.toContainText('notes.txt');
     await tools.getByRole('button', { name: 'Clear all' }).click();
     await expect(tools.locator('.rdp-files-empty')).toBeVisible();
+  });
+
+  await test.step('canvas file drops reach the shared drive before the SDL listener', async () => {
+    await canvas.evaluate(el => {
+      el.addEventListener('drop', () => { el.dataset.nativeDrop = 'yes'; }, { once: true });
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(['dropped content'], 'dropped.txt'));
+      el.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+    });
+    await expect(tools.locator('.rdp-files-list')).toContainText('dropped.txt');
+    await expect(canvas).not.toHaveAttribute('data-native-drop', 'yes');
+  });
+
+  if (browserName === 'chromium') await test.step('the toolbar keeps both exit controls reachable on a narrow fullscreen viewport', async () => {
+    await page.setViewportSize({ width: 320, height: 600 });
+    await workspace.getByRole('button', { name: 'Full screen', exact: true }).click();
+    const exit = workspace.getByRole('button', { name: 'Exit full screen' });
+    await expect(exit).toBeInViewport({ ratio: 1 });
+    await expect(workspace.getByRole('button', { name: 'Back', exact: true })).toBeInViewport({ ratio: 1 });
+    await exit.click();
   });
 });

@@ -27,4 +27,14 @@ describe('IPinfo 区域推断', () => {
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(init.cf).toEqual({ cacheTtl: 86400, cacheEverything: true });
   });
+
+  it('跳过含 ..、空前缀或本地保留字等无效主机且不触发外部请求', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    for (const host of ['..', 'evil.com..', '.localhost', 'ip6-localhost', 'foo..bar.com']) {
+      await expect(inferLocationHint(host)).resolves.toMatchObject({ hint: undefined });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

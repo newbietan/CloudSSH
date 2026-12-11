@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { RDP_WINDOW } from '../../src/rdp-schema';
+import { RDP_FRAME, RDP_WINDOW } from '../../src/rdp-schema';
 import { startRdpRelay } from '../../src/worker/rdp-relay';
 import { openRdpTransport, type RdpTransport } from '../../src/worker/rdp-transport';
 
@@ -39,7 +39,7 @@ async function relay({ route = 'direct', optIn = true, idleMs = 0, write = async
   await vi.advanceTimersByTimeAsync(0);
   expect(controls()[0].bindingReturn).toBe(optIn && route === 'direct' ? true : undefined);
   return { input: (bytes: number) => send(new ArrayBuffer(bytes)), read: (bytes: number) => deliver(new Uint8Array(bytes)),
-    watch: (bytes: number) => ctl({ type: 'binding_watch', bytes }), ctl, samples, tcpWrite, renew, ws };
+    watch: (bytes: number) => ctl({ type: 'binding_watch', bytes }), ctl, controls, samples, tcpWrite, renew, ws };
 }
 
 it('samples only a matching write on normal renewals; old payload and controls do not count or extend idle', async () => {
@@ -109,4 +109,31 @@ it('a replay cannot rearm a completed four-sample watch or reset its timestamp',
   await vi.advanceTimersByTimeAsync(44_000); r.watch(4);
   await vi.advanceTimersByTimeAsync(20_000);
   expect(r.samples().map(({ seconds }) => seconds)).toEqual([15, 30, 45, 60]);
+});
+
+it('coalesces small inbound ACKs on a short timer while flushing 64 KiB bursts and binding_watch immediately', async () => {
+  const r = await relay({ route: 'tunnel', optIn: false });
+  const acks = () => r.controls().filter(m => m.type === 'ack').map(m => m.bytes);
+  expect(acks()).toEqual([]);
+
+  // Small burst below 4 * RDP_FRAME coalesces into one timer-flushed ACK after 12 ms.
+  r.input(100);
+  r.input(200);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(acks()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(12);
+  expect(acks()).toEqual([300]);
+
+  // Reaching 4 * RDP_FRAME flushes immediately without waiting for the timer.
+  for (let i = 0; i < 4; i++) r.input(RDP_FRAME);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(acks()).toEqual([300, 300 + 4 * RDP_FRAME]);
+
+  // A binding_watch on an opted-in direct session flushes any pending small ACK immediately.
+  const direct = await relay({ route: 'direct', optIn: true });
+  direct.input(64);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(direct.controls().filter(m => m.type === 'ack')).toEqual([]);
+  direct.watch(64);
+  expect(direct.controls().filter(m => m.type === 'ack')).toEqual([{ type: 'ack', bytes: 64 }]);
 });

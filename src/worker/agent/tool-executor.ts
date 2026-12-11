@@ -219,7 +219,7 @@ export class ToolExecutor {
     // 未显式指定 --tail 时由 buildDockerCommand 强制追加。
     if (action === 'logs') {
       const trimmedOpts = safeOptions?.trim() ?? '';
-      if (/(^|\s)(-f|--follow)(\s|$)/.test(trimmedOpts)) {
+      if (/(^|\s)(--follow(?:=(?:true|1|t))?|-[a-z]*f[a-z0-9=]*)(?=\s|$)/i.test(trimmedOpts)) {
         return JSON.stringify({
           stdout: '',
           stderr:
@@ -373,56 +373,42 @@ export class ToolExecutor {
     const cleanUrl = rawUrl.trim();
     let currentUrl = cleanUrl;
     const maxRedirects = 3;
+    const deadline = AbortSignal.timeout(15_000);
+    const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 
     for (let hop = 0; hop <= maxRedirects; hop++) {
       if (signal?.aborted) {
         return JSON.stringify({ status: 'cancelled', error: '操作已取消' });
       }
 
-      const validation = await validateBaseUrlWithDNS(currentUrl);
-      if (!validation.valid) {
-        return JSON.stringify({
-          status: 'blocked',
-          blocked: true,
-          error: `URL 安全检查未通过：${validation.reason ?? '禁止访问的目标地址'}`,
-          url: currentUrl,
-        });
-      }
-
       let parsed: URL;
       try {
         parsed = new URL(currentUrl);
       } catch {
-        return JSON.stringify({ status: 'invalid_arguments', error: '无效的 URL 格式', url: currentUrl });
+        return JSON.stringify({ status: 'invalid_arguments', error: '无效的 URL 格式' });
       }
-
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return JSON.stringify({ status: 'blocked', blocked: true, error: '仅支持 HTTP/HTTPS 协议', url: currentUrl });
+      if (parsed.username || parsed.password) {
+        return JSON.stringify({ status: 'blocked', blocked: true, error: 'URL 不允许包含凭据' });
       }
 
       try {
-        const timeoutController = new AbortController();
-        const timeoutId = setTimeout(() => timeoutController.abort(), 15000);
-        const combinedAbort = () => timeoutController.abort();
-        signal?.addEventListener('abort', combinedAbort, { once: true });
-
-        let response: Response;
-        try {
-          response = await fetch(currentUrl, {
-            method: 'GET',
-            redirect: 'manual',
-            signal: timeoutController.signal,
-            headers: {
-              'User-Agent': 'CloudSSH-Agent/2.6 (compatible; Linux x86_64)',
-              Accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8',
-            },
-          });
-        } finally {
-          clearTimeout(timeoutId);
-          signal?.removeEventListener('abort', combinedAbort);
+        const validation = await validateBaseUrlWithDNS(parsed.href);
+        requestSignal.throwIfAborted();
+        if (!validation.valid) {
+          return JSON.stringify({ status: 'blocked', blocked: true,
+            error: `URL 安全检查未通过：${validation.reason ?? '禁止访问的目标地址'}`, url: currentUrl });
         }
+        const response = await fetch(parsed.href, {
+          redirect: 'manual',
+          signal: requestSignal,
+          headers: {
+            'User-Agent': 'CloudSSH-Agent/2.6 (compatible; Linux x86_64)',
+            Accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8',
+          },
+        });
 
         if ([301, 302, 303, 307, 308].includes(response.status)) {
+          await response.body?.cancel();
           const location = response.headers.get('Location');
           if (!location) {
             return JSON.stringify({ status: 'failed', error: `重定向缺少 Location 头 (HTTP ${response.status})`, url: currentUrl });
@@ -439,6 +425,7 @@ export class ToolExecutor {
         }
 
         if (!response.ok) {
+          await response.body?.cancel();
           return JSON.stringify({ status: 'failed', error: `请求失败 (HTTP ${response.status} ${response.statusText})`, url: currentUrl });
         }
 
@@ -451,6 +438,7 @@ export class ToolExecutor {
           !contentType.includes('application/xhtml+xml') &&
           !contentType.includes('application/javascript')
         ) {
+          await response.body?.cancel();
           return JSON.stringify({
             status: 'failed',
             error: `不支持读取二进制内容 (Content-Type: ${contentType})`,
@@ -472,9 +460,10 @@ export class ToolExecutor {
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            const remaining = maxBytes - totalBytes;
+            rawText += decoder.decode(value.subarray(0, remaining), { stream: true });
             totalBytes += value.byteLength;
-            rawText += decoder.decode(value, { stream: true });
-            if (totalBytes > maxBytes) {
+            if (totalBytes >= maxBytes) {
               await reader.cancel();
               break;
             }
@@ -502,6 +491,7 @@ export class ToolExecutor {
           content: result,
         });
       } catch (err: unknown) {
+        if (signal?.aborted) return JSON.stringify({ status: 'cancelled', error: '操作已取消' });
         const message = err instanceof Error ? err.message : String(err);
         return JSON.stringify({ status: 'failed', error: `网络请求失败: ${message}`, url: currentUrl });
       }
@@ -552,13 +542,10 @@ export class ToolExecutor {
 
     try {
       const res = await this.execCommand(script, 15000, signal);
-      if (res.stdout.includes('__NOT_FOUND__')) {
-        return JSON.stringify({ error: '文件不存在或无法访问', path: rawPath });
-      }
-      if (res.stdout.includes('__IS_DIR__')) {
+      if (res.exitCode !== 0 && res.stdout.trim() === '__IS_DIR__') {
         return JSON.stringify({ error: '指定路径是目录而非普通文件', path: rawPath });
       }
-      if (res.exitCode !== 0 && !res.stdout.includes('---CLOUDSSH_FILE_DIV---')) {
+      if (res.exitCode !== 0) {
         return JSON.stringify({ error: '文件不存在或无法访问', path: rawPath });
       }
 
@@ -661,7 +648,7 @@ export class ToolExecutor {
       return JSON.stringify({ error: '读取结果已截断，为避免丢失原文件内容，已取消修改', path });
     }
 
-    if (readRes.stdout.includes('__NOT_FOUND__') || readRes.exitCode !== 0) {
+    if (readRes.exitCode !== 0) {
       return JSON.stringify({ error: '待修改的文件不存在或非普通文件', path });
     }
 

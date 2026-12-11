@@ -8,7 +8,7 @@ function createVersionSession(chunks: Uint8Array[]) {
     const value = chunks.shift();
     return value ? { done: false, value } : { done: true, value: undefined };
   });
-  const socket = { readable: { getReader: () => ({ read }) }, close: vi.fn() };
+  const socket = { readable: { getReader: () => ({ read, releaseLock: vi.fn() }) }, close: vi.fn() };
   const ws = { send: vi.fn(), close: vi.fn() };
   const session = new SSHSession(ws as unknown as WebSocket, socket, {
     host: 'ssh.example.com', port: 22, username: 'alice', authMethod: 'none', password: '',

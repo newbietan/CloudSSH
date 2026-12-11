@@ -264,7 +264,8 @@ export async function verifyTurnstile(token: string, secret: string, ip: string)
     const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: `secret=${secret}&response=${token}&remoteip=${ip}`,
+      body: new URLSearchParams({ secret, response: token, remoteip: ip }),
+      signal: AbortSignal.timeout(10_000),
     });
     const result = await response.json<{ success: boolean }>();
     return result.success === true;
@@ -342,15 +343,51 @@ function oauthFailure(message: string, status: number): Response {
 
 // ==================== Session 中间件 ====================
 
-/**
- * 验证请求中的 session cookie，返回用户信息或 null。
- *
- * 认证模式门（双向）：
- * - 密码模式：仅本地管理员会话合法，且令牌内嵌的密码代际指纹必须与当前
- *   ADMIN_PASSWORD_HASH 一致（换哈希 → 旧会话即刻失效）；GitHub 会话一律拒绝。
- * - GitHub/匿名模式：拒绝哨兵（本地管理员）会话，防止移除哈希后旧管理员
- *   cookie 仍可认证。
- */
+const githubSessionPattern = /^([1-9]\d{0,15}):([0-9a-f]{64})([0-9a-f]{64})$/;
+const sessionEncoder = new TextEncoder();
+
+async function githubSessionMac(secret: string, token: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw', sessionEncoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, sessionEncoder.encode(`cloudssh:github-session:v1\n${token}`));
+  return Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** Verify the route before requesting a user shard that would initialize its SQLite schema. */
+async function resolveCookieSession(request: Request, env: Env, mode: AuthMode): Promise<{
+  routeKey: string; token: string; loginMethod: 'password' | 'github';
+} | null> {
+  if (mode === 'anonymous' || mode === 'cf_access') return null;
+  const token = parseCookies(request).session;
+  if (!token || token.length > 192) return null;
+  const [routeKey, generation, revision, source, nonce, extra] = token.split(':');
+  const bound = currentAdminBinding(request);
+  if (bound) {
+    if (!bindingAllows(request, routeKey) || !isGitHubUserAllowed(env, bound.githubId) ||
+        generation !== 'a1' || revision !== bound.revision || !/^[0-9a-f]{64}$/.test(nonce ?? '') || extra !== undefined) return null;
+    if (source === 'oauth') return { routeKey, token, loginMethod: 'github' };
+    const fingerprint = await boundPasswordGeneration(env);
+    return fingerprint && fingerprint === source ? { routeKey, token, loginMethod: 'password' } : null;
+  }
+  if (mode === 'password') {
+    if (routeKey !== LOCAL_ADMIN_ROUTE_KEY || !revision || source !== undefined) return null;
+    const fingerprint = await adminHashFingerprint(env);
+    return fingerprint && fingerprint === generation ? { routeKey, token, loginMethod: 'password' } : null;
+  }
+  if (!env.GITHUB_CLIENT_SECRET || !validGitHubId(Number(routeKey)) || !isGitHubUserAllowed(env, routeKey)) return null;
+  const match = githubSessionPattern.exec(token);
+  if (!match) {
+    // Existing unsigned cookies are safe only for the explicitly bounded set of shards.
+    return getGitHubAccessPolicy(env).allowedIds.has(routeKey) && /^[1-9]\d{0,15}:[0-9a-f]{64}$/.test(token)
+      ? { routeKey, token, loginMethod: 'github' } : null;
+  }
+  const expected = await githubSessionMac(env.GITHUB_CLIENT_SECRET, `${routeKey}:${match[2]}`);
+  return timingSafeEqualBytes(sessionEncoder.encode(expected), sessionEncoder.encode(match[3]))
+    ? { routeKey, token, loginMethod: 'github' } : null;
+}
+
+/** Resolve the current Access identity or validate an account session. */
 export async function getAuthenticatedUser(request: Request, env: Env): Promise<UserInfo | null> {
   const mode = resolveAuthMode(env, request);
 
@@ -376,54 +413,22 @@ export async function getAuthenticatedUser(request: Request, env: Env): Promise<
     };
   }
 
-  const cookies = parseCookies(request);
-  const sessionToken = cookies.session;
-  if (!sessionToken) return null;
-
-  const [routeKey] = sessionToken.split(':');
-  if (!routeKey) return null;
-
-  let loginMethod: 'password' | 'github' = 'github';
-  const bound = currentAdminBinding(request);
-  if (bound) {
-    if (!bindingAllows(request, routeKey) || !isGitHubUserAllowed(env, bound.githubId)) return null;
-    const parts = sessionToken.split(':');
-    if (parts.length !== 5 || parts[1] !== 'a1' || parts[2] !== bound.revision ||
-        !/^[0-9a-f]{64}$/.test(parts[4])) return null;
-    const source = parts[3];
-    if (source !== 'oauth') {
-      const fingerprint = await boundPasswordGeneration(env);
-      if (!fingerprint || fingerprint !== source) return null;
-      loginMethod = 'password';
-    }
-  } else if (mode === 'password') {
-    if (routeKey !== LOCAL_ADMIN_ROUTE_KEY) return null;
-    const parts = sessionToken.split(':');
-    if (parts.length !== 3) return null;
-    const fingerprint = await adminHashFingerprint(env);
-    if (!fingerprint || parts[1] !== fingerprint) return null;
-    loginMethod = 'password';
-  } else if (routeKey === LOCAL_ADMIN_ROUTE_KEY || sessionToken.split(':').length !== 2) {
-    return null;
-  }
+  const session = await resolveCookieSession(request, env, mode);
+  if (!session) return null;
+  const { routeKey, token, loginMethod } = session;
 
   const stub = getUserDBStub(env, routeKey);
   const res = await stub.fetch(
     new Request('http://internal/internal/session/verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: sessionToken }),
+      body: JSON.stringify({ token }),
     })
   );
 
   if (!res.ok) return null;
   const user = await res.json<UserInfo>();
-  if (bound && user.github_id !== bound.githubId) return null;
-  // 本地管理员与 CF Access 用户不适用 GitHub 白名单（该名单仅约束 GitHub 账号）
-  if (user.github_id === LOCAL_ADMIN_GITHUB_ID || user.github_id === CF_ACCESS_USER_GITHUB_ID) {
-    return { ...user, login_method: loginMethod };
-  }
-  return isGitHubUserAllowed(env, user.github_id) ? { ...user, login_method: loginMethod } : null;
+  return String(user.github_id) === routeKey ? { ...user, login_method: loginMethod } : null;
 }
 
 // ==================== OAuth 路由处理 ====================
@@ -566,20 +571,21 @@ export async function handleGitHubCallback(request: Request, env: Env): Promise<
   const user = await userDbRes.json<UserInfo>();
   const bound = currentAdminBinding(request);
   if (bound && user.github_id !== bound.githubId) return oauthFailure('GitHub account unavailable', 503);
-  const issued = bound ? boundSessionToken(bound, 'oauth') : undefined;
+  const nonce = `${githubUser.id}:${randomHex(32)}`;
+  const issued = bound ? boundSessionToken(bound, 'oauth') : nonce + await githubSessionMac(env.GITHUB_CLIENT_SECRET, nonce);
 
   // 5. 创建 session
   const sessionRes = await stub.fetch(
     new Request('http://internal/internal/session/create', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: user.id, ...(issued ? { token: issued } : {}) }),
+      body: JSON.stringify({ user_id: user.id, token: issued }),
     })
   );
 
   if (!sessionRes.ok) return oauthFailure('GitHub session unavailable', 503);
   const sessionData = await sessionRes.json<{ token: string }>();
-  if (issued && issued !== sessionData.token) return oauthFailure('GitHub session unavailable', 503);
+  if (issued !== sessionData.token) return oauthFailure('GitHub session unavailable', 503);
 
   // 6. Set-Cookie + 重定向到首页
   const responseHeaders = new Headers();
@@ -603,7 +609,9 @@ export async function handleGitHubCallback(request: Request, env: Env): Promise<
  * POST /api/auth/logout → 登出
  */
 export async function handleLogout(request: Request, env: Env): Promise<Response> {
-  if (resolveAuthMode(env, request) === 'cf_access') {
+  const mode = resolveAuthMode(env, request);
+  const clearSession = 'session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0';
+  if (mode === 'cf_access') {
     return new Response(
       JSON.stringify({
         success: true,
@@ -613,36 +621,28 @@ export async function handleLogout(request: Request, env: Env): Promise<Response
       {
         headers: {
           'Content-Type': 'application/json',
-          'Set-Cookie': 'session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0',
+          'Set-Cookie': clearSession,
         },
       }
     );
   }
 
-  const cookies = parseCookies(request);
-  const sessionToken = cookies.session;
-
-  if (sessionToken) {
-    const [githubId] = sessionToken.split(':');
-    if (!githubId) {
-      return Response.json({ success: true });
-    }
-    const stub = getUserDBStub(env, githubId);
-    await stub.fetch(
-      new Request('http://internal/internal/session/delete', {
+  const headers = { 'Set-Cookie': clearSession };
+  try {
+    const session = await resolveCookieSession(request, env, mode);
+    if (session) {
+      const stub = getUserDBStub(env, session.routeKey);
+      const result = await stub.fetch(new Request('http://internal/internal/session/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: sessionToken }),
-      })
-    );
+        body: JSON.stringify({ token: session.token }),
+      }));
+      if (!result.ok && result.status !== 404) return Response.json({ error: 'Logout unavailable' }, { status: 503, headers });
+    }
+  } catch {
+    return Response.json({ error: 'Logout unavailable' }, { status: 503, headers });
   }
-
-  return new Response(JSON.stringify({ success: true }), {
-    headers: {
-      'Content-Type': 'application/json',
-      'Set-Cookie': 'session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0',
-    },
-  });
+  return Response.json({ success: true }, { headers });
 }
 
 /**

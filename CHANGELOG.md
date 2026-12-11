@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.9] - 2026-12-11
+
+### Changed
+
+- **RDP 工具栏更紧凑**。缩减顶栏高度，统一快捷键、剪贴板、文件、音频、全屏和返回按钮的样式，为 Windows 画面腾出更多垂直空间。连接质量面板只显示指标名称和读数。
+- **RDP 剪贴板与传输优化**。改进重复剪贴板图片的识别，减少共享盘上传的内存复制，并完善中继传输的流量控制。
+
+### Fixed
+
+- **移动端 Agent 自动滚动**。修复 iOS WebKit 下快速接收流式回复时偶尔停止跟随最新消息的问题。
+- **Agent 回复与会话稳定性**。改进 Responses 请求的输出和工具调用预算处理，明确提示空回复，避免过时的异步结果覆盖当前操作状态。
+- **SSH 和 SFTP 连接与传输**。修复连接中断和文件操作失败时的资源清理，改进上传冲突处理及 SSH 数据包边界校验。
+
+### Security
+
+- **GitHub 登录会话和远程操作校验**。加固登录会话、SSH/SFTP 会话附着以及 Agent 网页读取的边界。未配置 GitHub 用户白名单的站点，使用旧版登录会话的用户升级后需重新登录。
+
 ## [2.14.8] - 2026-12-09
 
 ### Added

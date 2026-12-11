@@ -2,15 +2,20 @@ import { describe, expect, it, vi } from 'vitest';
 import { SSHShareDO } from '../../src/worker/share-do';
 
 const ticket = 'one-time-ticket';
-async function fixture(configFetch: () => Promise<Response>, auditFails = false) {
+async function fixture(configFetch: () => Promise<Response>, options: {
+  auditFails?: boolean;
+  ownerRoute?: string;
+  githubAllowlist?: string;
+  onOwnerUpdate?: (status: string) => Promise<void>;
+} = {}) {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ticket)));
   const hash = btoa(String.fromCharCode(...digest)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const share: any = {
-    share_id: 'share-1', token_hash: 'capability-hash', owner_user_id: 1, owner_github_id: '123',
+    share_id: 'share-1', token_hash: 'capability-hash', owner_user_id: 1, owner_github_id: options.ownerRoute ?? '123',
     server_id: 1, server_name: 'server', expires_at: Date.now() + 60_000,
     session_expires_at: Date.now() + 600_000, max_session_seconds: 600,
     status: 'claimed', ticket_hash: hash, ticket_expires_at: Date.now() + 60_000,
-    session_name: null, audit_bytes: 0, device_pub_key: null, audit_retention_days: 90,
+    session_name: null, audit_bytes: 0, device_pub_key: null, audit_purge_due: null, audit_retention_days: 90,
   };
   const events: Array<{ type: string; details: string }> = [{ type: 'share.claimed', details: '{}' }];
   const sql = { exec: vi.fn((statement: string, ...args: any[]) => {
@@ -23,7 +28,7 @@ async function fixture(configFetch: () => Promise<Response>, auditFails = false)
     } else if (statement.includes('SET status = ?')) {
       Object.assign(share, { status: args[0], closed_at: args[1], ticket_hash: null, ticket_expires_at: null });
     } else if (statement.includes('INSERT INTO audit_events')) {
-      if (auditFails) throw new Error('audit unavailable');
+      if (options.auditFails) throw new Error('audit unavailable');
       events.push({ type: args[1], details: args[2] });
     } else if (statement.includes('SET audit_purge_due = ?')) share.audit_purge_due = args[0];
     return empty;
@@ -31,19 +36,22 @@ async function fixture(configFetch: () => Promise<Response>, auditFails = false)
   const updates: any[] = [];
   const ownerFetch = vi.fn(async (request: Request) => {
     if (request.url.endsWith('/share-config')) return configFetch();
-    updates.push(await request.json());
+    const update = await request.json<{ status: string }>();
+    updates.push(update);
+    await options.onOwnerUpdate?.(update.status);
     return Response.json({ success: true });
   });
   const setAlarm = vi.fn(async () => {});
   const state = { storage: { sql, setAlarm } };
   const env = {
+    GITHUB_ALLOWED_USER_IDS: options.githubAllowlist,
     USER_DB: { get: () => ({ fetch: ownerFetch }), idFromName: (name: string) => name },
     SSH_SESSION: { get: () => ({ fetch: async () => Response.json({}) }), idFromName: (name: string) => name },
   };
   const instance = new SSHShareDO(state as unknown as DurableObjectState, env as never);
   const consume = (scope?: object) => instance.fetch(new Request('http://internal/internal/connect/consume', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ticket, sessionName: 'session-1', ...scope }),
+    body: JSON.stringify({ ticket, sessionName: 'session-1', authMode: 'github', ...scope }),
   }));
   const config = () => ({ host: 'ssh.example.com', port: 22, username: 'alice', password: 'DO_NOT_LEAK',
     sessionPolicy: { source: 'share', shareId: share.share_id, shareRef: share.token_hash,
@@ -85,7 +93,7 @@ describe('consumed one-time shares converge on connection failure', () => {
   });
 
   it('audit failure cannot prevent the terminal state write', async () => {
-    const f = await fixture(async () => { throw new Error('upstream unavailable'); }, true);
+    const f = await fixture(async () => { throw new Error('upstream unavailable'); }, { auditFails: true });
     expect((await f.consume()).status).toBe(502);
     expect(f.share.status).toBe('closed');
     expect(f.updates.at(-1).status).toBe('closed');
@@ -105,6 +113,42 @@ describe('consumed one-time shares converge on connection failure', () => {
     expect(await response.text()).not.toContain('DO_NOT_LEAK');
     expect(f.share.status).toBe('revoked');
     expect(f.updates.some(update => update.status === 'active')).toBe(false);
+  });
+
+  it('preserves the audit cleanup deadline when a connection finalizes after revocation', async () => {
+    let finishActive!: () => void;
+    const activePending = new Promise<void>((resolve) => { finishActive = resolve; });
+    let config: () => unknown;
+    const f = await fixture(async () => Response.json(config()), {
+      onOwnerUpdate: async (status) => { if (status === 'active') await activePending; },
+    });
+    config = f.config;
+    const consume = f.consume();
+    await vi.waitFor(() => expect(f.updates.at(-1)?.status).toBe('active'));
+    const revoke = await f.instance.fetch(new Request('http://internal/internal/revoke', { method: 'POST' }));
+    finishActive();
+
+    expect(revoke.status).toBe(200);
+    expect((await consume).status).toBe(410);
+    expect(f.share.audit_purge_due).toBeGreaterThan(f.share.session_expires_at);
+    expect(f.setAlarm).toHaveBeenLastCalledWith(f.share.audit_purge_due);
+  });
+
+  it('retains an Access share ticket for the Access mode despite a GitHub allowlist', async () => {
+    let config: () => unknown;
+    const loadConfig = vi.fn(async () => Response.json(config()));
+    const f = await fixture(loadConfig, { ownerRoute: `cf-${'a'.repeat(32)}`, githubAllowlist: '123' });
+    config = f.config;
+    const originalHash = f.share.ticket_hash;
+
+    expect((await f.consume({ authMode: 'github' })).status).toBe(400);
+    expect(f.share.ticket_hash).toBe(originalHash);
+    expect(f.share.status).toBe('claimed');
+    expect(loadConfig).not.toHaveBeenCalled();
+
+    expect((await f.consume({ authMode: 'cf_access' })).status).toBe(200);
+    expect(loadConfig).toHaveBeenCalledOnce();
+    expect(f.share.ticket_hash).toBeNull();
   });
 
   it('cannot consume a waiting share ticket as a different administrator binding generation', async () => {

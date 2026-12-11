@@ -461,20 +461,24 @@ test('a queued old auto-confirm callback cannot approve or cancel the new timer'
   await expect(page.locator('.agent-confirm')).toHaveCount(0);
 });
 
-test('missing Markdown wrapper falls back to text, never raw response HTML', async ({ page }) => {
+test('Markdown images are manual links and raw HTML stays text', async ({ page }) => {
   await mount(page);
-  const attack = '<img src=x onerror="window.__agentXss=1"><svg onload="window.__agentXss=1">';
-  await page.evaluate(content => {
+  const imageUrl = 'https://example.test/agent-chart.png';
+  let imageRequests = 0;
+  await page.route(imageUrl, route => { imageRequests++; return route.abort(); });
+  await page.evaluate(url => {
     const { panel } = (window as any).__responsesAgent;
-    (window as any).__agentXss = 0;
-    panel.handleAgentFrame({ subType: 'stream_chunk', content: 'streaming' });
-    panel.renderMarkdown = () => '<p>sanitized fragment without wrapper</p>';
-    panel.handleAgentFrame({ subType: 'stream_end', content });
-  }, attack);
+    panel.handleAgentFrame({ subType: 'stream_chunk', content: 'Rendering chart' });
+    panel.handleAgentFrame({ subType: 'stream_end', content:
+      `![Metric chart](${url})\n\n<strong style="font-weight: normal">HTML sample</strong>` });
+  }, imageUrl);
   const rendered = page.locator('.agent-response .agent-md-content');
-  await expect(rendered).toHaveText(attack);
-  await expect(rendered.locator('img, svg, script')).toHaveCount(0);
-  expect(await page.evaluate(() => (window as any).__agentXss)).toBe(0);
+  const chart = rendered.getByRole('link', { name: 'Metric chart' });
+  await expect(chart).toHaveAttribute('href', imageUrl);
+  await expect(chart).toHaveAttribute('rel', 'noopener noreferrer');
+  await expect(rendered).toContainText('HTML sample');
+  await expect(rendered.locator('strong, img, [style]')).toHaveCount(0);
+  expect(imageRequests).toBe(0);
 });
 
 test('normal Markdown still renders through DOMPurify without event attributes', async ({ page }) => {
@@ -509,6 +513,89 @@ test('AI settings disclose retention and reject legacy generation addresses loca
   await expect(page.locator('#ai-config-error')).toContainText('Legacy chat endpoints are not supported');
 });
 
+test('AI settings handle a non-JSON response and show the new saved key suffix', async ({ page }) => {
+  await mockAnonymousSession(page);
+  await page.route('**/api/ai/config', route => route.request().method() === 'GET'
+    ? route.fulfill({ json: { configured: true, base_url: 'https://api.example.test/v1', model: 'demo', api_key_last4: 'old1' } })
+    : route.fulfill({ json: { success: true } }));
+  await page.route('**/api/ai/models', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Login</title>' }));
+  await page.goto('/?lang=en-US');
+  await page.evaluate(async () => {
+    const module = await (window as any).eval("import('/src/ai-config.ts')");
+    new module.AIConfigPanel().show();
+  });
+  await expect(page.locator('#ai-key-hint')).toContainText('old1');
+  await page.locator('#ai-fetch-models-btn').click();
+  await expect(page.locator('#ai-fetch-status')).toContainText(/sign in|HTML/i);
+  const field = page.locator('#ai-api-key');
+  await expect(field).toHaveAttribute('autocomplete', 'new-password');
+  await field.fill('demo-new2');
+  await page.locator('#ai-save-btn').click();
+  await expect(field).toHaveValue('');
+  await expect(page.locator('#ai-key-hint')).toHaveAttribute('data-last4', 'new2');
+});
+
+test('masked knowledge stays out of the DOM and a late response cannot change the drawer', async ({ page }) => {
+  await mount(page);
+  const value = 'demo stored credential';
+  const knowledge = (serverId: number, key: string, secret: string) => ({
+    workLogs: [], knowledge: [{ id: serverId, user_id: 42, server_id: serverId,
+      category: 'credential', key, value: secret, created_at: Date.now(), updated_at: Date.now() }],
+  });
+  let releaseOld!: () => void;
+  let oldStarted!: () => void;
+  const oldRequest = new Promise<void>(resolve => { oldStarted = resolve; });
+  const release = new Promise<void>(resolve => { releaseOld = resolve; });
+  await page.route('**/api/servers/1/memory', async route => {
+    oldStarted();
+    await release;
+    await route.fulfill({ json: knowledge(1, 'Previous account', 'previous value') });
+  });
+  await page.route('**/api/servers/2/memory', route => route.fulfill({ json: knowledge(2, 'Current account', value) }));
+  await page.evaluate(() => {
+    const { panel } = (window as any).__responsesAgent;
+    panel.openMemoryDrawer();
+    panel.switchMemoryTab('knowledge');
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text: string) => {
+      (window as any).__copiedKnowledge = text;
+    }} });
+  });
+  await oldRequest;
+  await page.evaluate(() => (window as any).__responsesAgent.panel.setServerId(2));
+  const entry = page.locator('.agent-knowledge-item');
+  await expect(entry).toContainText('Current account');
+  const oldResponse = page.waitForResponse('**/api/servers/1/memory');
+  releaseOld();
+  await (await oldResponse).finished();
+  await expect(entry).not.toContainText('Previous account');
+  expect(await entry.evaluate(el => el.outerHTML)).not.toContain(value);
+  await entry.locator('.agent-knowledge-copy-btn').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__copiedKnowledge)).toBe(value);
+  await entry.locator('.agent-secret-toggle-btn').click();
+  await expect(entry.locator('.agent-knowledge-value')).toHaveText(value);
+  await entry.locator('.agent-secret-toggle-btn').click();
+  expect(await entry.evaluate(el => el.outerHTML)).not.toContain(value);
+});
+
+test('stream deltas keep the text node and cursor without pulling readers to the bottom', async ({ page }) => {
+  await mount(page);
+  const messages = page.locator('#agent-messages');
+  await page.evaluate(() => (window as any).__responsesAgent.panel.handleStreamChunk('First line\n'.repeat(100)));
+  await expect.poll(() => messages.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  const result = await page.evaluate(async () => {
+    const { panel } = (window as any).__responsesAgent;
+    const messages = document.getElementById('agent-messages')!;
+    const content = messages.querySelector('.agent-md-content')!;
+    const [text, cursor] = content.childNodes;
+    messages.scrollTop = 0;
+    await new Promise(requestAnimationFrame);
+    panel.handleStreamChunk('Another line');
+    await new Promise(requestAnimationFrame);
+    return { sameText: text === content.firstChild, sameCursor: cursor === content.lastChild, top: messages.scrollTop };
+  });
+  expect(result).toEqual({ sameText: true, sameCursor: true, top: 0 });
+});
+
 test('thinking box completely collapses live preview on completion even after interleaved text and tool calls', async ({ page }) => {
   await mount(page);
   await page.evaluate(() => {
@@ -520,8 +607,9 @@ test('thinking box completely collapses live preview on completion even after in
     panel.handleAgentFrame({ subType: 'executing', runId: 1, requestId, tool: 'execute_command', args: { command: 'df -h' } });
     // Interleaved text stream chunk (triggers mid-run collapse)
     panel.handleAgentFrame({ subType: 'stream_chunk', runId: 1, requestId, content: '正在分析...' });
-    // Step 2: execute uname -a
-    panel.handleAgentFrame({ subType: 'executing', runId: 1, requestId, tool: 'execute_command', args: { command: 'uname -a' } });
+    // Step 2: preview a file write without repeating its contents in the tool log.
+    panel.handleAgentFrame({ subType: 'executing', runId: 1, requestId, tool: 'write_file',
+      args: { path: 'report.md', content: 'Detailed inventory' } });
     // Final stream end and run_end
     panel.handleAgentFrame({ subType: 'stream_end', runId: 1, requestId, content: '硬件分析完成。' });
     panel.handleAgentFrame({ subType: 'run_end', runId: 1, requestId, outcome: 'completed' });
@@ -540,7 +628,8 @@ test('thinking box completely collapses live preview on completion even after in
   await expect(thinkingBox).toHaveClass(/tp-expanded/);
   await expect(thinkingBox.locator('.tp-steps')).toContainText('$ df -h');
   await expect(thinkingBox.locator('.tp-steps')).toContainText('正在分析');
-  await expect(thinkingBox.locator('.tp-steps')).toContainText('$ uname -a');
+  await expect(thinkingBox.locator('.tp-steps')).toContainText('report.md');
+  await expect(thinkingBox.locator('.tp-steps')).not.toContainText('Detailed inventory');
 });
 
 for (const inline of [false, true]) {
@@ -619,4 +708,70 @@ test('Agent 保留 Shift+Enter 换行与点击发送，失焦后不残留组词�
   const sent = await page.evaluate(() => (window as any).__responsesAgent.sent);
   expect(sent).toHaveLength(1);
   expect(sent[0]).toMatchObject({ type: 'agent_start', message: '第一行' });
+});
+
+test('Agent Markdown 徽章链接不嵌套 <a>，且高速流式输出保持贴底自动跟随', async ({ page }) => {
+  await mount(page);
+  await page.locator('#agent-messages').evaluate((el) => {
+    (el as HTMLElement).style.flex = '0 0 180px';
+    (el as HTMLElement).style.height = '180px';
+    (el as HTMLElement).style.overflowY = 'auto';
+  });
+  await page.evaluate(() => {
+    const { panel } = (window as any).__responsesAgent;
+    panel.handleAgentFrame({
+      subType: 'response',
+      content: '状态：[![build](https://img.example/b.svg)](https://ci.example/run)',
+    });
+  });
+
+  const badgeResult = await page.locator('#agent-messages').evaluate((el) => {
+    const links = Array.from(el.querySelectorAll('a.agent-md-link'));
+    const nested = el.querySelectorAll('a a').length;
+    return { count: links.length, nested, href: links[0]?.getAttribute('href'), text: links[0]?.textContent };
+  });
+  expect(badgeResult.count).toBe(1);
+  expect(badgeResult.nested).toBe(0);
+  expect(badgeResult.href).toBe('https://ci.example/run');
+  expect(badgeResult.text).toBe('build');
+
+  // Rapid streaming chunks between rAF and async scroll event must not disable followMessages.
+  await page.evaluate(async () => {
+    const { panel } = (window as any).__responsesAgent;
+    panel.sendMessage('stream');
+    for (let i = 0; i < 20; i++) {
+      panel.handleAgentFrame({ subType: 'stream_chunk', content: `第 ${i} 行高并发输出内容，用于拉高容器 scrollHeight。\n` });
+    }
+    await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+    for (let i = 20; i < 50; i++) {
+      panel.handleAgentFrame({ subType: 'stream_chunk', content: `第 ${i} 行追加流式输出内容，触发 scrollHeight 增长。\n` });
+    }
+  });
+  await expect.poll(async () => {
+    return await page.locator('#agent-messages').evaluate((el) => ({
+      gap: el.scrollHeight - el.scrollTop - el.clientHeight,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+  }).toMatchObject({ clientHeight: 180 });
+  const scrollMetrics = await page.locator('#agent-messages').evaluate((el) => ({
+    gap: el.scrollHeight - el.scrollTop - el.clientHeight,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  }));
+  expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight + 100);
+  await expect.poll(() =>
+    page.locator('#agent-messages').evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)
+  ).toBeLessThanOrEqual(48);
+
+  // Manual scroll up still pauses auto-follow cleanly until user resumes / sends a new message.
+  await page.evaluate(async () => {
+    const el = document.getElementById('agent-messages')!;
+    const { panel } = (window as any).__responsesAgent;
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event('scroll'));
+    panel.handleAgentFrame({ subType: 'stream_chunk', content: '手动上翻后的增量输出。\n' });
+    await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+  });
+  expect(await page.locator('#agent-messages').evaluate((el) => el.scrollTop)).toBeLessThan(48);
 });

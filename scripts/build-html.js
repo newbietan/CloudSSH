@@ -51,6 +51,9 @@ try {
 
   const jsContent = fs.readFileSync(path.join(assetsDir, jsFiles[0]), 'utf8');
   const cssContent = fs.readFileSync(path.join(assetsDir, cssFiles[0]), 'utf8');
+  if (/<\/script[\t\n\f\r />]/i.test(jsContent) || /<\/style[\t\n\f\r />]/i.test(cssContent)) {
+    throw new Error('An asset contains an HTML closing tag that would end its inline element.');
+  }
   assertInlinedFonts(cssContent, files, path.join(frontendDir, 'src', 'assets', 'fonts'));
 
   // 4. Inline favicon.svg as base64 data URL

@@ -10,14 +10,14 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
     binaryType: 'arraybuffer', lease: undefined, certHold: false,
     get receivedBytes() { return incoming; }, // RDP payload only; controls/ACKs do not count.
     beginBindingWrite() {
-      if (carrier || binding || sink.readyState !== 1 || pending !== 0) return false;
+      if (carrier || binding || sink.readyState !== 1) return false;
       binding = { writing: true };
       return true;
     },
     endBindingWrite(complete) {
       if (!binding?.writing) return;
       binding.writing = false;
-      binding.known = complete === true && binding.end !== undefined && binding.end === sent && pending === 0;
+      binding.known = complete === true && sink.readyState === 1 && binding.end !== undefined && binding.end === sent;
       if (canWatchReturn && binding.known && sink.readyState === 1) {
         try { ws.send(JSON.stringify({ type: 'binding_watch', bytes: binding.end })); } catch { /* diagnostic only */ }
       }
@@ -31,7 +31,7 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
       if (sink.readyState !== 1) return false;
       const size = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : frame;
       if (size > limit) return false;
-      if (pending + sent - acknowledged + size <= limit) {
+      if (sent - acknowledged + size <= limit) {
         waitBytes = 0;
         return true;
       }
@@ -40,19 +40,21 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
     },
     writable() {
       if (sink.readyState !== 1) return false;
-      return pending + sent - acknowledged + (waitBytes || frame) <= limit;
+      return sent - acknowledged + (waitBytes || frame) <= limit;
     },
     send(value) {
       if (sink.readyState !== 1 || (!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value))) return fail();
-      if (value.byteLength > limit || pending + sent - acknowledged + value.byteLength > limit) return fail();
+      if (value.byteLength > limit || sent - acknowledged + value.byteLength > limit) return fail();
       waitBytes = 0;
       const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-      for (let start = 0; start < bytes.length; start += frame) {
-        const part = bytes.slice(start, start + frame);
-        queue.push(part);
-        pending += part.length;
+      const shared = Object.prototype.toString.call(bytes.buffer) === '[object SharedArrayBuffer]';
+      for (let start = 0; sink.readyState === 1 && start < bytes.length; start += frame) {
+        const part = shared ? bytes.slice(start, start + frame) : bytes.subarray(start, start + frame);
+        sent += part.length;
+        try { ws.send(part); } catch (error) { fail(); throw error; }
+        // Only while native pubKeyAuth is writing; the last binary send sets the diagnostic boundary.
+        if (binding?.writing) { binding.end = sent; binding.incoming = incoming; }
       }
-      flush();
     },
     consumed(bytes) {
       if (sink.readyState !== 1 || !Number.isSafeInteger(bytes) || bytes < 0 || consumed + bytes > incoming) return fail();
@@ -111,7 +113,6 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
   let sequence = 0, probe;
   let sent = 0;
   let acknowledged = 0;
-  let pending = 0;
   let waitBytes = 0;
   let incoming = 0;
   let consumed = 0;
@@ -119,7 +120,6 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
   let receivePeak = 0;
   let lastActivity = -Infinity;
   let binding, ackTimer;
-  const queue = [];
   function acknowledgeReads() {
     clearTimeout(ackTimer);
     ackTimer = undefined;
@@ -131,17 +131,6 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
     if (sink.readyState >= 2) return;
     sink.close();
     sink.onerror?.(new Event('error'));
-  }
-  function flush() {
-    while (sink.readyState === 1 && queue.length) {
-      const next = queue.shift();
-      pending -= next.length;
-      sent += next.length;
-      ws.send(next);
-      // Only while native pubKeyAuth is writing. The final successful binary send wins;
-      // a fast ACK/reply before the native thread returns must not be mistaken for no data.
-      if (binding?.writing) { binding.end = sent; binding.incoming = incoming; }
-    }
   }
   ws.onopen = () => {
     if (ws.protocol !== 'cloudssh-rdp-v1') return fail();
@@ -182,7 +171,6 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
         } else if (value?.type === 'ack' && sink.readyState === 1 && Number.isSafeInteger(value.bytes) && value.bytes >= acknowledged && value.bytes <= sent) {
           const wasBlocked = waitBytes > 0;
           acknowledged = value.bytes;
-          flush();
           if (wasBlocked && sink.writable()) {
             waitBytes = 0;
             sink.onwritable?.();
@@ -200,7 +188,6 @@ window.createCloudSshRdpSocket = function createCloudSshRdpSocket(url, ticket, c
   ws.onclose = (event) => {
     probe = ticket = sink.lease = undefined;
     clearTimeout(ackTimer);
-    queue.length = 0;
     sink.readyState = 3;
     sink.onRelayClose?.(event.reason);
     sink.onclose?.(event);

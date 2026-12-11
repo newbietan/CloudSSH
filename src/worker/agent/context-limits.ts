@@ -10,7 +10,11 @@ export function bytes(value: unknown): number {
 
 /** Shared fallback estimate; not a model-specific tokenizer. */
 export function estimateTokens(value: unknown): number {
-  return Math.ceil(bytes(value) / 2.5);
+  return estimateTokensFromBytes(bytes(value));
+}
+
+export function estimateTokensFromBytes(byteLength: number): number {
+  return Math.ceil(byteLength / 2.5);
 }
 
 export function boundedText(text: string, limit: number): string {

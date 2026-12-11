@@ -453,3 +453,121 @@ test('标签栏不绘制无效纵向滚动条（单行横向容器必须禁止�
   // 多标签时仍需横向滚动，不得因禁止纵向滚动而一并关闭
   expect(metrics.overflowX).toBe('auto');
 });
+
+test('MobileShortcutsManager 点击预设触发重绘后仍可用 Escape 关闭弹窗', async ({ page }) => {
+  await blockOptionalThirdPartyAssets(page);
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ id: 1, github_id: 42, username: 'tester', avatar_url: '' }),
+    })
+  );
+  await page.route('**/api/servers', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+  );
+  await page.route('**/api/user/mobile-shortcuts', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ shortcuts: [] }) })
+  );
+
+  await page.goto('/?lang=zh-CN');
+  await expect(page.locator('#user-space-section')).toBeVisible();
+
+  await page.evaluate(async () => {
+    const mod = await (window as any).eval("import('/src/mobile-shortcuts-manager.ts')");
+    const mgr = new mod.MobileShortcutsManager();
+    mgr.setLoggedIn(true);
+    mgr.showModal();
+  });
+
+  const modal = page.locator('#mobile-shortcuts-modal');
+  await expect(modal).toBeVisible();
+  // Clicking a preset triggers renderDraftState() -> replaceChildren(), removing the focused node.
+  await modal.locator('.mobile-shortcut-preset-btn').first().click();
+  await page.keyboard.press('Escape');
+  await expect(modal).toBeHidden();
+});
+
+test('ShareManager 属性与内容转义引号防止模板注入，且 RDP 剪贴板自动同步对同图去重', async ({ page }) => {
+  await blockOptionalThirdPartyAssets(page);
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'unauthorized' }) })
+  );
+  const weirdId = 'id" onclick="window.__shareXss=1" data-x=\'1';
+  await page.route('**/api/servers/1/shares', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([
+        {
+          id: weirdId,
+          status: 'active',
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+          maxDurationSeconds: 3600,
+        },
+      ]),
+    })
+  );
+  await page.goto('/?lang=en-US');
+
+  const result = await page.evaluate(async (shareId) => {
+    const { ShareManager } = await (window as any).eval("import('/src/share-manager.ts')");
+    const { createRdpClipboardControl } = await (window as any).eval("import('/src/rdp-clipboard.ts')");
+    const mgr = new ShareManager();
+    await mgr.open(1, 'Prod "Edge\' Node');
+    const row = document.querySelector('#share-list [data-share-id]');
+    const escapedOk = row?.getAttribute('data-share-id') === shareId &&
+      !row.hasAttribute('onclick') &&
+      (window as any).__shareXss === undefined;
+    mgr.close();
+
+    // Test RDP clipboard image deduplication via mocked Clipboard API
+    const makePngBlob = async (fillStyle: string) => {
+      const c = document.createElement('canvas');
+      c.width = 4; c.height = 4;
+      const ctx = c.getContext('2d')!;
+      ctx.fillStyle = fillStyle;
+      ctx.fillRect(0, 0, 4, 4);
+      return await new Promise<Blob>((resolve) => c.toBlob((b) => resolve(b!), 'image/png'));
+    };
+    let currentBlob = await makePngBlob('#ff0000');
+    const distinctBlob = await makePngBlob('#00ff00');
+    Object.defineProperty(navigator, 'permissions', {
+      configurable: true,
+      value: { query: async () => ({ state: 'granted' }) },
+    });
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        read: async () => [{ types: ['image/png'], getType: async () => currentBlob }],
+      },
+    });
+    const sends: unknown[] = [];
+    const clip = createRdpClipboardControl({
+      onSend: (p: unknown) => sends.push(p),
+      onToggle: () => {},
+      onOpen: () => {},
+      onDone: () => {},
+    });
+    document.body.appendChild(clip.element);
+    if (!clip.isEnabled()) (clip.element.querySelector('input[type="checkbox"]') as HTMLInputElement | null)?.click();
+    clip.syncFromBrowser();
+    for (let i = 0; i < 40 && sends.length < 1; i++) await new Promise((r) => setTimeout(r, 15));
+    const afterFirst = sends.length;
+    clip.syncFromBrowser();
+    await new Promise((r) => setTimeout(r, 120));
+    const afterDuplicate = sends.length;
+    currentBlob = distinctBlob;
+    clip.syncFromBrowser();
+    for (let i = 0; i < 40 && sends.length < 2; i++) await new Promise((r) => setTimeout(r, 15));
+    const afterDistinct = sends.length;
+    clip.element.remove();
+    return { escapedOk, afterFirst, afterDuplicate, afterDistinct };
+  }, weirdId);
+
+  expect(result.escapedOk).toBe(true);
+  expect(result.afterFirst).toBe(1);
+  expect(result.afterDuplicate).toBe(1);
+  expect(result.afterDistinct).toBe(2);
+});

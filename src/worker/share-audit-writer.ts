@@ -79,7 +79,7 @@ export class ShareAuditWriter {
       clearTimeout(this.shareAuditFlushTimer);
       this.shareAuditFlushTimer = null;
     }
-    if (this.isFlushing) {
+    while (this.isFlushing) {
       await this.isFlushing;
     }
     if (!this.shareAuditBuffer) {

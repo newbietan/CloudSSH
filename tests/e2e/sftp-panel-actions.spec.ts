@@ -52,7 +52,7 @@ test.describe('桌面视口', () => {
     expect(layout.overflowX).toBe('auto');
     // 面板宽度 clamp(420px, 40vw, 600px)：1280 视口下应为 512px
     const panelWidth = await page.evaluate(() =>
-      Math.round(document.getElementById('sftp-panel')!.getBoundingClientRect().width)
+      Math.round(document.querySelector('[data-sftp-panel]')!.getBoundingClientRect().width)
     );
     expect(panelWidth).toBe(512);
   });

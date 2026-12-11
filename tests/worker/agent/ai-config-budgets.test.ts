@@ -10,6 +10,7 @@ class ConfigSql {
   constructor(private migrated = true) {}
   exec(query: string, ...values: unknown[]) {
     this.statements.push({ query, values });
+    if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
     if (query === 'PRAGMA table_info(ai_configs)') {
       return { toArray: () => this.migrated ? [{ name: 'context_window' }, { name: 'max_output_tokens' }, { name: 'budget_source' }] : [] };
     }

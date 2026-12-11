@@ -244,12 +244,13 @@ describe('连接表单提交与端口校验', () => {
     expect(deleteBtn).not.toContain('type="submit"');
   });
 
-  it('连接成功后清空密码与私钥输入框，避免返回匿名页时凭据残留', () => {
+  it('提交后立即清空密码与私钥输入框，避免连接异步等待期间留下表单凭据', () => {
     const authSource = readFileSync(
       new URL('../frontend/src/auth-form.ts', import.meta.url),
       'utf8'
     );
-    const connectIdx = authSource.lastIndexOf('await terminal.connect(');
+    const connectIdx = authSource.lastIndexOf('await tab.terminal.connect(');
+    const openIdx = authSource.lastIndexOf('this.options.openTerminal(');
     const clearPwIdx = authSource.lastIndexOf(
       "(document.getElementById('password') as HTMLInputElement).value = ''"
     );
@@ -257,9 +258,11 @@ describe('连接表单提交与端口校验', () => {
       "(document.getElementById('private-key') as HTMLTextAreaElement).value = ''"
     );
     expect(connectIdx).toBeGreaterThan(-1);
-    // 清空语句必须出现在 terminal.connect 之后（连接成功后才清空）
-    expect(clearPwIdx).toBeGreaterThan(connectIdx);
-    expect(clearKeyIdx).toBeGreaterThan(connectIdx);
+    expect(clearPwIdx).toBeGreaterThan(-1);
+    expect(clearKeyIdx).toBeGreaterThan(-1);
+    expect(openIdx).toBeGreaterThan(clearPwIdx);
+    expect(openIdx).toBeGreaterThan(clearKeyIdx);
+    expect(connectIdx).toBeGreaterThan(openIdx);
   });
 });
 

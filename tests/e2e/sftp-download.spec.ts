@@ -99,7 +99,7 @@ test('选中单个文件夹或文件夹与文件混选时启用下载并打包�
       ];
       panel.handleMessage({ type: 'sftp_list_result', path: '/work', entries, isTruncated: false });
 
-      const downloadBtn = panel.container.querySelector('#sftp-download-btn') as HTMLButtonElement;
+      const downloadBtn = panel.container.querySelector('[data-sftp-download-btn]') as HTMLButtonElement;
       const disabledWhenEmpty = downloadBtn.disabled;
 
       // 1. 仅选中文件夹：工具栏下载按钮可用、右键菜单包含“下载”，点击后发送打包下载
@@ -109,7 +109,7 @@ test('选中单个文件夹或文件夹与文件混选时启用下载并打包�
 
       docsRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 80, clientY: 80 }));
       const contextMenuText =
-        document.querySelector('#sftp-context-menu')?.textContent?.trim() ?? '';
+        document.querySelector('[data-sftp-context-menu]')?.textContent?.trim() ?? '';
       panel.hideContextMenu();
 
       downloadBtn.click();
@@ -123,7 +123,7 @@ test('选中单个文件夹或文件夹与文件混选时启用下载并打包�
         bytes: 512,
       });
       const scanProgressText =
-        panel.container.querySelector('#sftp-progress-text')?.textContent ?? '';
+        panel.container.querySelector('[data-sftp-progress-text]')?.textContent ?? '';
       panel.handleMessage({
         type: 'sftp_download_start',
         filename: 'docs.zip',
@@ -143,7 +143,7 @@ test('选中单个文件夹或文件夹与文件混选时启用下载并打包�
         totalFiles: 2,
       });
       const archiveProgressText =
-        panel.container.querySelector('#sftp-progress-text')?.textContent ?? '';
+        panel.container.querySelector('[data-sftp-progress-text]')?.textContent ?? '';
       panel.handleMessage({
         type: 'sftp_download_done',
         filename: 'docs.zip',
@@ -312,7 +312,7 @@ test('选中指向目录的软链接与普通文件混选时自动解析并走�
     const readmeRow = panel.container.querySelector('.sftp-entry[data-name="README.md"]') as HTMLElement;
     linkRow.click();
     readmeRow.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }));
-    (panel.container.querySelector('#sftp-download-btn') as HTMLButtonElement).click();
+    (panel.container.querySelector('[data-sftp-download-btn]') as HTMLButtonElement).click();
 
     await new Promise((r) => setTimeout(r, 20));
     const archiveMsg = sent.find((m) => m.type === 'sftp_download_archive');

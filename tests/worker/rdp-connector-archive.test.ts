@@ -4,6 +4,7 @@ import { RDP_CLIENT_REVISION, RDP_CONNECTOR_BINDING_FILENAME, rdpConnectorSetupF
 import type { Env } from '../../src/types';
 import { inspectRdpConnectorArchive, personalRdpConnectorArchive } from '../../src/worker/rdp-connector-archive';
 import { handleRdp, type RdpAssets } from '../../src/worker/rdp-routes';
+import { githubSessionCookie } from './github-session-fixture';
 
 const exe = 'cloudssh-rdp-connector-windows-amd64.exe';
 const approvedNames = [exe, 'LICENSES.txt', 'SHA256SUMS'];
@@ -68,7 +69,8 @@ describe('personal Windows setup archive', () => {
     expect(Buffer.from(packed).subarray(0, parsed.locals.length)).toEqual(Buffer.from(parsed.locals));
   });
   it('rejects unexpected, duplicate, deferred local paths, encrypted entries, symlinks and trailing bytes', () => {
-    for (const names of [[exe, 'LICENSES.txt', '../start.exe'], [exe, exe, 'LICENSES.txt'], [...approvedNames, RDP_CONNECTOR_BINDING_FILENAME]])
+    for (const names of [[exe, 'LICENSES.txt', '../start.exe'], [exe, exe, 'LICENSES.txt'],
+      [`\ufeff${exe}`, 'LICENSES.txt', 'SHA256SUMS'], [...approvedNames, RDP_CONNECTOR_BINDING_FILENAME]])
       expect(inspectRdpConnectorArchive(makeArchive(names))).toBeNull();
     for (const change of [
       (b: Buffer) => { b[30] = '.'.charCodeAt(0); },
@@ -82,9 +84,10 @@ describe('personal Windows setup archive', () => {
   });
   it('fails before issuing a grant for a wrong owner, old revision, existing binding or broken ZIP', async () => {
     const id = '12345678-1234-1234-1234-123456789abc', origin = 'https://desk.example';
+    const githubSecret = 'fixture';
     const url = new URL(`/api/rdp/profiles/${id}/connector-setup`, origin);
     const post = (revision: number, auth = true, source = origin) => new Request(url, { method: 'POST',
-      headers: { Origin: source, 'X-CloudSSH-RDP-Client': String(RDP_CLIENT_REVISION), ...(auth ? { Cookie: 'session=42:test' } : {}) },
+      headers: { Origin: source, 'X-CloudSSH-RDP-Client': String(RDP_CLIENT_REVISION), ...(auth ? { Cookie: githubSessionCookie(42, githubSecret) } : {}) },
       body: JSON.stringify({ revision }) });
     let card: { hasLogin: boolean; revision: number; connector: { state: string } } | null = null;
     const db = vi.fn(async (req: Request) => {
@@ -94,7 +97,7 @@ describe('personal Windows setup archive', () => {
       return card ? Response.json(card) : new Response(null, { status: 404 });
     });
     const sign = vi.fn(() => Response.json({ signature: 'a'.repeat(64) }));
-    const env = { GITHUB_CLIENT_ID: 'fixture', GITHUB_CLIENT_SECRET: 'fixture', USER_DB: { idFromName: () => '42', get: () => ({ fetch: db }) },
+    const env = { GITHUB_CLIENT_ID: 'fixture', GITHUB_CLIENT_SECRET: githubSecret, USER_DB: { idFromName: () => '42', get: () => ({ fetch: db }) },
       RDP_AUTHORITY: { idFromName: () => 'authority', get: () => ({ fetch: sign }) } } as unknown as Env;
     const assets: RdpAssets = { page: '', bootstrap: '', socket: '', peer: '', freerdp: '', wasm: new ArrayBuffer(0), license: '', tags: [], connectorPreview: makeArchive() };
     const handle = (request: Request, local = assets) => handleRdp(request, url, env, local);

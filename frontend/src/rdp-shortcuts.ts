@@ -129,7 +129,7 @@ export function createRdpAudioControl(callbacks: {
   let muted = readStoredAudioMuted();
   const element = document.createElement('button');
   element.type = 'button';
-  element.className = 'cyber-button text-primary rdp-tool-btn rdp-audio-btn';
+  element.className = 'rdp-tool-btn rdp-audio-btn';
   const sync = () => {
     element.textContent = t(muted ? 'rdp.audioOff' : 'rdp.audioOn');
     element.setAttribute('aria-pressed', String(!muted));

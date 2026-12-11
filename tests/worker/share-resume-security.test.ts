@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildResumeChallengeMessage } from '../../src/share-resume-schema';
 import { SSHSessionDO } from '../../src/worker/durable-object';
 import { SSHSession } from '../../src/worker/ssh-session';
+import { withUnboundAdmin } from './fixtures/unbound-admin';
+import { githubSessionCookie } from './github-session-fixture';
 
 // 全局 shim 必须幂等安装：并行加载的测试文件（如 session-reattach.test.ts）
 // 使用同模式的 globalThis 替换，无守卫时会产生不可预测的双重包装竞态。
@@ -208,7 +210,8 @@ function resumeRequest(params: Record<string, string> = {}): Request {
 describe('SSHSessionDO Share Resume Device-Binding Security', () => {
   it.each(['signed-share', 'unsigned-share', 'regular', 'access-without-identity', 'signed-in-regular'] as const)
     ('enforces Worker login and authoritative DO share policy: %s', async (scenario) => {
-      const { default: worker } = await import('../../src/worker/index');
+      const { default: app } = await import('../../src/worker/index');
+      const worker = withUnboundAdmin(app);
       const { doInstance } = createDo();
       const device = await makeDeviceKeyPair();
       const { session } = scenario === 'regular' || scenario === 'signed-in-regular'
@@ -219,10 +222,11 @@ describe('SSHSessionDO Share Resume Device-Binding Security', () => {
       headers.set('Origin', 'https://cloudssh.dev');
       // External headers may neither exempt a normal session nor restrict a signed-in one.
       headers.set('x-ssh-share-resume-only', scenario === 'signed-in-regular' ? 'true' : 'false');
-      if (scenario === 'signed-in-regular') headers.set('Cookie', 'session=123:valid-session');
+      if (scenario === 'signed-in-regular') headers.set('Cookie', githubSessionCookie(123));
       const forward = vi.fn((request: Request) => doInstance.fetch(request));
       const env = {
         REQUIRE_AUTH: 'true',
+        ...(scenario === 'signed-in-regular' ? { GITHUB_CLIENT_ID: 'client', GITHUB_CLIENT_SECRET: 'secret' } : {}),
         ...(scenario === 'access-without-identity' ? { CF_ACCESS: 'true' } : {}),
         SSH_SESSION: { idFromName: () => SESSION_ID, get: () => ({ fetch: forward }) },
         USER_DB: { idFromName: () => 'user', get: () => ({
@@ -446,5 +450,19 @@ describe('SSHSessionDO Share Resume Device-Binding Security', () => {
     const parsed = JSON.parse(resumedFrame);
     expect(parsed.resumeToken).not.toBe(TOKEN);
     expect(parsed.sftpAttachUrl).toBe(SFTP_URL);
+  });
+
+  it('allows only one request to win a concurrent resume race on the same detached share session', async () => {
+    const { doInstance, internal } = createDo();
+    const device = await makeDeviceKeyPair();
+    const { session } = createShareSession(Date.now() + 600_000);
+    await detachSession(doInstance, session, { devicePubKey: device.publicKeyB64 });
+
+    const req1 = await signedResumeRequest(device);
+    const req2 = await signedResumeRequest(device);
+    const [res1, res2] = await Promise.all([doInstance.fetch(req1), doInstance.fetch(req2)]);
+
+    expect([res1.status, res2.status].sort((a, b) => a - b)).toEqual([101, 409]);
+    expect(internal.detachedSessions.has(SESSION_ID)).toBe(false);
   });
 });

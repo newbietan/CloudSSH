@@ -15,6 +15,7 @@ import type { AIConfig } from './agent/types';
 import {
   CREDENTIAL_MAX_COUNT,
   CREDENTIAL_NAME_MAX_LENGTH,
+  CREDENTIAL_PRIVATE_KEY_MAX_BYTES,
   type CredentialKind,
   type CredentialServerRef,
   type CredentialSummary,
@@ -58,6 +59,11 @@ const CREDENTIAL_VALIDATION_MESSAGES: Record<CredentialValidationError, string> 
 const LOGIN_LOCKOUT_THRESHOLD = 5;
 const LOGIN_LOCKOUT_BASE_SEC = 60;
 const LOGIN_LOCKOUT_MAX_SEC = 15 * 60;
+const accountSchemaQuery = "SELECT 1 AS present FROM sqlite_schema WHERE type = 'table' AND name = 'users'";
+const provisioningPaths = new Set([
+  ADMIN_BINDING_PATH, '/internal/access-user', '/internal/oauth-user',
+  '/internal/local-admin-user', '/internal/login-throttle',
+]);
 
 interface StoredServerRow {
   id: number;
@@ -82,6 +88,20 @@ interface StoredServerRow {
   cf_access_client_secret: string | null;
   cf_ssh_ca_team: string | null;
 }
+
+const sshConnectionColumns = [
+  'host', 'port', 'username', 'credential', 'auth_method', 'credential_id', 'jump_server_id',
+  'region', 'inferred_hint', 'transport_type', 'cf_tunnel_host', 'cf_access_client_id',
+  'cf_access_client_secret', 'cf_ssh_ca_team',
+] as const satisfies readonly (keyof StoredServerRow)[];
+
+type ServerConnectInput = {
+  user_id: number;
+  ephemeralCredential?: string;
+  routeKey?: string;
+  adminSessionDigest?: string;
+  legacyRsaRetry?: LegacyRsaRetry;
+};
 
 // ====== 行形状帮助类型：与 UserDBDO 内各 SELECT 列一一对应（配合 query<T> 消除逐处 as unknown as） ======
 type UserRow = { id: number; github_id: number; username: string; avatar_url: string };
@@ -128,21 +148,6 @@ type LoginThrottleRow = { fail_count: number; locked_until: number; last_fail_at
 type JumpRow = {
   user_id: number;
   jump_server_id: number | null;
-  cf_ssh_ca_team: string | null;
-};
-type ServerEditRow = {
-  user_id: number;
-  host: string;
-  port: number;
-  auth_method: string;
-  credential_id: number | null;
-  region: string | null;
-  inferred_hint: string | null;
-  jump_server_id: number | null;
-  transport_type: string | null;
-  cf_tunnel_host: string | null;
-  cf_access_client_id: string | null;
-  cf_access_client_secret: string | null;
   cf_ssh_ca_team: string | null;
 };
 type ServerNameRow = { name: string };
@@ -202,7 +207,8 @@ type AIConfigSecretRow = AIBudgetRow & { base_url: string; model: string; api_ke
  * - One-time-token 生成与消费（安全传递凭据）
  */
 export class UserDBDO {
-  private mcpStore: McpStore;
+  private initialized = false;
+  private mcpStore!: McpStore;
   private rdpStore?: RdpStore;
   private alarmSchedule: Promise<void> = Promise.resolve();
   private mcpState: DurableObjectState;
@@ -212,24 +218,17 @@ export class UserDBDO {
   private connectTokens: Map<string, { config: SSHConnectionConfig; expiresAt: number }> =
     new Map();
   private static readonly MAX_CONNECT_TOKENS = 1000;
-  private derivedKeyCache: Map<number, CryptoKey> = new Map();
-  private memoryStore: ServerMemoryStore;
+  private derivedKeyCache = new Map<number, Promise<CryptoKey>>();
+  private memoryStore!: ServerMemoryStore;
   private memoryRun: Promise<void> | null = null;
 
   constructor(state: DurableObjectState, env: Env) {
     this.env = env;
     this.mcpState = state;
     this.db = (state.storage as any).sql;
-    this.initSchema();
-    this.mcpStore = new McpStore(this.db,
-      (value, userId) => this.encryptCredential(value, userId),
-      (value, userId) => this.decryptCredential(value, userId));
-    this.memoryStore = new ServerMemoryStore(this.db,
-      callback => typeof (state.storage as any).transactionSync === 'function'
-        ? (state.storage as any).transactionSync(callback) : callback(),
-      (value, userId) => this.encryptCredential(value, userId),
-      (value, userId) => this.decryptCredential(value, userId),
-      async at => { await this.scheduleMcpAlarm(at); });
+    // An unprovisioned shard can be queried by a failed lookup. A read must not create tables or alarms.
+    if (!this.one(accountSchemaQuery)) return;
+    this.initializeStores();
     // Old pending rows become recoverable after deployment/reconstruction, without a live SSH tab.
     if (typeof state.blockConcurrencyWhile === 'function') {
       state.blockConcurrencyWhile(async () => {
@@ -239,7 +238,22 @@ export class UserDBDO {
     }
   }
 
+  private initializeStores(): void {
+    this.initSchema();
+    this.mcpStore = new McpStore(this.db,
+      (value, userId) => this.encryptCredential(value, userId),
+      (value, userId) => this.decryptCredential(value, userId));
+    this.memoryStore = new ServerMemoryStore(this.db,
+      callback => typeof this.mcpState.storage.transactionSync === 'function'
+        ? this.mcpState.storage.transactionSync(callback) : callback(),
+      (value, userId) => this.encryptCredential(value, userId),
+      (value, userId) => this.decryptCredential(value, userId),
+      async at => { await this.scheduleMcpAlarm(at); });
+    this.initialized = true;
+  }
+
   async alarm(): Promise<void> {
+    if (!this.initialized) return;
     if (!this.memoryRun) this.memoryRun = this.processMemoryTask().finally(() => { this.memoryRun = null; });
     try { await this.memoryRun; }
     finally { await this.scheduleMcpAlarm(); }
@@ -557,6 +571,10 @@ export class UserDBDO {
     try {
       const url = new URL(request.url);
       const path = url.pathname;
+      if (!this.initialized) {
+        if (request.method !== 'POST' || !provisioningPaths.has(path)) return new Response(null, { status: 404 });
+        this.initializeStores();
+      }
 
       if (path.startsWith('/internal/rdp/')) {
         this.rdpStore ??= new RdpStore(
@@ -571,6 +589,7 @@ export class UserDBDO {
             const binding = await readAdminBinding(this.env);
             return binding ? binding.revision === revision && String(binding.githubId) === route : revision === '-';
           },
+          (token, userId) => this.findSessionUser(token)?.id === userId,
         );
         return await this.rdpStore.handle(request);
       }
@@ -588,6 +607,7 @@ export class UserDBDO {
         if (retired && response.ok) {
           this.connectTokens.clear();
           this.derivedKeyCache.clear();
+          this.encryptionSecret = null;
         }
         return response;
       }
@@ -599,10 +619,10 @@ export class UserDBDO {
         return user ? Response.json(user) : new Response(null, { status: 404 });
       }
       if (path === '/internal/oauth-user' && request.method === 'POST') {
-        return this.handleOAuthUser(request);
+        return await this.handleOAuthUser(request);
       }
       if (path === '/internal/access-user' && request.method === 'POST') {
-        return this.handleAccessUser(request);
+        return await this.handleAccessUser(request);
       }
 
       // --- 单管理员密码认证（本地管理员 upsert + 登录节流，仅 Worker 内部链路可达） ---
@@ -613,18 +633,18 @@ export class UserDBDO {
         return this.handleLocalAdminUser();
       }
       if (path === '/internal/login-throttle' && request.method === 'POST') {
-        return this.handleLoginThrottle(request);
+        return await this.handleLoginThrottle(request);
       }
 
       // --- Session 管理 ---
       if (path === '/internal/session/create' && request.method === 'POST') {
-        return this.handleSessionCreate(request);
+        return await this.handleSessionCreate(request);
       }
       if (path === '/internal/session/verify' && request.method === 'POST') {
-        return this.handleSessionVerify(request);
+        return await this.handleSessionVerify(request);
       }
       if (path === '/internal/session/delete' && request.method === 'POST') {
-        return this.handleSessionDelete(request);
+        return await this.handleSessionDelete(request);
       }
 
       if (path === '/internal/mobile/me' && request.method === 'POST') {
@@ -644,10 +664,6 @@ export class UserDBDO {
       }
 
       // --- 服务器 CRUD ---
-      // 列表和保存都会读写 cf_ssh_ca_team；旧库若尚未迁移，先补列再查询。
-      if (path === '/internal/servers' || path.startsWith('/internal/servers/')) {
-        this.ensureCfSshCaTeamColumn();
-      }
       if (path === '/internal/servers' && request.method === 'GET') {
         const userIdStr = url.searchParams.get('user_id');
         if (!userIdStr) return Response.json({ error: 'Missing user_id' }, { status: 400 });
@@ -672,7 +688,7 @@ export class UserDBDO {
       // /internal/servers/:id/connect
       const connectMatch = path.match(/^\/internal\/servers\/(\d+)\/connect$/);
       if (connectMatch && request.method === 'POST') {
-        return await this.handleConnectServer(parseInt(connectMatch[1], 10), request);
+        return await this.handleConnectServer(Number(connectMatch[1]), await request.json<ServerConnectInput>());
       }
 
       // /internal/servers/:id/share-config —— 仅由 SSHShareDO 兑换一次性分享时调用
@@ -689,7 +705,7 @@ export class UserDBDO {
           const userId = Number(url.searchParams.get('user_id'));
           return this.handleListShares(serverId, userId);
         }
-        if (request.method === 'POST') return this.handleCreateShare(serverId, request);
+        if (request.method === 'POST') return await this.handleCreateShare(serverId, request);
       }
 
       const shareMatch = path.match(/^\/internal\/shares\/([^/]+)$/);
@@ -699,23 +715,23 @@ export class UserDBDO {
       }
       const shareStatusMatch = path.match(/^\/internal\/shares\/([^/]+)\/status$/);
       if (shareStatusMatch && request.method === 'PUT') {
-        return this.handleUpdateShareStatus(shareStatusMatch[1], request);
+        return await this.handleUpdateShareStatus(shareStatusMatch[1], request);
       }
       // /internal/shares/:id/audit-purged —— 仅由 SSHShareDO 清理审计后调用
       const sharePurgedMatch = path.match(/^\/internal\/shares\/([^/]+)\/audit-purged$/);
       if (sharePurgedMatch && request.method === 'POST') {
-        return this.handleShareAuditPurged(sharePurgedMatch[1], request);
+        return await this.handleShareAuditPurged(sharePurgedMatch[1], request);
       }
 
       // /internal/servers/:id/os —— 仅由 SSHSession（可信会话）通过 DO stub 调用
       const osMatch = path.match(/^\/internal\/servers\/(\d+)\/os$/);
       if (osMatch && request.method === 'PUT') {
-        return this.handleUpdateServerOS(parseInt(osMatch[1], 10), request);
+        return await this.handleUpdateServerOS(parseInt(osMatch[1], 10), request);
       }
 
       const agentMemoryMatch = path.match(/^\/internal\/servers\/(\d+)\/agent-memory$/);
       if (agentMemoryMatch && request.method === 'POST') {
-        return this.memoryStore.handle(Number(agentMemoryMatch[1]), 'task', request);
+        return await this.memoryStore.handle(Number(agentMemoryMatch[1]), 'task', request);
       }
 
       // /internal/servers/:id/memory
@@ -724,7 +740,7 @@ export class UserDBDO {
         const serverId = parseInt(memoryMatch[1], 10);
         const userIdStr = url.searchParams.get('user_id');
         if (!userIdStr) return Response.json({ error: 'Missing user_id' }, { status: 400 });
-        return this.memoryStore.handle(serverId, 'memory', request);
+        return await this.memoryStore.handle(serverId, 'memory', request);
       }
 
       // /internal/servers/:id/work-logs/:logId
@@ -734,21 +750,21 @@ export class UserDBDO {
         const logId = parseInt(singleWorkLogMatch[2], 10);
         const userIdStr = url.searchParams.get('user_id');
         if (!userIdStr) return Response.json({ error: 'Missing user_id' }, { status: 400 });
-        return this.memoryStore.handle(serverId, 'work-log', request, logId);
+        return await this.memoryStore.handle(serverId, 'work-log', request, logId);
       }
 
       // /internal/servers/:id/work-logs
       const workLogsMatch = path.match(/^\/internal\/servers\/(\d+)\/work-logs$/);
       if (workLogsMatch && request.method === 'POST') {
         const serverId = parseInt(workLogsMatch[1], 10);
-        return this.memoryStore.handle(serverId, 'work-log', request);
+        return await this.memoryStore.handle(serverId, 'work-log', request);
       }
 
       // /internal/servers/:id/knowledge/batch
       const batchKnowledgeMatch = path.match(/^\/internal\/servers\/(\d+)\/knowledge\/batch$/);
       if (batchKnowledgeMatch && request.method === 'DELETE') {
         const serverId = parseInt(batchKnowledgeMatch[1], 10);
-        return this.memoryStore.handle(serverId, 'knowledge-batch', request);
+        return await this.memoryStore.handle(serverId, 'knowledge-batch', request);
       }
 
       // /internal/servers/:id/knowledge/:kId
@@ -758,14 +774,14 @@ export class UserDBDO {
         const kId = parseInt(singleKnowledgeMatch[2], 10);
         const userIdStr = url.searchParams.get('user_id');
         if (!userIdStr) return Response.json({ error: 'Missing user_id' }, { status: 400 });
-        return this.memoryStore.handle(serverId, 'knowledge', request, kId);
+        return await this.memoryStore.handle(serverId, 'knowledge', request, kId);
       }
 
       // /internal/servers/:id/knowledge
       const knowledgeMatch = path.match(/^\/internal\/servers\/(\d+)\/knowledge$/);
       if (knowledgeMatch && request.method === 'POST') {
         const serverId = parseInt(knowledgeMatch[1], 10);
-        return this.memoryStore.handle(serverId, 'knowledge', request);
+        return await this.memoryStore.handle(serverId, 'knowledge', request);
       }
 
       // --- 用户自定义主题 ---
@@ -777,7 +793,7 @@ export class UserDBDO {
         return this.handleGetTheme(userId);
       }
       if (path === '/internal/theme' && request.method === 'PUT') {
-        return this.handlePutTheme(request);
+        return await this.handlePutTheme(request);
       }
       if (path === '/internal/theme' && request.method === 'DELETE') {
         const userIdStr = url.searchParams.get('user_id');
@@ -796,7 +812,7 @@ export class UserDBDO {
         return this.handleGetMobileShortcuts(userId);
       }
       if (path === '/internal/mobile-shortcuts' && request.method === 'PUT') {
-        return this.handlePutMobileShortcuts(request);
+        return await this.handlePutMobileShortcuts(request);
       }
       if (path === '/internal/mobile-shortcuts' && request.method === 'DELETE') {
         const userIdStr = url.searchParams.get('user_id');
@@ -807,7 +823,7 @@ export class UserDBDO {
       }
       // --- One-time-token 消费 ---
       if (path === '/internal/connect-token/consume' && request.method === 'POST') {
-        return this.handleConsumeToken(request);
+        return await this.handleConsumeToken(request);
       }
 
       // --- known_hosts 管理 ---
@@ -823,10 +839,10 @@ export class UserDBDO {
         );
       }
       if (path === '/internal/known-hosts' && (request.method === 'POST' || request.method === 'PUT')) {
-        return this.handleUpsertKnownHost(request);
+        return await this.handleUpsertKnownHost(request);
       }
       if (path === '/internal/known-hosts' && request.method === 'DELETE') {
-        return this.handleDeleteKnownHost(request);
+        return await this.handleDeleteKnownHost(request);
       }
 
       // --- 凭据库管理 ---
@@ -856,13 +872,13 @@ export class UserDBDO {
         return this.handleGetSnippets(userId);
       }
       if (path === '/internal/snippets' && request.method === 'POST') {
-        return this.handleCreateSnippet(request);
+        return await this.handleCreateSnippet(request);
       }
       const snippetMatch = path.match(/^\/internal\/snippets\/(\d+)$/);
       if (snippetMatch) {
         const snippetId = parseInt(snippetMatch[1], 10);
-        if (request.method === 'PUT') return this.handleUpdateSnippet(snippetId, request);
-        if (request.method === 'DELETE') return this.handleDeleteSnippet(snippetId, request);
+        if (request.method === 'PUT') return await this.handleUpdateSnippet(snippetId, request);
+        if (request.method === 'DELETE') return await this.handleDeleteSnippet(snippetId, request);
       }
 
       // --- AI 配置管理 ---
@@ -874,14 +890,14 @@ export class UserDBDO {
         return this.handleGetAIConfig(userId);
       }
       if (path === '/internal/ai-config' && request.method === 'PUT') {
-        return this.handlePutAIConfig(request);
+        return await this.handlePutAIConfig(request);
       }
       if (path === '/internal/ai-config/decrypt' && request.method === 'GET') {
         const userIdStr = url.searchParams.get('user_id');
         if (!userIdStr) return Response.json({ error: 'Missing user_id' }, { status: 400 });
         const userId = parseInt(userIdStr, 10);
         if (isNaN(userId)) return Response.json({ error: 'Invalid user_id' }, { status: 400 });
-        return this.handleGetAIConfigDecrypted(userId);
+        return await this.handleGetAIConfigDecrypted(userId);
       }
 
       return Response.json({ error: 'Not Found' }, { status: 404 });
@@ -1157,7 +1173,7 @@ export class UserDBDO {
 
     // 清理该用户的过期 session
     this.db.exec(
-      "DELETE FROM sessions WHERE user_id = ? AND expires_at < datetime('now')",
+      "DELETE FROM sessions WHERE user_id = ? AND julianday(expires_at) <= julianday('now')",
       user_id
     );
 
@@ -1166,19 +1182,17 @@ export class UserDBDO {
 
   private async handleSessionVerify(request: Request): Promise<Response> {
     const { token } = await request.json<{ token: string }>();
+    const user = this.findSessionUser(token);
+    return user ? Response.json(user) : Response.json({ error: 'Invalid or expired session' }, { status: 401 });
+  }
 
-    const rows = this.query<UserRow>(
+  private findSessionUser(token: string): UserRow | null {
+    return this.one<UserRow>(
       `SELECT u.id, u.github_id, u.username, u.avatar_url
        FROM sessions s JOIN users u ON s.user_id = u.id
-       WHERE s.token = ? AND s.expires_at > datetime('now')`,
+       WHERE s.token = ? AND julianday(s.expires_at) > julianday('now')`,
       token
     );
-
-    if (rows.length === 0) {
-      return Response.json({ error: 'Invalid or expired session' }, { status: 401 });
-    }
-
-    return Response.json(rows[0]);
   }
 
   private async handleSessionDelete(request: Request): Promise<Response> {
@@ -1208,7 +1222,6 @@ export class UserDBDO {
       FROM servers s LEFT JOIN credentials c ON c.id = s.credential_id AND c.user_id = s.user_id`;
 
   private async handleMobileServers(request: Request): Promise<Response> {
-    this.ensureCfSshCaTeamColumn();
     const body = await request.json<{
       userId: number; after?: number; afterTime?: number; order?: 'name' | 'recent' | null;
       query?: string | null; origin?: string; grant?: MobileGrant;
@@ -1274,7 +1287,6 @@ export class UserDBDO {
   }
 
   private async handleMobileServerConnected(request: Request): Promise<Response> {
-    this.ensureCfSshCaTeamColumn();
     const { userId, serverId, revision } = await request.json<{ userId: number; serverId: number; revision: string }>();
     const load = () => this.one<MobileSSHRow>(`${this.mobileSSHSelect} AND s.id=?`, userId, serverId);
     const row = load();
@@ -1348,26 +1360,6 @@ export class UserDBDO {
     return null;
   }
 
-  private ensureCfSshCaTeamColumn(): void {
-    const cols = this.db.exec('PRAGMA table_info(servers)').toArray() as Array<{ name?: string }>;
-    if (!cols.some((column) => column?.name === 'cf_ssh_ca_team')) {
-      try {
-        this.db.exec('ALTER TABLE servers ADD COLUMN cf_ssh_ca_team TEXT DEFAULT NULL');
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (!/duplicate column name/i.test(msg)) throw e;
-      }
-    }
-    if (!cols.some((column) => column?.name === 'credential_id')) {
-      try {
-        this.db.exec('ALTER TABLE servers ADD COLUMN credential_id INTEGER DEFAULT NULL');
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (!/duplicate column name/i.test(msg)) throw e;
-      }
-    }
-  }
-
   private validateCredentialReference(
     userId: number,
     credentialId: number | null,
@@ -1407,7 +1399,6 @@ export class UserDBDO {
   }
 
   private async insertServer(request: Request): Promise<Response> {
-    this.ensureCfSshCaTeamColumn();
     const body = await request.json<{
       user_id: number;
       name: string;
@@ -1426,6 +1417,10 @@ export class UserDBDO {
       cf_access_client_secret?: string;
       cf_ssh_ca_team?: string | null;
     }>();
+
+    if (typeof body.credential === 'string' && new TextEncoder().encode(body.credential).length > CREDENTIAL_PRIVATE_KEY_MAX_BYTES) {
+      return Response.json({ error: '认证凭据内容超出大小限制' }, { status: 400 });
+    }
 
     let cleanCfSshCaTeam: string | null = null;
     if (typeof body.cf_ssh_ca_team === 'string' && body.cf_ssh_ca_team.trim().length > 0) {
@@ -1614,9 +1609,13 @@ export class UserDBDO {
       cf_ssh_ca_team?: string | null;
     }>();
 
+    if (typeof body.credential === 'string' && new TextEncoder().encode(body.credential).length > CREDENTIAL_PRIVATE_KEY_MAX_BYTES) {
+      return Response.json({ error: '认证凭据内容超出大小限制' }, { status: 400 });
+    }
+
     // 验证服务器属于该用户
-    const existing = this.query<ServerEditRow>(
-      'SELECT user_id, host, port, auth_method, credential_id, region, inferred_hint, jump_server_id, transport_type, cf_tunnel_host, cf_access_client_id, cf_access_client_secret, cf_ssh_ca_team FROM servers WHERE id = ?',
+    const existing = this.query<StoredServerRow>(
+      `SELECT user_id, ${sshConnectionColumns.join(', ')} FROM servers WHERE id = ?`,
       serverId
     );
     if (existing.length === 0) return Response.json({ error: 'Server not found' }, { status: 404 });
@@ -1846,7 +1845,7 @@ export class UserDBDO {
     }
 
     if (nextTransportType === 'cf_tunnel') {
-      if (body.cf_tunnel_host !== undefined || (body.host !== undefined && body.cf_tunnel_host === undefined)) {
+      if (body.cf_tunnel_host !== undefined || body.host !== undefined || current.transport_type !== 'cf_tunnel') {
         const rawTunnelHost = (body.cf_tunnel_host ?? body.host ?? current.cf_tunnel_host ?? current.host ?? '').trim();
         const cleanTunnelHost = rawTunnelHost
           .replace(/^(https?|wss?):\/\//i, '')
@@ -1911,6 +1910,7 @@ export class UserDBDO {
       values.push(cleanTeam);
     }
 
+    let pool: ReturnType<McpStore['executionPool']> = null;
     if (updates.length > 0) {
       // Credential encryption and region inference may yield; validate again
       // immediately before the write so concurrent updates cannot create a cycle or dangling ref.
@@ -1926,13 +1926,21 @@ export class UserDBDO {
         if (currentCredError) return Response.json({ error: currentCredError }, { status: 400 });
       }
       updates.push("updated_at = datetime('now')");
-      values.push(serverId);
+      values.push(serverId, body.user_id);
       // SET 片段仅来自本函数硬编码白名单（列名 + '?' 或固定字面量），动态值全部经 values 参数绑定
-      this.db.exec(`UPDATE servers SET ${updates.join(', ')} WHERE id = ?`, ...values);
+      const updated = this.one<StoredServerRow>(
+        `UPDATE servers SET ${updates.join(', ')} WHERE id = ? AND user_id = ? RETURNING ${sshConnectionColumns.join(', ')}`,
+        ...values
+      );
+      if (!updated) return Response.json({ error: 'Server not found' }, { status: 404 });
+      if (sshConnectionColumns.some((column) => updated[column] !== current[column])) {
+        this.discardServerTickets(body.user_id, new Set([serverId]));
+        pool = this.mcpStore.executionPool(body.user_id);
+      }
     }
 
     const row = this.query<ServerRow>(`${this.serverSelect} WHERE s.id = ?`, serverId);
-
+    if (pool) await this.invalidateMcpPool(pool, serverId);
     return Response.json(formatServerResponse(row[0]));
   }
 
@@ -1982,12 +1990,7 @@ export class UserDBDO {
       this.mcpStore.pruneMissingServers(ownerUserId);
       return this.mcpStore.executionPool(ownerUserId);
     });
-    for (const [token, { config }] of this.connectTokens) {
-      if (config.userId === String(ownerUserId) &&
-          (config.serverId === serverId || config.jumpHosts?.some((hop) => hop.serverId === serverId))) {
-        this.connectTokens.delete(token);
-      }
-    }
+    this.discardServerTickets(ownerUserId, new Set([serverId]));
     if (pool) await this.invalidateMcpPool(pool, serverId);
     return Response.json({ success: true });
   }
@@ -2330,23 +2333,7 @@ export class UserDBDO {
       return Response.json({ error: 'Share is no longer active' }, { status: 409 });
     }
 
-    const tokenResponse = await this.handleConnectServer(
-      serverId,
-      new Request('http://internal', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: body.user_id }),
-      })
-    );
-    if (!tokenResponse.ok) return tokenResponse;
-    const { token } = await tokenResponse.json<{ token: string }>();
-    const configResponse = await this.handleConsumeToken(
-      new Request('http://internal', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token }),
-      })
-    );
+    const configResponse = await this.handleConnectServer(serverId, { user_id: body.user_id }, 'share');
     if (!configResponse.ok) return configResponse;
     const config = await configResponse.json<SSHConnectionConfig>();
     if (
@@ -2500,15 +2487,7 @@ export class UserDBDO {
 
   // ==================== One-time-token 连接 ====================
 
-  private async handleConnectServer(serverId: number, request: Request, configOnly = false): Promise<Response> {
-    const body = await request.json<{
-      user_id: number;
-      ephemeralCredential?: string;
-      routeKey?: string;
-      adminSessionDigest?: string;
-      legacyRsaRetry?: LegacyRsaRetry;
-    }>();
-
+  private async handleConnectServer(serverId: number, body: ServerConnectInput, purpose: 'terminal' | 'share' | 'mcp' = 'terminal'): Promise<Response> {
     // Resolve the saved relation into one bounded, immutable outer-to-target chain.
     const reversed: StoredServerRow[] = [];
     const seen = new Set<number>();
@@ -2548,7 +2527,7 @@ export class UserDBDO {
 
     const chain = reversed.reverse();
     const target = chain[chain.length - 1];
-    if (configOnly && chain.some(server => server.cf_ssh_ca_team)) {
+    if (purpose === 'mcp' && chain.some(server => server.cf_ssh_ca_team)) {
       return Response.json({ error: 'interactive_auth_required' }, { status: 409 });
     }
     const pathSegments: string[] = [];
@@ -2672,15 +2651,15 @@ export class UserDBDO {
     // Decryption and Access routing yielded above. A deletion or credential rotation during either
     // must not issue stale credentials/a browser ticket after invalidation already ran.
     for (const node of chain) {
-      const liveServer = this.one<{ user_id: number; credential_id: number | null }>(
-        'SELECT user_id, credential_id FROM servers WHERE id = ?',
+      const liveServer = this.one<StoredServerRow>(
+        `SELECT user_id, ${sshConnectionColumns.join(', ')} FROM servers WHERE id = ?`,
         node.id
       );
       if (liveServer?.user_id !== body.user_id) {
         return Response.json({ error: 'Server not found' }, { status: 404 });
       }
-      if ((liveServer.credential_id ?? null) !== (node.credential_id ?? null)) {
-        return Response.json({ error: '凭据已更新，请重新连接' }, { status: 409 });
+      if (sshConnectionColumns.some((column) => (liveServer[column] ?? null) !== (node[column] ?? null))) {
+        return Response.json({ error: '连接配置已更新，请重新连接' }, { status: 409 });
       }
       if (node.credential_id !== null) {
         const liveCred = this.one<{ updated_version: number }>(
@@ -2699,8 +2678,8 @@ export class UserDBDO {
       node.expectedFingerprint = pin?.fingerprint;
       node.expectedHostKeyType = normalizeHostKeyType(pin?.key_type);
     }
-    if (configOnly) {
-      if (nodes.some(node => !node.expectedFingerprint)) {
+    if (purpose !== 'terminal') {
+      if (purpose === 'mcp' && nodes.some(node => !node.expectedFingerprint)) {
         return Response.json({ error: 'host_verification_required' }, { status: 409 });
       }
       return Response.json(config);
@@ -2785,7 +2764,6 @@ export class UserDBDO {
     }
     if (body.action === 'verify' || body.action === 'authorize') return Response.json(principal);
     if (body.action === 'servers') {
-      this.ensureCfSshCaTeamColumn();
       // Read current grants and live, same-owner servers together; never list a grant snapshot.
       const rows = this.query<Pick<ServerRow, 'id' | 'name' | 'tags' | 'os' | 'cf_ssh_ca_team'>>(
         `SELECT s.id, s.name, s.tags, s.os, s.cf_ssh_ca_team FROM mcp_configs c
@@ -2798,9 +2776,7 @@ export class UserDBDO {
         ({ id, name, tags: parseStoredServerTags(tags), os, unattended: !cf_ssh_ca_team })));
     }
     if (body.action === 'config' && principal.serverIds.includes(body.serverId)) {
-      this.ensureCfSshCaTeamColumn();
-      return this.handleConnectServer(body.serverId, new Request('http://internal/config', { method: 'POST',
-        body: JSON.stringify({ user_id: principal.userId, routeKey: principal.routeKey }) }), true);
+      return this.handleConnectServer(body.serverId, { user_id: principal.userId, routeKey: principal.routeKey }, 'mcp');
     }
     return Response.json({ error: 'forbidden' }, { status: 403 });
   }
@@ -2819,6 +2795,16 @@ export class UserDBDO {
     }
 
     return Response.json(entry.config);
+  }
+
+  private discardServerTickets(userId: number, serverIds: ReadonlySet<number>): void {
+    for (const [token, { config }] of this.connectTokens) {
+      if (config.userId === String(userId) &&
+          ((config.serverId !== undefined && serverIds.has(config.serverId)) ||
+            config.jumpHosts?.some((hop) => serverIds.has(hop.serverId)))) {
+        this.connectTokens.delete(token);
+      }
+    }
   }
 
   private cleanExpiredTokens(): void {
@@ -2851,7 +2837,11 @@ export class UserDBDO {
     combined.set(iv, 0);
     combined.set(ciphertext, iv.length);
 
-    return btoa(String.fromCharCode(...combined));
+    let binary = '';
+    for (let offset = 0; offset < combined.length; offset += 0x8000) {
+      binary += String.fromCharCode(...combined.subarray(offset, offset + 0x8000));
+    }
+    return btoa(binary);
   }
 
   private async decryptCredential(stored: string, userId: number): Promise<string> {
@@ -2902,7 +2892,7 @@ export class UserDBDO {
     }
 
     const salt = new TextEncoder().encode(`cloudssh:userdb:${userId}`);
-    const keyMaterial = await crypto.subtle.importKey(
+    const keyMaterial = crypto.subtle.importKey(
       'raw',
       new TextEncoder().encode(this.encryptionSecret),
       'PBKDF2',
@@ -2910,16 +2900,17 @@ export class UserDBDO {
       ['deriveKey']
     );
 
-    const derived = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
-      keyMaterial,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['encrypt', 'decrypt']
-    );
-
-    this.derivedKeyCache.set(userId, derived);
-    return derived;
+    const derivation = keyMaterial.then((material) => crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, material,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+    ));
+    this.derivedKeyCache.set(userId, derivation);
+    try {
+      return await derivation;
+    } catch (error) {
+      if (this.derivedKeyCache.get(userId) === derivation) this.derivedKeyCache.delete(userId);
+      throw error;
+    }
   }
 
   // ==================== known_hosts 管理 ====================
@@ -3256,16 +3247,7 @@ export class UserDBDO {
     if (!committed) return Response.json({ error: 'Credential not found' }, { status: 404 });
 
     if (secretRotated && committed.refs.length > 0) {
-      const affectedIds = new Set(committed.refs.map((ref) => ref.id));
-      for (const [token, { config }] of this.connectTokens) {
-        if (
-          config.userId === String(body.user_id) &&
-          ((config.serverId !== undefined && affectedIds.has(config.serverId)) ||
-            config.jumpHosts?.some((hop) => affectedIds.has(hop.serverId)))
-        ) {
-          this.connectTokens.delete(token);
-        }
-      }
+      this.discardServerTickets(body.user_id, new Set(committed.refs.map((ref) => ref.id)));
       if (committed.pool) {
         if (committed.refs.length <= 2) {
           await Promise.all(

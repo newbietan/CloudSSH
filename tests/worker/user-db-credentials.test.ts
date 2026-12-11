@@ -6,6 +6,8 @@ import type { Env, SSHConnectionConfig } from '../../src/types';
 import { UserDBDO } from '../../src/worker/user-db';
 import app from '../../src/worker/index';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
+import { githubSessionCookie } from './github-session-fixture';
+import { provisionFixtureUser } from './fixtures/provision-user-db';
 
 vi.mock('../../src/worker/ip-geo', () => ({
   inferLocationHint: vi.fn().mockResolvedValue({ hint: 'apac', debug: [] }),
@@ -16,7 +18,7 @@ const FIXTURES_DIR = join(__dirname, '..', 'ssh', 'fixtures');
 const ED25519_KEY = readFileSync(join(FIXTURES_DIR, 'id_ed25519'), 'utf8').trim();
 const RSA_KEY = readFileSync(join(FIXTURES_DIR, 'id_rsa_2048'), 'utf8').trim();
 
-function createFixture(env: Partial<Env> = {}) {
+function openDatabase(env: Partial<Env> = {}) {
   const database = new DatabaseSync(':memory:');
   const sql = {
     exec(query: string, ...params: any[]) {
@@ -58,10 +60,6 @@ function createFixture(env: Partial<Env> = {}) {
     { storage, waitUntil } as unknown as DurableObjectState,
     { DEBUG_MODE: 'false', ...env } as Env
   );
-  database.exec(`
-    INSERT INTO users(id, github_id, username) VALUES (7, 42, 'owner'), (8, 43, 'other');
-  `);
-
   const req = (path: string, method = 'GET', body?: unknown) =>
     object.fetch(
       new Request(`http://internal${path}`, {
@@ -74,9 +72,43 @@ function createFixture(env: Partial<Env> = {}) {
   return { database, object, req, background };
 }
 
+async function createFixture(env: Partial<Env> = {}) {
+  const fixture = openDatabase(env);
+  await provisionFixtureUser(fixture.object, 42, 'owner');
+  fixture.database.exec(`
+    UPDATE users SET id = 7 WHERE github_id = 42;
+    INSERT INTO users(id, github_id, username) VALUES (8, 43, 'other');
+  `);
+  return fixture;
+}
+
+it('leaves a new UserDB shard empty until account provisioning', async () => {
+  const { database, object, req } = openDatabase();
+  const userTable = database.prepare("SELECT name FROM sqlite_schema WHERE name = 'users'");
+  try {
+    expect(database.prepare('SELECT name FROM sqlite_schema').all()).toEqual([]);
+    expect((await req('/internal/session/verify', 'POST', { token: 'expired-fixture' })).status).toBe(404);
+    expect((await req('/internal/connect-token/consume', 'POST', { token: 'unused-fixture' })).status).toBe(404);
+    expect((await req('/internal/mcp', 'POST', { action: 'authorize' })).status).toBe(404);
+    await object.alarm();
+    expect(database.prepare('SELECT name FROM sqlite_schema').all()).toEqual([]);
+
+    const userId = await provisionFixtureUser(object, 42, 'owner');
+    expect(userTable.get()).toMatchObject({ name: 'users' });
+    const response = await req('/internal/session/create', 'POST', { user_id: userId });
+    expect(response.status).toBe(200);
+    const { token } = await response.json<{ token: string }>();
+    const verified = await req('/internal/session/verify', 'POST', { token });
+    expect(verified.status).toBe(200);
+    await expect(verified.json()).resolves.toMatchObject({ id: userId, github_id: 42 });
+  } finally {
+    database.close();
+  }
+});
+
 describe('UserDBDO SSH Credential Library', () => {
   it('creates, lists, renames, rotates, and protects credentials from deletion while referenced', async () => {
-    const { database, req } = createFixture();
+    const { database, req } = await createFixture();
 
     // Rejects invalid key on create
     const badKey = await req('/internal/credentials', 'POST', {
@@ -208,7 +240,7 @@ describe('UserDBDO SSH Credential Library', () => {
 
   it('clears old inline secret when switching to a library credential and resolves jump/share/MCP/rotation', async () => {
     const invalidateMcp = vi.fn(async () => new Response(JSON.stringify({ success: true })));
-    const { database, object, req } = createFixture({
+    const { database, object, req } = await createFixture({
       MCP_EXECUTION: {
         idFromName: (name: string) => name,
         get: () => ({ fetch: invalidateMcp }),
@@ -356,7 +388,7 @@ describe('UserDBDO SSH Credential Library', () => {
   });
 
   it('supports native mobile SSH availability and invalidates revision on password rotation', async () => {
-    const { database, req } = createFixture();
+    const { database, req } = await createFixture();
 
     const credRes = await req('/internal/credentials', 'POST', {
       user_id: 7,
@@ -402,7 +434,7 @@ describe('UserDBDO SSH Credential Library', () => {
   });
 
   it('cleans up credentials table when retiring standalone administrator shard', async () => {
-    const { database, object, req } = createFixture();
+    const { database, object, req } = await createFixture();
     database.exec(`DELETE FROM users; INSERT INTO users(id, github_id, username) VALUES (1, -1, 'admin');`);
     const credRes = await req('/internal/credentials', 'POST', {
       user_id: 1,
@@ -420,10 +452,7 @@ describe('UserDBDO SSH Credential Library', () => {
 
 describe('Worker /api/credentials routing & security', () => {
   it('enforces authentication and same-origin CSRF checks on /api/credentials', async () => {
-    const { database, object } = createFixture();
-    database.exec(
-      `INSERT INTO sessions(token, user_id, expires_at) VALUES ('42:validtoken', 7, datetime('now', '+1 day'))`
-    );
+    const { database, object } = await createFixture();
     const env = {
       GITHUB_CLIENT_ID: 'cid',
       GITHUB_CLIENT_SECRET: 'csec',
@@ -432,6 +461,10 @@ describe('Worker /api/credentials routing & security', () => {
         get: () => object,
       },
     } as unknown as Env;
+    const cookie = githubSessionCookie(42, env.GITHUB_CLIENT_SECRET);
+    database.prepare(
+      "INSERT INTO sessions(token, user_id, expires_at) VALUES (?, 7, datetime('now', '+1 day'))"
+    ).run(cookie.slice('session='.length));
 
     const unauth = await worker.fetch(new Request('https://ssh.example.com/api/credentials'), env);
     expect(unauth.status).toBe(401);
@@ -440,7 +473,7 @@ describe('Worker /api/credentials routing & security', () => {
       new Request('https://ssh.example.com/api/credentials', {
         method: 'POST',
         headers: {
-          Cookie: 'session=42:validtoken',
+          Cookie: cookie,
           Origin: 'https://evil.example.com',
           'Content-Type': 'application/json',
         },
@@ -454,7 +487,7 @@ describe('Worker /api/credentials routing & security', () => {
       new Request('https://ssh.example.com/api/credentials', {
         method: 'POST',
         headers: {
-          Cookie: 'session=42:validtoken',
+          Cookie: cookie,
           Origin: 'https://ssh.example.com',
           'Content-Type': 'application/json',
         },
@@ -468,12 +501,34 @@ describe('Worker /api/credentials routing & security', () => {
 
     const getRes = await worker.fetch(
       new Request('https://ssh.example.com/api/credentials', {
-        headers: { Cookie: 'session=42:validtoken' },
+        headers: { Cookie: cookie },
       }),
       env
     );
     expect(getRes.status).toBe(200);
     const items = (await getRes.json()) as Array<{ id: number }>;
     expect(items.map((item) => item.id)).toEqual([created.id]);
+  });
+
+  it('uses SQLite julianday for same-day ISO expires_at and round-trips >128 KiB credentials', async () => {
+    const { database, object, req } = await createFixture({ GITHUB_CLIENT_SECRET: 'csec' });
+    try {
+      const sameDayExpired = new Date(Date.now() - 60_000).toISOString();
+      const sameDayValid = new Date(Date.now() + 3_600_000).toISOString();
+      database.prepare('INSERT INTO sessions(token, user_id, expires_at) VALUES (?, 7, ?)').run('tok-expired', sameDayExpired);
+      database.prepare('INSERT INTO sessions(token, user_id, expires_at) VALUES (?, 7, ?)').run('tok-valid', sameDayValid);
+
+      const expiredRes = await req('/internal/session/verify', 'POST', { token: 'tok-expired' });
+      expect(expiredRes.status).toBe(401);
+      const validRes = await req('/internal/session/verify', 'POST', { token: 'tok-valid' });
+      expect(validRes.status).toBe(200);
+
+      const largeSecret = 'K'.repeat(200 * 1024);
+      const encrypted = await (object as any).encryptCredential(largeSecret, 7);
+      const decrypted = await (object as any).decryptCredential(encrypted, 7);
+      expect(decrypted).toBe(largeSecret);
+    } finally {
+      database.close();
+    }
   });
 });

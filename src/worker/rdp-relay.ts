@@ -14,6 +14,8 @@ interface SessionHooks {
 
 const CERT_WAIT_MS = 90_000;
 const CERT_HOLD_GRACE_MS = 5_000;
+const IN_ACK_COALESCE_BYTES = 4 * RDP_FRAME;
+const IN_ACK_COALESCE_MS = 12;
 
 type UpstreamEnd = 'upstream_closed' | 'upstream_read_failed' | 'upstream_write_failed';
 
@@ -43,6 +45,7 @@ export function startRdpRelay(hooks: SessionHooks): Response {
   let renewing = false;
   let inSent = 0;
   let inAck = 0;
+  let inAckSent = 0;
   let outSent = 0;
   let outAck = 0;
   let controls = 0;
@@ -53,6 +56,7 @@ export function startRdpRelay(hooks: SessionHooks): Response {
   let creditWake: (() => void) | undefined;
   let writes = Promise.resolve();
   let bindingReturn: BindingReturn | undefined;
+  let inAckTimer: ReturnType<typeof setTimeout> | undefined;
   let certTimer: ReturnType<typeof setTimeout> | undefined;
   let phaseTimer = setTimeout(() => finish(1008, 'ticket_timeout'), 5000);
   // Two internal requests per 15 s renewal stay below the Workers Free 1,000-request
@@ -90,6 +94,18 @@ export function startRdpRelay(hooks: SessionHooks): Response {
     try { control({ type: 'binding_return', bytes: watch.end, state, seconds }); } catch { /* best effort */ }
     if (++watch.samples >= 4) bindingReturn = undefined;
   }
+  function clearInAckTimer() {
+    if (inAckTimer !== undefined) {
+      clearTimeout(inAckTimer);
+      inAckTimer = undefined;
+    }
+  }
+  function flushInAck() {
+    clearInAckTimer();
+    if (stage !== 'ready' || upstreamClosed || inAck <= inAckSent) return;
+    inAckSent = inAck;
+    control({ type: 'ack', bytes: inAckSent });
+  }
   function clearCertTimer() {
     if (certTimer !== undefined) {
       clearTimeout(certTimer);
@@ -106,6 +122,7 @@ export function startRdpRelay(hooks: SessionHooks): Response {
     bindingReturn = undefined;
     clearTimeout(life);
     clearTimeout(phaseTimer);
+    clearInAckTimer();
     clearCertTimer();
     clearInterval(monitor);
     abort.abort();
@@ -127,6 +144,7 @@ export function startRdpRelay(hooks: SessionHooks): Response {
       return finish(code, reason);
     }
     upstreamClosed = true;
+    clearInAckTimer();
     bindingReturn = undefined;
     const closed = transport;
     transport = undefined; // A write aborted by close must not tear down the held lease.
@@ -204,6 +222,7 @@ export function startRdpRelay(hooks: SessionHooks): Response {
           if (bindingReturn && !bindingReturn.watch && certificate !== 'waiting' &&
               Number.isSafeInteger(msg.bytes) && msg.bytes > 0 && msg.bytes === inSent) {
             bindingReturn.watch = { end: inSent, at: Date.now(), samples: 0 };
+            if (inAck > inAckSent) flushInAck();
           }
           return;
         }
@@ -269,7 +288,11 @@ export function startRdpRelay(hooks: SessionHooks): Response {
         if (stage !== 'ready' || transport !== active) return;
         inAck += data.byteLength;
         lastInputProgress = Date.now();
-        control({ type: 'ack', bytes: inAck });
+        if (inAck - inAckSent >= IN_ACK_COALESCE_BYTES || bindingReturn?.watch) {
+          flushInAck();
+        } else if (inAckTimer === undefined) {
+          inAckTimer = setTimeout(flushInAck, IN_ACK_COALESCE_MS);
+        }
       }).catch(() => finish(1011, 'session_ended'));
     } catch { finish(1008, 'invalid_frame'); }
   });

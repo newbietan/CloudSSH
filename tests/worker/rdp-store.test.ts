@@ -13,7 +13,8 @@ const endpoint = { name: 'Workstation', route: 'direct', host: '93.184.215.14' }
 const target = { ...endpoint, login: { username: 'Administrator', domain: '', password: 'test only' } };
 const bind = '2'.repeat(64);
 
-function fixture(database = new DatabaseSync(':memory:'), state?: DurableObjectState) {
+function fixture(database = new DatabaseSync(':memory:'), state?: DurableObjectState,
+  auth?: { binding: (route: string, revision: string) => Promise<boolean>; session: (token: string, userId: number) => boolean }) {
   const db = { exec(query: string, ...params: (string | number | null)[]) {
     const stmt = database.prepare(query);
     if (/^(SELECT|PRAGMA)/i.test(query)) {
@@ -26,7 +27,7 @@ function fixture(database = new DatabaseSync(':memory:'), state?: DurableObjectS
     database.exec('BEGIN');
     try { const value = callback(); database.exec('COMMIT'); return value; }
     catch (error) { database.exec('ROLLBACK'); throw error; }
-  }, async value => Buffer.from(value).toString('base64'), async value => Buffer.from(value, 'base64').toString(), state);
+  }, async value => Buffer.from(value).toString('base64'), async value => Buffer.from(value, 'base64').toString(), state, auth?.binding, auth?.session);
   const request = (path: string, method: string, body?: unknown, user = 1, headers: Record<string, string> = {}) => store.handle(new Request(`https://internal/internal/rdp/${path}?user_id=${user}`, {
     method, headers: { 'X-RDP-Origin': origin, ...headers }, body: body === undefined ? undefined : JSON.stringify(body),
   }));
@@ -108,6 +109,29 @@ describe('RDP profiles and connection leases', () => {
       expect((await request('renew', 'POST', { lease })).status).toBe(200);
       expect((await request(`profiles/${id}`, 'PUT', { ...target, revision, name: 'Renamed' })).status).toBe(200);
       expect((await request('renew', 'POST', { lease })).status).toBe(404);
+    } finally { database.close(); }
+  });
+
+  it('renews a browser relay only with the current account binding and live session', async () => {
+    const revision = 'a'.repeat(32);
+    const session = '42:browser-session';
+    let currentRevision = revision;
+    let loggedIn = true;
+    const { request, database, issueTicket } = fixture(undefined, undefined, {
+      binding: async (route, candidate) => route === '42' && candidate === currentRevision,
+      session: (token, userId) => loggedIn && token === session && userId === 1,
+    });
+    try {
+      const saved = await (await request('profiles', 'POST', target)).json() as { id: string; revision: number };
+      const { ticket } = await (await issueTicket({ profile: saved.id, binding: bind, savedRevision: saved.revision })).json() as RdpConnectGrant;
+      const { id: lease } = await (await request('claim', 'POST', { ticket, binding: bind })).json() as { id: string };
+      const renew = () => request('renew-browser', 'POST', { lease, session, route: '42', revision });
+      expect((await renew()).status).toBe(200);
+      currentRevision = 'b'.repeat(32);
+      expect((await renew()).status).toBe(403);
+      currentRevision = revision;
+      loggedIn = false;
+      expect((await renew()).status).toBe(403);
     } finally { database.close(); }
   });
 
