@@ -80,6 +80,101 @@ describe('Native stateless Responses compatibility', () => {
 });
 
 describe('Bounded, explicit capability fallback', () => {
+  it.each([
+    { status: 400, body: { error: { code: 'unsupported_value', param: 'input[0].role' } } },
+    { status: 422, body: { error: { code: 'invalid_value', param: 'input.0.role',
+      message: "Invalid value: 'developer'. Supported values are user and assistant.",
+    } } },
+    { status: 400, body: { error: { message: 'Unsupported role: developer' } } },
+    { status: 400, body: { detail: 'Unsupported role: developer. The gateway does not store prompts.' } },
+    { status: 400, body: { error: { type: 'unsupported_value', param: 'input[0].role' } } },
+    { status: 400, body: { error: { code: 'missing_required_parameter', param: 'instructions' } } },
+    { status: 422, body: { detail: 'Instructions are required.' } },
+  ])('returns a format error without retrying a rejected leading instruction ($status, $body)', async ({ status, body }) => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(body, { status }));
+    await expect(new ResponsesClient(aiConfig).create(request, signal())).rejects.toMatchObject({
+      code: 'responses_instruction_format', status,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const initial = JSON.parse(fetch.mock.calls[0][1]!.body as string);
+    expect(initial.input).toEqual([{ role: 'developer', content: request.instructions }, ...request.input]);
+    expect(initial).not.toHaveProperty('instructions');
+    expect(initial.store).toBe(false);
+  });
+
+  it.each([
+    { status: 400, code: 'unsupported_value', param: 'input[1].role', message: 'Unsupported role: developer' },
+    { status: 400, code: 'unsupported_parameter', param: 'instructions', message: 'Unknown parameter: instructions' },
+    { status: 400, code: 'context_length_exceeded', param: 'input[0].role', message: 'Unsupported role: developer' },
+    { status: 401, code: 'unsupported_value', param: 'input[0].role', message: 'Unsupported role: developer' },
+    { status: 400, code: 'invalid_request_error', param: 'input', message: 'example text: Instructions are required.' },
+  ])('does not change layout for unrelated role/field failures ($code/$param, $status)', async ({ status, ...error }) => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ error }, { status }));
+    await expect(new ResponsesClient(aiConfig).create(request, signal())).rejects.toMatchObject({ code: 'responses_http', status });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { detail: 'Unsupported file type in the vector store.' },
+    { message: 'Unsupported file type in the vector store.' },
+    { message: 'The vector store is not supported.' },
+    { type: 'unsupported_parameter', param: 'store' },
+    { param: 'input[1].role', message: 'Unsupported role. Do not include extra messages.' },
+  ])('does not learn optional parameters from diagnostic hints or unrelated prose: %j', async error => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(error, { status: 400 }))
+      .mockResolvedValueOnce(complete());
+    const client = new ResponsesClient(aiConfig);
+    await expect(client.create(request, signal())).rejects.toMatchObject({ code: 'responses_http' });
+    expect(fetch).toHaveBeenCalledOnce();
+    await client.create(request, signal());
+    expect(fetch.mock.calls[1][1]?.body).toBe(fetch.mock.calls[0][1]?.body);
+  });
+
+  it.each([
+    "Unknown parameter: 'include'. See instructions for supported parameters.",
+    "The parameter 'include' is not supported.",
+    "This endpoint does not support the 'include' parameter.",
+  ])('omits only the explicitly named option in a message without param: %s', async message => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ error: { message } }, { status: 422 }))
+      .mockResolvedValueOnce(complete());
+    await new ResponsesClient(aiConfig).create(request, signal());
+    const [original, retry] = fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+    expect(original.store).toBe(false);
+    expect(original).toHaveProperty('include');
+    delete original.include;
+    expect(retry).toEqual(original);
+  });
+
+  it('does not retry or change the layout after a streaming failure', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([
+      { type: 'response.output_text.delta', delta: 'Partial' },
+      { type: 'error', error: { code: 'unsupported_value', param: 'input[0].role' } },
+    ]));
+    const onText = vi.fn();
+    await expect(new ResponsesClient(aiConfig).create(request, signal(), onText)).rejects.toMatchObject({
+      code: 'responses_failed', diagnostics: { stage: 'stream' },
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(onText).toHaveBeenCalledExactlyOnceWith('Partial');
+  });
+
+  it('keeps auxiliary prompts in their original format and does not recast their errors', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ detail: 'Instructions are required' }, { status: 400 }))
+      .mockResolvedValueOnce(complete());
+    const client = new ResponsesClient(aiConfig);
+    await expect(client.create({ ...request, purpose: 'checkpoint', stream: false }, signal()))
+      .rejects.toMatchObject({ code: 'responses_http' });
+    await client.create(request, signal());
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [checkpoint, main] = fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+    expect(checkpoint.instructions).toBe(request.instructions);
+    expect(checkpoint.input).toEqual(request.input);
+    expect(main.input[0]).toEqual({ role: 'developer', content: request.instructions });
+  });
+
   it('learns only unsupported options within a client; changed bodies get new idempotency keys', async () => {
     const bodies: any[] = [];
     const keys: string[] = [];
@@ -113,8 +208,9 @@ describe('Bounded, explicit capability fallback', () => {
     expect(first).toHaveProperty(param);
     expect(next).not.toHaveProperty(param);
     expect(next.store).toBe(false);
+    expect(first.input[0]).toEqual({ role: 'developer', content: request.instructions });
     expect(next.input).toEqual(first.input);
-    expect(next.instructions).toBe(first.instructions);
+    expect(next).not.toHaveProperty('instructions');
   });
 
   it('falls back from unsupported JSON schema guidance without abandoning local validation', async () => {

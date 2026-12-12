@@ -70,6 +70,7 @@ export interface ResponseUsage {
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
+  /** Absent when cache usage was not reported accurately; explicit zero is a miss. */
   input_tokens_details?: { cached_tokens?: number };
   output_tokens_details?: { reasoning_tokens?: number };
 }
@@ -117,7 +118,7 @@ export interface AgentFrame {
   type: 'agent_frame';
   subType: 'run_start' | 'run_end' | 'thinking' | 'executing' | 'response' | 'error'
     | 'confirm_required' | 'stream_chunk' | 'stream_end'
-    | 'memory_updated' | 'memory_status' | 'context_status' | 'reset_done' | 'state';
+    | 'memory_updated' | 'memory_status' | 'context_status' | 'cache_usage' | 'reset_done' | 'state';
   [key: string]: unknown;
 }
 

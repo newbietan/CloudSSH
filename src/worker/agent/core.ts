@@ -1,4 +1,5 @@
 // Agent orchestration inside SSHSessionDO. Responses is the only LLM protocol.
+import type { AgentCacheUsage } from '../../agent-cache-usage';
 import { normalizeResponseDiagnostics } from '../../agent-response-diagnostics';
 import {
   boundAgentUtf8, emptyAgentSessionState, MAX_AGENT_RECOVERY_TEXT_CHARS,
@@ -21,9 +22,22 @@ import type { AgentConfig, AgentMemoryProvider, AIConfig, ExecResult, ModelRespo
 const DEFAULT_CONFIG: AgentConfig = {
   maxIterations: 175, timeout: 300_000, inputTokenBudget: 64_000, maxOutputTokens: 8192,
 };
-interface UsageTotals { calls: number; reportedCalls: number; input: number; cached: number; output: number; reasoning: number; checkpointCalls: number }
+interface UsageTotals {
+  calls: number;
+  reportedCalls: number;
+  input: number;
+  output: number;
+  reasoning: number;
+  checkpointCalls: number;
+  mainCache: AgentCacheUsage;
+}
 
-function usageTotals(): UsageTotals { return { calls: 0, reportedCalls: 0, input: 0, cached: 0, output: 0, reasoning: 0, checkpointCalls: 0 }; }
+function usageTotals(): UsageTotals {
+  return {
+    calls: 0, reportedCalls: 0, input: 0, output: 0, reasoning: 0, checkpointCalls: 0,
+    mainCache: { hitCalls: 0, missCalls: 0, unreportedCalls: 0, reportedInputTokens: 0, cachedTokens: null },
+  };
+}
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
@@ -146,6 +160,9 @@ export class AgentCore {
         view.messageKey = frame.messageKey === 'agent.stopped' || frame.messageKey === 'agent.iterationLimit'
           ? frame.messageKey : undefined;
         break;
+      case 'cache_usage':
+        view.mainCache = frame.mainCache as AgentCacheUsage;
+        break;
       case 'error':
         view.errorCode = typeof frame.code === 'string' ? frame.code : 'responses_failed';
         view.errorStatus = typeof frame.status === 'number' ? frame.status : undefined;
@@ -178,13 +195,23 @@ export class AgentCore {
   private addUsage(totals: UsageTotals, response: Pick<ModelResponse, 'usage'>, purpose: 'main' | 'checkpoint'): void {
     totals.calls++;
     if (purpose === 'checkpoint') totals.checkpointCalls++;
-    if (response.usage) {
+    const usage = response.usage;
+    if (usage) {
       totals.reportedCalls++;
-      totals.input += response.usage.input_tokens;
-      totals.output += response.usage.output_tokens;
-      totals.cached += response.usage.input_tokens_details?.cached_tokens || 0;
-      totals.reasoning += response.usage.output_tokens_details?.reasoning_tokens || 0;
+      totals.input += usage.input_tokens;
+      totals.output += usage.output_tokens;
+      totals.reasoning += usage.output_tokens_details?.reasoning_tokens ?? 0;
     }
+    if (purpose !== 'main') return;
+    const cached = usage?.input_tokens_details?.cached_tokens;
+    if (!usage || cached === undefined) {
+      totals.mainCache.unreportedCalls++;
+      return;
+    }
+    if (cached > 0) totals.mainCache.hitCalls++;
+    else totals.mainCache.missCalls++;
+    totals.mainCache.reportedInputTokens += usage.input_tokens;
+    totals.mainCache.cachedTokens = (totals.mainCache.cachedTokens ?? 0) + cached;
   }
 
   private async startRun(id: number, previous: Promise<void> | null, userId: string, message: string,
@@ -307,6 +334,7 @@ export class AgentCore {
         }
         signal.throwIfAborted();
         this.addUsage(totals, response, 'main');
+        this.emit(id, { subType: 'cache_usage', mainCache: { ...totals.mainCache } });
 
         if (response.status === 'incomplete') {
           if (stitchAttempts >= MAX_AUTO_STITCHES) {
@@ -377,13 +405,17 @@ export class AgentCore {
             ...(error instanceof ResponsesError ? error.diagnostics : {}) }) });
       }
     } finally {
+      const { cachedTokens, reportedInputTokens } = totals.mainCache;
+      const usage = { ...totals, mainCache: { ...totals.mainCache,
+        tokenHitRate: cachedTokens !== null && reportedInputTokens > 0 ? cachedTokens / reportedInputTokens : null,
+      } };
       if (id === this.runId) {
         this.pauseTimeout();
         this.state.status = 'idle';
-        this.emit(id, { subType: 'run_end', outcome, usage: totals, earliestEditableTurn: context.earliestEditableTurn });
+        this.emit(id, { subType: 'run_end', outcome, usage, earliestEditableTurn: context.earliestEditableTurn });
       }
-      // Only numeric metadata is logged; no credentials, terminal text, or provider error bodies.
-      console.info('Agent Responses usage', { runId: id, outcome, ...totals });
+      // Only aggregate metrics and the outcome; no credentials, prompt text, or provider error bodies.
+      console.info('Agent Responses usage', { runId: id, outcome, ...usage });
       if (aiConfig && context === this.context && signal.reason !== 'reset' && this.memoryProvider &&
         (didExecute || outcome === 'completed') && !shouldBypassDistillation(message)) {
         const promise = this.memoryProvider.enqueueMemory({ taskId: crypto.randomUUID(), goal: message,

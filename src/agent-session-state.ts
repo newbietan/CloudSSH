@@ -1,3 +1,5 @@
+import type { AgentCacheUsage } from './agent-cache-usage';
+
 /** Small, in-memory UI recovery view; never a task journal or an authorization credential. */
 export const MAX_AGENT_RECOVERY_TEXT_CHARS = 32_000;
 export const MAX_AGENT_RESUME_CONTEXT_BYTES = 12 * 1024;
@@ -127,6 +129,7 @@ export interface AgentSessionState {
   outcome?: 'completed' | 'stopped' | 'failed' | 'limit';
   errorCode?: string;
   errorStatus?: number;
+  mainCache?: AgentCacheUsage;
   confirmation?: { confirmationId: string; command: string; reason: string };
 }
 
@@ -137,9 +140,12 @@ export function emptyAgentSessionState(runId = 0, requestId: string | null = nul
   };
 }
 
-export function isAgentSessionState(value: unknown): value is AgentSessionState {
+/** Optional display metrics are normalized separately and must never block task recovery. */
+export type ReceivedAgentState = Omit<AgentSessionState, 'mainCache'> & { mainCache?: unknown };
+
+export function isAgentSessionState(value: unknown): value is ReceivedAgentState {
   if (!value || typeof value !== 'object') return false;
-  const state = value as AgentSessionState;
+  const state = value as ReceivedAgentState;
   const confirmation = state.confirmation;
   return Number.isSafeInteger(state.runId) && state.runId >= 0 &&
     (state.requestId === null || typeof state.requestId === 'string') &&

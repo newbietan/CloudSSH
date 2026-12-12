@@ -92,6 +92,42 @@ describe('Responses protocol and execution boundary', () => {
     expect(mock).toHaveBeenCalledWith(aiConfig.base_url + '/responses', expect.objectContaining({ redirect: 'manual' }));
   });
 
+  it.each([
+    { details: { cached_tokens: 0 }, expected: 0 },
+    { details: { cached_tokens: 80 }, expected: 80 },
+    { details: undefined, expected: undefined },
+    { details: 'malformed', expected: undefined },
+    { details: { cached_tokens: -1 }, expected: undefined },
+    { details: { cached_tokens: 0.5 }, expected: undefined },
+    { details: { cached_tokens: 101 }, expected: undefined },
+    { details: { cached_tokens: '0' }, expected: undefined },
+  ])('reports cache tokens only for valid counters ($details)', async ({ details, expected }) => {
+    const fixture = responseObject('resp_usage');
+    const response = { ...fixture, usage: { ...fixture.usage, input_tokens_details: details } };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response }]));
+    const result = await new ResponsesClient(aiConfig).create(request, new AbortController().signal);
+    expect(result.usage?.input_tokens).toBe(100);
+    expect(result.usage?.input_tokens_details?.cached_tokens).toBe(expected);
+  });
+
+  it.each([
+    { input: undefined, cached: 80, budget: 0 },
+    { input: undefined, cached: 0, budget: 0 },
+    { input: '100', cached: 80, budget: 0 },
+    { input: -1, cached: 0, budget: 0 },
+    { input: 10.5, cached: 11, budget: 11 },
+    { input: 100.1, cached: 0, budget: 100 },
+    { input: 10_000_001, cached: 80, budget: 0 },
+  ])('excludes invalid cache denominators without losing general usage: %j', async ({ input, cached, budget }) => {
+    const fixture = responseObject('resp_usage');
+    const usage = { ...fixture.usage, input_tokens: input, input_tokens_details: { cached_tokens: cached } };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ...fixture, usage }));
+    const result = await new ResponsesClient(aiConfig).create(request, new AbortController().signal);
+    expect(result.usage?.input_tokens_details).toBeUndefined();
+    expect(result.usage?.input_tokens).toBe(budget);
+    expect(result.usage?.output_tokens).toBe(20);
+  });
+
   it.each(['response.incomplete', 'response.failed', 'error'])('does not accept %s as successful output', async type => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type, response: { status: 'incomplete' } }]));
     await expect(new ResponsesClient(aiConfig).create(request, new AbortController().signal)).rejects.toThrow();

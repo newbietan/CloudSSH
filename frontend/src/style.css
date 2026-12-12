@@ -4295,6 +4295,16 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   opacity: 0.7;
 }
 
+/* Per-task prompt cache status, below (never inside) the composer controls. */
+.agent-cache-usage {
+  margin-top: 6px;
+  color: var(--on-surface-variant);
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 /* Agent send button */
 .agent-send-btn {
   width: 36px;

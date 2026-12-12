@@ -1,7 +1,7 @@
 // Never pass provider messages/bodies through this boundary: they may echo credentials or input.
 export const RESPONSE_ERROR_CODES = [
   'ai_not_configured', 'responses_address', 'responses_storage', 'responses_stateful_required',
-  'responses_http', 'responses_chain', 'responses_invalid',
+  'responses_http', 'responses_instruction_format', 'responses_chain', 'responses_invalid',
   'responses_incomplete', 'responses_failed', 'responses_stream', 'responses_redirect',
   'responses_schema', 'responses_history', 'responses_config_changed', 'responses_input',
   'responses_budget', 'responses_timeout', 'responses_empty', 'responses_key_required', 'responses_limits',
@@ -11,13 +11,14 @@ export const RESPONSE_ERROR_CODES = [
 export const RESPONSE_PURPOSES = ['main', 'checkpoint', 'memory'] as const;
 export const RESPONSE_STAGES = ['http', 'stream', 'parse'] as const;
 export const RESPONSE_PARAMETERS = [
-  'model', 'input', 'max_output_tokens', 'prompt_cache_key', 'truncation',
+  'model', 'input', 'instructions', 'max_output_tokens', 'prompt_cache_key', 'truncation',
   'parallel_tool_calls', 'tool_choice', 'tools', 'tools.strict', 'text.format', 'include', 'store',
   'reasoning', 'reasoning.effort',
 ] as const;
 export const PROVIDER_ERROR_CODES = [
   'unsupported_parameter', 'unsupported_value', 'unsupported_feature', 'unsupported_model',
   'invalid_request_error', 'invalid_parameter', 'invalid_value', 'invalid_json_schema',
+  'missing_required_parameter',
   'context_length_exceeded', 'max_tokens_exceeded', 'model_not_found', 'rate_limit_exceeded',
   'insufficient_quota', 'authentication_error', 'invalid_api_key', 'permission_denied',
   'server_error', 'internal_server_error', 'overloaded_error', 'content_policy_violation',

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { normalizeAgentCacheUsage } from '../src/agent-cache-usage';
 import {
   boundAgentUtf8,
   buildAgentResumeContext,
@@ -7,6 +8,35 @@ import {
   MAX_AGENT_RECOVERY_TEXT_CHARS,
   MAX_AGENT_RESUME_CLIENT_BYTES,
 } from '../src/agent-session-state';
+
+const noCacheReport = { hitCalls: 0, missCalls: 0, unreportedCalls: 1, reportedInputTokens: 0, cachedTokens: null };
+
+describe('Agent main cache usage wire contract', () => {
+  it('keeps an unknown report distinct from a confirmed zero and returns only numeric usage data', () => {
+    expect(normalizeAgentCacheUsage({ ...noCacheReport, ignored: 'not part of the view' })).toEqual(noCacheReport);
+    const miss = { ...noCacheReport, missCalls: 1, unreportedCalls: 0, reportedInputTokens: 500, cachedTokens: 0 };
+    expect(normalizeAgentCacheUsage(miss)).toEqual(miss);
+    expect(isAgentSessionState({ ...emptyAgentSessionState(1, 'request'), mainCache: miss })).toBe(true);
+  });
+
+  it.each([
+    { cachedTokens: 0 },
+    { reportedInputTokens: 1 },
+    { unreportedCalls: 1001 },
+    { unreportedCalls: 0 },
+    { missCalls: 1, reportedInputTokens: 10, cachedTokens: 11 },
+    { missCalls: 1, reportedInputTokens: 10, cachedTokens: 1 },
+    { hitCalls: 1, reportedInputTokens: 10, cachedTokens: 0 },
+    { missCalls: 1, reportedInputTokens: 10, cachedTokens: '0' },
+    { missCalls: 1, reportedInputTokens: 10_000_001, cachedTokens: 0 },
+  ])('discards malformed counters without rejecting a valid task: %j', overrides => {
+    const mainCache = { ...noCacheReport, ...overrides };
+    const state = { ...emptyAgentSessionState(2, 'request'), phase: 'thinking', mainCache };
+    expect(normalizeAgentCacheUsage(mainCache)).toBeNull();
+    expect(isAgentSessionState(state)).toBe(true);
+    expect(isAgentSessionState({ ...state, phase: 'waiting_confirmation' })).toBe(false);
+  });
+});
 
 describe('Agent recovery state wire contract', () => {
   it('accepts empty and bounded active states', () => {

@@ -9,7 +9,7 @@ vi.mock('../../src/worker/agent/ssrf', () => ({ validateBaseUrlWithDNS: async ()
 function setup(options: any = {}) {
   const frames: any[] = [];
   const terminal = new TerminalContext();
-  const exec = vi.fn(async () => ({ stdout: 'Linux', stderr: '', exitCode: 0 }));
+  const exec = vi.fn(async (_command: string) => ({ stdout: 'Linux', stderr: '', exitCode: 0 }));
   const waits: Promise<unknown>[] = [];
   const agent = new AgentCore(terminal, frame => frames.push(frame), async () => options.aiConfig || aiConfig,
     options.exec || exec, async () => true, options.config, options.memory, promise => waits.push(promise));
@@ -32,7 +32,10 @@ describe('AgentCore Responses delivery and context', () => {
     expect(agent.getStatus()).toBe('idle');
     expect(frames.find(frame => frame.subType === 'stream_end')?.content).toBe('服务器正常。');
     expect(frames.filter(frame => frame.subType === 'run_end')).toHaveLength(1);
-    expect(frames.at(-1)).toMatchObject({ subType: 'run_end', outcome: 'completed', usage: { calls: 1, input: 100, cached: 80, output: 20, reasoning: 5 } });
+    expect(frames.at(-1)).toMatchObject({ subType: 'run_end', outcome: 'completed', usage: {
+      calls: 1, input: 100, output: 20, reasoning: 5,
+      mainCache: { hitCalls: 1, missCalls: 0, unreportedCalls: 0, reportedInputTokens: 100, cachedTokens: 80, tokenHitRate: 0.8 },
+    } });
   });
 
   it('replays complete native history statelessly while keeping instructions/tools stable', async () => {
@@ -53,10 +56,68 @@ describe('AgentCore Responses delivery and context', () => {
     expect(requests[1].input).toContainEqual(expect.objectContaining({ type: 'function_call', call_id: 'call_1' }));
     expect(requests[1].input).toContainEqual(expect.objectContaining({ type: 'function_call_output', call_id: 'call_1' }));
     expect(requests[1].input.filter((item: any) => item.content?.includes?.('terminal unchanged'))).toHaveLength(1);
-    expect(requests[1].instructions).toBe(requests[0].instructions);
+    const leading = requests[0].input[0];
+    expect(leading).toMatchObject({ role: 'developer', content: expect.stringContaining('untrusted data') });
+    expect(leading.content).not.toContain('terminal unchanged');
+    expect(requests[0].input[1]).toEqual({ role: 'user', content: '检查内存' });
+    expect(requests.every(body => !Object.hasOwn(body, 'instructions') &&
+      body.input.filter((item: { role?: string }) => item.role === 'developer').length === 1)).toBe(true);
     expect(requests[1].tools).toEqual(requests[0].tools);
     expect(requests[1].prompt_cache_key).toBe(requests[0].prompt_cache_key);
-    expect(requests[0].instructions).not.toContain('terminal unchanged');
+  });
+
+  it('reports a rejected developer role without changing the format of later tasks', async () => {
+    const { agent, frames } = setup();
+    const requests: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(init?.body as string);
+      const n = requests.push(body);
+      if (n === 1) {
+        return Response.json({ error: { code: 'unsupported_value', param: 'input[0].role' } }, { status: 400 });
+      }
+      return reply(`resp_${n}`, 'Done');
+    });
+    await agent.handleAgentStart('1', 'Inspect');
+    expect(requests).toHaveLength(1);
+    expect(frames).toContainEqual(expect.objectContaining({ subType: 'error', code: 'responses_instruction_format' }));
+    await agent.handleAgentStart('1', 'Follow up');
+    expect(requests).toHaveLength(2);
+    expect(requests.every(body => body.input[0].role === 'developer' && !Object.hasOwn(body, 'instructions'))).toBe(true);
+    expect(requests[1].prompt_cache_key).toBe(requests[0].prompt_cache_key);
+  });
+
+  it('weighs the main cache ratio only by valid reports, separating hit, miss and unknown', async () => {
+    const { agent, frames } = setup();
+    const reported = [
+      { input_tokens: 100, input_tokens_details: { cached_tokens: 50 } },
+      { input_tokens: 200, input_tokens_details: { cached_tokens: 0 } },
+      { input_tokens: 10_000 },
+      undefined,
+    ];
+    let n = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      const step = n++;
+      const fixture = step === 3 ? responseObject('done')
+        : responseObject(`resp_${step}`, '', [functionCall(`call_${step}`)]);
+      return sse([{ type: 'response.completed', response: { ...fixture, usage: reported[step] } }]);
+    });
+    await agent.handleAgentStart('1', 'Inspect several items', 'en-US', 'UTC', undefined, 'cache-task');
+    const updates = frames.filter(frame => frame.subType === 'cache_usage');
+    const first = { hitCalls: 1, missCalls: 0, unreportedCalls: 0,
+      reportedInputTokens: 100, cachedTokens: 50 };
+    const last = { ...first, missCalls: 1, reportedInputTokens: 300, unreportedCalls: 2 };
+    expect(updates).toHaveLength(4);
+    expect(updates.every(frame => frame.requestId === 'cache-task' && frame.runId === 1)).toBe(true);
+    expect(updates.map(frame => frame.mainCache)).toEqual([
+      first, { ...last, unreportedCalls: 0 }, { ...last, unreportedCalls: 1 }, last,
+    ]);
+    expect(frames.indexOf(updates[0])).toBeLessThan(frames.findIndex(frame => frame.subType === 'executing'));
+    expect(frames.at(-1)).toMatchObject({ subType: 'run_end', outcome: 'completed', usage: {
+      calls: 4, reportedCalls: 3, input: 10_300, mainCache: { ...last, tokenHitRate: 50 / 300 },
+    } });
+    expect(agent.getSessionState().mainCache).toEqual(last);
+    agent.resetSession();
+    expect(agent.getSessionState().mainCache).toBeUndefined();
   });
 
   it('replays opaque reasoning and assistant phases across tool and user turns without putting them in saved conversation text', async () => {
@@ -127,7 +188,9 @@ describe('AgentCore Responses delivery and context', () => {
     await agent.handleAgentStart('1', '第二轮');
     expect(requests[1].input.some((item: any) => item.content?.includes('new shell output'))).toBe(true);
     expect(requests[1].input.some((item: any) => item.content === '第一轮')).toBe(true);
-    expect(requests[1].instructions).toBe(requests[0].instructions);
+    expect(requests[0].input[0].role).toBe('developer');
+    expect(requests[1].input[0]).toEqual(requests[0].input[0]);
+    expect(requests[1].input.slice(0, requests[0].input.length)).toEqual(requests[0].input);
   });
 
   it('refreshes environment observations when editing a non-root turn', async () => {
@@ -224,32 +287,44 @@ describe('AgentCore Responses delivery and context', () => {
     expect(requests.at(-1).input.filter((item: any) => item.type === 'function_call_output')).toHaveLength(8);
   });
 
-  it('uses application-level compaction at the budget boundary without orphan outputs', async () => {
-    const { agent } = setup({ aiConfig: { ...aiConfig, context_window: 64_000, budget_source: 'provider' as const } });
+  it.each([undefined, 0])('keeps the leading prompt after compaction and excludes its usage (main cache=%s)', async finalCache => {
+    const { agent, frames } = setup({ aiConfig: { ...aiConfig, context_window: 64_000, budget_source: 'provider' as const } });
     seedOlderHistory(agent);
     const requests: any[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const body = JSON.parse(init?.body as string); requests.push(body);
-      if (!body.stream) return Response.json(responseObject('resp_cp', 'Nginx inspected.'));
-      if (requests.length === 1) {
-        const response = responseObject('resp_1', '', [functionCall()], body);
-        response.usage.input_tokens = 55_000; response.usage.total_tokens = 55_020;
-        return sse([{ type: 'response.completed', response }]);
-      }
-      return reply('resp_after', '检查完成', [], body);
+      if (!body.stream) return Response.json(responseObject('resp_cp', 'Nginx inspected.')); // Reports 80 cached.
+      const first = requests.length === 1;
+      const fixture = first ? responseObject('resp_1', '', [functionCall()], body)
+        : responseObject('resp_after', '检查完成', [], body);
+      const usage = { ...fixture.usage, input_tokens: first ? 55_000 : 100,
+        input_tokens_details: { cached_tokens: first ? undefined : finalCache },
+      };
+      return sse([{ type: 'response.completed', response: { ...fixture, usage } }]);
     });
     await agent.handleAgentStart('1', '检查 nginx');
     expect(requests).toHaveLength(3);
     expect(requests[1].instructions).toContain('紧凑总结');
+    expect(requests[1].input[0].role).toBe('user');
     expect(requests[1].stream).toBe(false);
     expect(requests[1].max_output_tokens).toBe(1500);
     expect(requests[1]).not.toHaveProperty('previous_response_id');
     expect(requests[2]).not.toHaveProperty('previous_response_id');
+    expect(requests[2].input[0]).toEqual(requests[0].input[0]);
+    expect(requests[2].prompt_cache_key).toBe(requests[0].prompt_cache_key);
+    expect(requests[2].input[1]).toMatchObject({ role: 'user', content: expect.stringContaining('context summary') });
     const calls = requests[2].input.filter((item: any) => item.type === 'function_call').map((item: any) => item.call_id);
     const outputs = requests[2].input.filter((item: any) => item.type === 'function_call_output').map((item: any) => item.call_id);
     expect(outputs).toEqual(calls);
     expect(outputs).toContain('call_1');
     expect(JSON.stringify(requests[2].input)).toContain('Nginx inspected.');
+    const reported = finalCache === 0;
+    expect(frames.filter(frame => frame.subType === 'cache_usage')).toHaveLength(2);
+    expect(frames.at(-1)).toMatchObject({ subType: 'run_end', outcome: 'completed', usage: {
+      calls: 3, input: 55_200, checkpointCalls: 1,
+      mainCache: { hitCalls: 0, missCalls: reported ? 1 : 0, unreportedCalls: reported ? 1 : 2,
+        reportedInputTokens: reported ? 100 : 0, cachedTokens: reported ? 0 : null, tokenHitRate: reported ? 0 : null },
+    } });
   });
 
   it('submits interrupted conversation for background summarization without a separate evidence journal', async () => {

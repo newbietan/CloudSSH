@@ -98,7 +98,10 @@ describe('Responses provider presets', () => {
     expect(retried).toEqual(rateLimited);
     expect(compatible.id).not.toBe(retried.id);
     expect(compatible.body).not.toHaveProperty('prompt_cache_key');
-    expect(compatible.body).toMatchObject({ instructions: request.instructions, store: false, input: request.input });
+    expect(compatible.body).not.toHaveProperty('instructions');
+    expect(compatible.body).toMatchObject({ store: false,
+      input: [{ role: 'developer', content: request.instructions }, ...request.input],
+    });
   });
 
   it('gives checkpoint summaries and background memory separate routing sessions, stable within each request', async () => {

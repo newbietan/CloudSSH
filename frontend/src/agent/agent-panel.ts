@@ -1,11 +1,16 @@
 // Agent panel UI — right sidebar for AI Agent interaction
 
 import {
+  agentCacheCallCount,
+  normalizeAgentCacheUsage,
+  type AgentCacheUsage,
+} from '../../../src/agent-cache-usage';
+import {
   boundAgentUtf8,
   buildAgentResumeContext,
   isAgentSessionState,
   type AgentResumeContextMessage,
-  type AgentSessionState,
+  type ReceivedAgentState,
 } from '../../../src/agent-session-state';
 import DOMPurify from 'dompurify';
 import { marked, type Tokens } from 'marked';
@@ -115,6 +120,8 @@ export class AgentPanel {
   private contextEl: HTMLElement | null = null;
   private inputEl: HTMLTextAreaElement | null = null;
   private sendBtn: HTMLElement | null = null;
+  private cacheUsageEl: HTMLElement | null = null;
+  private mainCacheUsage: AgentCacheUsage | null = null;
   private isVisible: boolean = false;
   private disposed = false;
   private beforeShowHandler: (() => void) | null = null;
@@ -129,7 +136,7 @@ export class AgentPanel {
   private streamingTextId = 0;
   private endedRunId: number | null = null;
   private lastSubmittedText = '';
-  private recoveredConfirmation: AgentSessionState['confirmation'] | null = null;
+  private recoveredConfirmation: ReceivedAgentState['confirmation'] | null = null;
   private isWaitingConfirmation: boolean = false;
   private wsSend: ((data: string) => void) | null = null;
   private getTerminalFillTarget: (() => TerminalFillTarget) | null = null;
@@ -362,7 +369,7 @@ export class AgentPanel {
     this.syncId = null;
   }
 
-  private applyAgentState(state: AgentSessionState): void {
+  private applyAgentState(state: ReceivedAgentState): void {
     this.clearStateSync();
     this.connection = 'online';
     if (state.requestId !== this.activeRequestId) {
@@ -376,6 +383,7 @@ export class AgentPanel {
     }
     this.activeRunId = state.runId;
     this.activeRequestId = state.requestId;
+    this.setMainCacheUsage(normalizeAgentCacheUsage(state.mainCache));
     this.isAgentRunning = state.phase !== 'idle';
     this.isStopping = state.phase === 'stopping';
     if (state.runId > 0) this.setConfirmedSession(true);
@@ -554,12 +562,14 @@ export class AgentPanel {
               <span class="material-symbols-outlined" style="font-size:20px;">arrow_upward</span>
             </button>
           </div>
+          <div id="agent-cache-usage" class="agent-cache-usage" role="status" aria-atomic="true" hidden></div>
         </div>
       </div>
     `;
     translateDocument(this.panelEl);
     this.localeCleanup = onLocaleChange(() => {
       this.updateInputState();
+      this.renderMainCacheUsage();
       this.renderTerminalSelectionContext();
       this.refreshCodeBlockActions();
       this.refreshResponseActions();
@@ -588,6 +598,8 @@ export class AgentPanel {
     this.contextEl = this.panelEl.querySelector('#agent-context');
     this.inputEl = this.panelEl.querySelector('#agent-input') as HTMLTextAreaElement;
     this.sendBtn = this.panelEl.querySelector('#agent-send-btn');
+    this.cacheUsageEl = this.panelEl.querySelector('#agent-cache-usage');
+    this.renderMainCacheUsage();
     this.memoryDrawerEl = this.panelEl.querySelector('#agent-memory-drawer');
     this.memoryTabWorkLogBtn = this.panelEl.querySelector('#agent-tab-work-log');
     this.memoryTabKnowledgeBtn = this.panelEl.querySelector('#agent-tab-knowledge');
@@ -788,11 +800,23 @@ export class AgentPanel {
       ['run_start', 'thinking', 'executing', 'stream_chunk', 'stream_end', 'context_status'].includes(msg.subType)) return;
     switch (msg.subType) {
       case 'run_start':
-        this.activeRunId = typeof msg.runId === 'number' ? msg.runId : this.activeRunId;
+        if (typeof msg.runId === 'number' && msg.runId !== this.activeRunId) {
+          this.activeRunId = msg.runId;
+          this.setMainCacheUsage(null);
+        }
         this.isAgentRunning = true;
         this.setConfirmedSession(true);
         this.updateInputState();
         break;
+      case 'cache_usage': {
+        if (this.connection !== 'online' || !this.isAgentRunning || !this.activeRequestId ||
+          this.activeRunId === null || msg.requestId !== this.activeRequestId || msg.runId !== this.activeRunId) break;
+        const usage = normalizeAgentCacheUsage(msg.mainCache);
+        if (usage && (!this.mainCacheUsage || agentCacheCallCount(usage) > agentCacheCallCount(this.mainCacheUsage))) {
+          this.setMainCacheUsage(usage);
+        }
+        break;
+      }
       case 'run_end':
         this.endedRunId = typeof msg.runId === 'number' ? msg.runId : this.activeRunId;
         this.isStopping = false;
@@ -848,6 +872,7 @@ export class AgentPanel {
       case 'reset_done':
         if (this.isAgentRunning) break;
         this.activeRequestId = null;
+        this.setMainCacheUsage(null);
         this.isAgentRunning = false;
         this.updateInputState();
         break;
@@ -893,6 +918,7 @@ export class AgentPanel {
     this.lastSubmittedText = message;
     this.activeRequestId = crypto.randomUUID();
     this.activeRunId = null;
+    this.setMainCacheUsage(null);
     this.completedTextId = 0;
     this.streamingTextId = 0;
     this.endedRunId = null;
@@ -931,6 +957,40 @@ export class AgentPanel {
     };
     this.wsSend?.(JSON.stringify(payload));
     return true;
+  }
+
+  private setMainCacheUsage(usage: AgentCacheUsage | null): void {
+    this.mainCacheUsage = usage;
+    this.renderMainCacheUsage();
+  }
+
+  private renderMainCacheUsage(): void {
+    const el = this.cacheUsageEl;
+    if (!el) return;
+    const usage = this.mainCacheUsage;
+    el.hidden = usage === null;
+    let label = '';
+    if (!usage) {
+      el.removeAttribute('title');
+    } else if (usage.cachedTokens === null || usage.reportedInputTokens === 0) {
+      label = t(usage.cachedTokens === null ? 'agent.cacheUnreported' : 'agent.cacheNoInput');
+      el.removeAttribute('title');
+    } else {
+      const locale = getLocale();
+      const percent = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 });
+      const tokenFormatter = new Intl.NumberFormat(locale);
+      const ratio = usage.cachedTokens / usage.reportedInputTokens;
+      const rate = ratio > 0 && ratio < 0.001 ? `<${percent.format(0.001)}` : percent.format(ratio);
+      const total = agentCacheCallCount(usage);
+      const reported = total - usage.unreportedCalls;
+      label = reported === total ? t('agent.cacheRate', { rate })
+        : t('agent.cacheRatePartial', { rate, reported, total });
+      el.title = t('agent.cacheDetails', {
+        cached: tokenFormatter.format(usage.cachedTokens), input: tokenFormatter.format(usage.reportedInputTokens),
+        reported, total,
+      });
+    }
+    if (el.textContent !== label) el.textContent = label;
   }
 
   private updateInputState(): void {
@@ -1024,6 +1084,7 @@ export class AgentPanel {
   private resetPanelState(): void {
     this.activeRequestId = null;
     this.activeRunId = null;
+    this.setMainCacheUsage(null);
     this.completedTextId = 0;
     this.streamingTextId = 0;
     this.endedRunId = null;
@@ -1833,6 +1894,7 @@ export class AgentPanel {
     }
     this.lastSubmittedText = newText;
     this.activeRunId = null;
+    this.setMainCacheUsage(null);
     this.completedTextId = 0;
     this.streamingTextId = 0;
     this.endedRunId = null;
@@ -2322,6 +2384,8 @@ export class AgentPanel {
     this.inputEl = null;
     this.isInputComposing = false;
     this.sendBtn = null;
+    this.cacheUsageEl = null;
+    this.mainCacheUsage = null;
     this.memoryDrawerEl = null;
     this.memoryTabWorkLogBtn = null;
     this.memoryTabKnowledgeBtn = null;

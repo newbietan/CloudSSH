@@ -91,6 +91,61 @@ test('Responses text completion does not finish the task; run_end does', async (
   expect(await page.evaluate(() => localStorage.getItem('cloudssh_agent_draft_42_1'))).toBeNull();
 });
 
+test('shows cumulative main cache updates, distinguishes unknown from zero, and isolates tasks', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await mount(page);
+  const status = page.locator('#agent-cache-usage');
+  await expect(status).toBeHidden();
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__responsesAgent;
+    panel.sendMessage('Check cache statistics');
+    panel.handleAgentFrame({ subType: 'run_start', runId: 1, requestId: sent.at(-1).requestId });
+  });
+  const update = (mainCache: unknown, extra: Record<string, unknown> = {}) => page.evaluate(({ mainCache, extra }) => {
+    const { panel, sent } = (window as any).__responsesAgent;
+    panel.handleAgentFrame({ subType: 'cache_usage', runId: 1, requestId: sent.at(-1).requestId, mainCache, ...extra });
+  }, { mainCache, extra });
+  const noReport = { hitCalls: 0, missCalls: 0, unreportedCalls: 1, reportedInputTokens: 0, cachedTokens: null };
+  await update(noReport, { requestId: 'different-task' });
+  await expect(status).toBeHidden();
+  await update(noReport);
+  await expect(status).toHaveText('缓存命中率：服务商未报告');
+  const miss = { ...noReport, missCalls: 1, reportedInputTokens: 100, cachedTokens: 0 };
+  await update(miss);
+  await expect(status).toHaveText('缓存命中率 0% · 1/2 次已报告');
+  const hit = { ...miss, hitCalls: 1, reportedInputTokens: 500, cachedTokens: 320 };
+  await update(hit);
+  await expect(status).toHaveText('缓存命中率 64% · 2/3 次已报告');
+  await expect(status).toHaveRole('status');
+  await expect(status).toHaveAttribute('title', /320\/500/);
+  await update(miss); // Do not regress to an older cumulative frame.
+  await update({ ...hit, hitCalls: 2, cachedTokens: 550 }); // Impossible token count.
+  await update({ ...hit, hitCalls: 2 }, { runId: 91 });
+  await expect(status).toHaveText('缓存命中率 64% · 2/3 次已报告');
+
+  await page.evaluate(async () => {
+    const { setLocale } = await (window as any).eval("import('/src/i18n/index.ts')");
+    setLocale('en-US');
+    const { panel, sent } = (window as any).__responsesAgent;
+    panel.handleAgentFrame({ subType: 'run_end', runId: 1, requestId: sent.at(-1).requestId, outcome: 'completed' });
+  });
+  await expect(status).toHaveText('Prompt cache hit rate 64% · 2/3 calls reported');
+  expect(await status.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await update({ ...hit, hitCalls: 2 }); // A finished task does not accept new updates.
+  await expect(status).toHaveText('Prompt cache hit rate 64% · 2/3 calls reported');
+  await page.evaluate(async () => {
+    const { panel, sent } = (window as any).__responsesAgent;
+    const { setLocale } = await (window as any).eval("import('/src/i18n/index.ts')");
+    setLocale('zh-TW');
+    panel.sendMessage('Start another task');
+    panel.handleAgentFrame({ subType: 'run_start', runId: 2, requestId: sent.at(-1).requestId });
+  });
+  await expect(status).toBeHidden();
+  await update({ ...miss, unreportedCalls: 0, reportedInputTokens: 0 }, { runId: 2 });
+  await expect(status).toHaveText('快取命中率：無可計算的輸入');
+  await expect(status).not.toHaveAttribute('title');
+});
+
 test('late memory updates do not erase an interrupted task draft', async ({ page }) => {
   await mount(page);
   await page.evaluate(() => {
@@ -302,6 +357,22 @@ test('chat shows short errors without technical diagnostics or provider text', a
   }
   await expect(messages).not.toContainText('SECRET');
   await expect(messages.locator('img, script')).toHaveCount(0);
+});
+
+test('a rejected leading instruction gets a specific safe gateway message', async ({ page }) => {
+  await mount(page, 'en-US');
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__responsesAgent;
+    panel.sendMessage('Inspect');
+    const requestId = sent.at(-1).requestId;
+    panel.handleAgentFrame({ subType: 'error', runId: 1, requestId,
+      code: 'responses_instruction_format', status: 400, message: 'PRIVATE_PROVIDER_DETAIL',
+    });
+    panel.handleAgentFrame({ subType: 'run_end', runId: 1, requestId, outcome: 'failed' });
+  });
+  await expect(page.locator('#agent-messages')).toContainText('This endpoint rejected the leading developer message');
+  await expect(page.locator('#agent-messages')).not.toContainText('PRIVATE_PROVIDER_DETAIL');
+  await expect(page.locator('#agent-cache-usage')).toBeHidden();
 });
 
 test('an auxiliary memory failure warns without removing the active task stream', async ({ page }) => {

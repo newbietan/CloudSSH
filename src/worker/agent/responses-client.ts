@@ -1,3 +1,4 @@
+import { MAX_AGENT_REPORTED_TOKENS_PER_CALL, parseCachedTokens } from '../../agent-cache-usage';
 import { normalizeAIBaseUrl } from '../../ai-endpoint';
 import { resolveAIModelBudgets, type AIModelBudgets } from '../../ai-model-policy';
 import { normalizeResponseDiagnostics, type ResponseDiagnostics } from '../../agent-response-diagnostics';
@@ -49,6 +50,30 @@ function nativeId(item: Record<string, unknown>): { id?: string } {
   if (item.id == null) return {};
   if (typeof item.id !== 'string' || !item.id) throw new ResponsesError('responses_invalid');
   return { id: item.id }; // Never invent IDs that an upstream server did not issue.
+}
+
+function usageCount(value: unknown): number | undefined {
+  return typeof value === 'number' && value >= 0 && value <= MAX_AGENT_REPORTED_TOKENS_PER_CALL
+    ? Math.round(value) : undefined;
+}
+
+/** Usage is non-blocking metadata. Only count cache hits against reported input. */
+function parseUsage(value: unknown): ResponseUsage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const inputTokens = usageCount(raw.input_tokens) ?? 0;
+  const outputTokens = usageCount(raw.output_tokens) ?? 0;
+  const inputDetails = raw.input_tokens_details as Record<string, unknown> | null;
+  const outputDetails = raw.output_tokens_details as Record<string, unknown> | null;
+  const cached = parseCachedTokens(raw.input_tokens, inputDetails?.cached_tokens);
+  const reasoning = usageCount(outputDetails?.reasoning_tokens);
+  return {
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    total_tokens: usageCount(raw.total_tokens) || (inputTokens + outputTokens),
+    ...(cached !== undefined ? { input_tokens_details: { cached_tokens: cached } } : {}),
+    ...(reasoning !== undefined ? { output_tokens_details: { reasoning_tokens: reasoning } } : {}),
+  };
 }
 
 function parseResponse(value: unknown, request: ResponseRequest): ModelResponse {
@@ -187,39 +212,15 @@ function parseResponse(value: unknown, request: ResponseRequest): ModelResponse 
   }
 
   if (calls.length && (!request.tools || refused)) throw new ResponsesError('responses_invalid');
-  let usage: ResponseUsage | undefined;
-  if (response.usage != null) {
-    try {
-      const raw = object(response.usage);
-      const toTokens = (val: unknown): number => {
-        if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return Math.round(val);
-        return 0;
-      };
-      const inputTokens = toTokens(raw.input_tokens);
-      const outputTokens = toTokens(raw.output_tokens);
-      const totalTokens = toTokens(raw.total_tokens) || (inputTokens + outputTokens);
-      const inputDetails = raw.input_tokens_details == null ? {} : object(raw.input_tokens_details);
-      const outputDetails = raw.output_tokens_details == null ? {} : object(raw.output_tokens_details);
-      usage = {
-        input_tokens: inputTokens,
-        output_tokens: outputTokens,
-        total_tokens: totalTokens,
-        input_tokens_details: { cached_tokens: toTokens(inputDetails.cached_tokens) },
-        output_tokens_details: { reasoning_tokens: toTokens(outputDetails.reasoning_tokens) },
-      };
-    } catch {
-      /* Usage 是非业务阻断元数据，遇到异常结构时忽略或降级，绝不击穿主任务 */
-    }
-  }
-    return {
-      id: response.id,
-      text,
-      calls,
-      output,
-      usage,
-      status: isIncomplete ? 'incomplete' : 'completed',
-      incompleteReason,
-    };
+  return {
+    id: response.id,
+    text,
+    calls,
+    output,
+    usage: parseUsage(response.usage),
+    status: isIncomplete ? 'incomplete' : 'completed',
+    incompleteReason,
+  };
 }
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {
@@ -281,10 +282,20 @@ export class ResponsesClient {
     if (!Number.isInteger(request.max_output_tokens) || request.max_output_tokens < 1) {
       throw new ResponsesError('responses_limits');
     }
+    let instructions = request.instructions;
+    if (request.text && this.unsupported.has('text.format')) {
+      // Still validated locally by checkpoint/memory code; never switch to Chat Completions.
+      instructions += '\nReturn only one JSON object matching this JSON Schema, without Markdown:\n' +
+        JSON.stringify(request.text.format.schema);
+    }
+    // Only trusted instructions occupy the leading role. Do not add it to the mutable transcript.
+    // Some backends render top-level instructions after input, breaking the reusable prefix.
+    const prompt = (request.purpose ?? 'main') === 'main'
+      ? { input: [{ role: 'developer', content: instructions }, ...request.input] }
+      : { input: request.input, instructions };
     // Explicit allowlist: storage/chaining overrides can never be smuggled by a caller.
     const payload: Record<string, unknown> = {
-      model: this.config.model, input: request.input,
-      instructions: request.instructions, stream: request.stream,
+      model: this.config.model, ...prompt, stream: request.stream,
       max_output_tokens: Math.min(request.max_output_tokens, this.budgets.max_output_tokens),
     };
     // Keep store:false when the provider understands it. Omit the field if it rejects it; never flip to true.
@@ -294,13 +305,7 @@ export class ResponsesClient {
     if (request.prompt_cache_key && !this.unsupported.has('prompt_cache_key')) {
       payload.prompt_cache_key = request.prompt_cache_key;
     }
-    if (request.text) {
-      if (this.unsupported.has('text.format')) {
-        // Still validated locally by checkpoint/memory code; never switch to Chat Completions.
-        payload.instructions += '\nReturn only one JSON object matching this JSON Schema, without Markdown:\n' +
-          JSON.stringify(request.text.format.schema);
-      } else payload.text = request.text;
-    }
+    if (request.text && !this.unsupported.has('text.format')) payload.text = request.text;
     if (request.reasoning?.effort === 'low' && !this.unsupported.has('reasoning') &&
       !this.unsupported.has('reasoning.effort')) payload.reasoning = { effort: 'low' };
     if (request.tools) {
@@ -387,8 +392,13 @@ export class ResponsesClient {
           } catch {
             signal.throwIfAborted(); // Non-JSON, oversized or stalled error bodies are never surfaced.
           }
+          signal.throwIfAborted();
           const failure = providerError(errorBody);
-          if ([400, 422].includes(response.status) && failure.unsupported && compatibilityRetries < 6 &&
+          const validationError = response.status === 400 || response.status === 422;
+          if (validationError && purpose === 'main' && failure.incompatibleInstructionFormat) {
+            throw new ResponsesError('responses_instruction_format', response.status, failure.diagnostics);
+          }
+          if (validationError && failure.unsupported && compatibilityRetries < 6 &&
             this.canOmit(failure.unsupported, payload)) {
             this.unsupported.add(failure.unsupported);
             compatibilityRetries++;
