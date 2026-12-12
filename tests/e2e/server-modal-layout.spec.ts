@@ -54,6 +54,14 @@ async function portGeometry(page: Page, selector = '#server-port') {
   }, selector);
 }
 
+async function assertModalActionsInViewport(page: Page) {
+  // Both checks observe the same layout. Start them together so WebKit can use one render cycle.
+  await Promise.all([
+    expect(page.locator('#modal-close-btn')).toBeInViewport({ ratio: 1 }),
+    expect(page.locator('#server-submit-btn')).toBeInViewport({ ratio: 1 }),
+  ]);
+}
+
 async function assertLayout(page: Page, columns: number, noScroll = false) {
   const metrics = await page.evaluate(() => {
     const fields = document.querySelector<HTMLElement>('.server-modal-fields')!;
@@ -80,8 +88,7 @@ async function assertLayout(page: Page, columns: number, noScroll = false) {
   if (noScroll) expect(metrics.vertical, 'Normal desktop forms should fit without scrolling').toBeLessThanOrEqual(1);
   const port = await portGeometry(page);
   if (port.visible) expect(port.textSpace).toBeGreaterThanOrEqual(port.textWidth + 2);
-  await expect(page.locator('#modal-close-btn')).toBeInViewport({ ratio: 1 });
-  await expect(page.locator('#server-submit-btn')).toBeInViewport({ ratio: 1 });
+  await assertModalActionsInViewport(page);
 }
 
 test.describe('desktop', () => {
@@ -129,8 +136,7 @@ test.describe('desktop', () => {
       await page.locator('#modal-auth-tab-key').click();
       await assertLayout(page, 2);
       await page.locator('.server-modal-fields').evaluate((element) => { element.scrollTop = element.scrollHeight; });
-      await expect(page.locator('#server-submit-btn')).toBeInViewport({ ratio: 1 });
-      await expect(page.locator('#modal-close-btn')).toBeInViewport({ ratio: 1 });
+      await assertModalActionsInViewport(page);
       await page.locator('#modal-close-btn').click();
       await page.locator('#add-server-btn').click();
       expect(await page.locator('.server-modal-fields').evaluate((element) => element.scrollTop)).toBe(0);
@@ -145,7 +151,10 @@ test.describe('narrow and touch', () => {
   test.use({ hasTouch: true });
   for (const theme of themes) {
     for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 768, height: 1024 }]) {
-      test(`${theme} / ${viewport.width}: one column without clipped controls`, async ({ page }, testInfo) => {
+      test(`${theme} / ${viewport.width}: one column without clipped controls`, async ({ page, browserName }, testInfo) => {
+        // At 3× this tablet viewport renders 2304×3072 pixels per frame on CI. Keep the
+        // individual assertion deadlines, but allow for all five layouts and the final fill.
+        if (browserName === 'webkit' && viewport.width === 768) test.setTimeout(45_000);
         await page.setViewportSize(viewport);
         await openModal(page, theme, 'en-US', true);
         await page.locator('#server-port').fill('45404');
