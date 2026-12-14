@@ -1,6 +1,6 @@
 // Agent orchestration inside SSHSessionDO. Responses is the only LLM protocol.
 import type { AgentCacheUsage } from '../../agent-cache-usage';
-import { normalizeResponseDiagnostics } from '../../agent-response-diagnostics';
+import { normalizeResponseDiagnostics, type ResponseDiagnostics } from '../../agent-response-diagnostics';
 import {
   boundAgentUtf8, emptyAgentSessionState, MAX_AGENT_RECOVERY_TEXT_CHARS,
   MAX_AGENT_RESUME_CLIENT_BYTES, type AgentSessionState,
@@ -62,6 +62,16 @@ function structuredObject(text: string): Record<string, unknown> {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
   } catch { /* Invalid structured output must not alter persisted state. */ }
   throw new ResponsesError('responses_schema');
+}
+
+function classifyErrorCode(code: string, status: number | undefined, diagnostics: ResponseDiagnostics): string {
+  if (code !== 'responses_failed' && code !== 'responses_http') return code;
+  if (diagnostics.providerCode === 'insufficient_quota') return 'responses_quota';
+  if (diagnostics.providerCode === 'rate_limit_exceeded' || (code === 'responses_http' && status === 429)) {
+    return 'responses_rate_limit';
+  }
+  if (diagnostics.providerCode === 'overloaded_error') return 'responses_overloaded';
+  return code;
 }
 
 export class AgentCore {
@@ -416,10 +426,11 @@ export class AgentCore {
         else if (signal.reason === 'loop_timeout') this.emit(id, { subType: 'error', code: 'responses_timeout' });
       } else {
         outcome = 'failed';
-        this.emit(id, { subType: 'error', code: error instanceof ResponsesError ? error.code : 'responses_failed',
-          status: error instanceof ResponsesError ? error.status : undefined,
-          diagnostics: normalizeResponseDiagnostics({ purpose,
-            ...(error instanceof ResponsesError ? error.diagnostics : {}) }) });
+        const rawCode = error instanceof ResponsesError ? error.code : 'responses_failed';
+        const status = error instanceof ResponsesError ? error.status : undefined;
+        const diagnostics = normalizeResponseDiagnostics({ purpose,
+          ...(error instanceof ResponsesError ? error.diagnostics : {}) });
+        this.emit(id, { subType: 'error', code: classifyErrorCode(rawCode, status, diagnostics), status, diagnostics });
       }
     } finally {
       const { cachedTokens, reportedInputTokens } = totals.mainCache;

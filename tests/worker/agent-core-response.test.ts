@@ -265,6 +265,20 @@ describe('AgentCore Responses delivery and context', () => {
     expect(mainRequests[1]).toHaveProperty('include');
   });
 
+  it('classifies stream rate-limit errors as responses_rate_limit so the normal UI channel keeps the hint', async () => {
+    const { agent, frames } = setup();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([
+      { type: 'error', error: { code: 'rate_limit_exceeded', message: 'RPM limit reached' } },
+    ]));
+    await agent.handleAgentStart('1', 'Check rate limit');
+    const errorFrame = frames.find(frame => frame.subType === 'error');
+    expect(errorFrame).toMatchObject({
+      code: 'responses_rate_limit',
+      diagnostics: { purpose: 'main', stage: 'stream', providerCode: 'rate_limit_exceeded' },
+    });
+    expect(agent.getSessionState().errorCode).toBe('responses_rate_limit');
+  });
+
   it('applies model budgets and requires a fresh chat when they change', async () => {
     const config = { ...aiConfig, context_window: 32_768, max_output_tokens: 2048, budget_source: 'provider' as const };
     const { agent, frames } = setup({ aiConfig: config });

@@ -89,6 +89,9 @@ describe('AI model budgets and safe diagnostics', () => {
       purpose: 'main', stage: 'stream', providerCode: 'overloaded_error', requestId,
     });
     expect(streamRateLimit).toBe(http429);
+    expect(streamRateLimit).toBe(responseErrorMessage('responses_rate_limit'));
+    expect(quota).toBe(responseErrorMessage('responses_quota'));
+    expect(overloaded).toBe(responseErrorMessage('responses_overloaded'));
     expect(streamRateLimit).not.toBe(responseErrorMessage('responses_failed'));
     expect(quota).not.toBe(streamRateLimit);
     expect(overloaded).not.toBe(streamRateLimit);

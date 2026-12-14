@@ -2,7 +2,8 @@
 export const RESPONSE_ERROR_CODES = [
   'ai_not_configured', 'responses_address', 'responses_storage', 'responses_stateful_required',
   'responses_http', 'responses_instruction_format', 'responses_chain', 'responses_invalid',
-  'responses_incomplete', 'responses_failed', 'responses_stream', 'responses_redirect',
+  'responses_incomplete', 'responses_failed', 'responses_rate_limit', 'responses_quota', 'responses_overloaded',
+  'responses_stream', 'responses_redirect',
   'responses_schema', 'responses_history', 'responses_config_changed', 'responses_input',
   'responses_budget', 'responses_timeout', 'responses_empty', 'responses_key_required', 'responses_limits',
   'responses_memory_storage', 'responses_memory_conflict',
