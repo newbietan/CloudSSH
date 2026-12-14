@@ -174,6 +174,8 @@ test('expands cache read/write breakdown and does not fabricate uncached counts 
   await expect(details).toContainText('8/8');
   await page.keyboard.press('Escape');
   await expect(details).toBeHidden();
+  await expect(page.locator('body')).toHaveClass(/agent-panel-open/);
+  await expect(btn).toBeVisible();
 
   await page.evaluate(() => {
     const { panel, sent } = (window as any).__responsesAgent;

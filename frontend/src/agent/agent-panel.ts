@@ -629,11 +629,12 @@ export class AgentPanel {
     }, { signal: cacheSignal });
     document.addEventListener('keydown', (event) => {
       if (this.cacheDetailsOpen && event.key === 'Escape') {
+        event.preventDefault();
         event.stopPropagation();
         this.setCacheDetailsOpen(false);
         this.cacheDetailsBtnEl?.focus();
       }
-    }, { signal: cacheSignal });
+    }, { capture: true, signal: cacheSignal });
     this.renderMainCacheUsage();
     this.memoryDrawerEl = this.panelEl.querySelector('#agent-memory-drawer');
     this.memoryTabWorkLogBtn = this.panelEl.querySelector('#agent-tab-work-log');
@@ -725,6 +726,11 @@ export class AgentPanel {
     this.panelEl?.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (this.cacheDetailsOpen) {
+          this.setCacheDetailsOpen(false);
+          this.cacheDetailsBtnEl?.focus();
+          return;
+        }
         if (this.isMemoryDrawerOpen) {
           this.closeMemoryDrawer();
           return;
