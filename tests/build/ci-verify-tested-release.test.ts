@@ -10,6 +10,7 @@ const candidate = '1'.repeat(40);
 const testSha = '2'.repeat(40);
 const testedTree = '3'.repeat(40);
 const differentTree = '4'.repeat(40);
+const recentWorkflow = `${prefix}/actions/workflows/deploy.yml/runs?branch=test&event=push&per_page=30`;
 const workflow = `${prefix}/actions/workflows/deploy.yml/runs?branch=test&event=push&status=success&per_page=30`;
 const gitPath = (sha: string) => `${prefix}/git/commits/${sha}`;
 const jobsPath = (runId: number, attempt: number) => `${prefix}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=20`;
@@ -44,17 +45,38 @@ const check = (get: ReturnType<typeof api>, commit = candidate) =>
 describe('production promotion from a full test push', () => {
   it('accepts the same Git tree after a squash changed the SHA, including a successful rerun', async () => {
     const get = api({
-      [workflow]: { workflow_runs: [run] },
+      [recentWorkflow]: { workflow_runs: [run] },
       [gitPath(testSha)]: { sha: testSha, tree: { sha: testedTree } },
       [jobsPath(42, 2)]: { jobs: [job] },
     });
     await expect(check(get)).resolves.toEqual({ runId: 42, runAttempt: 2, testCommit: testSha });
-    expect(get.mock.calls.map(([path]) => path)).toEqual([workflow, gitPath(testSha), jobsPath(42, 2)]);
+    expect(get.mock.calls.map(([path]) => path)).toEqual([recentWorkflow, gitPath(testSha), jobsPath(42, 2)]);
+  });
+
+  it('finds a completed successful push even when GitHub omits it from the status=success index, and falls back when recent runs are all non-success', async () => {
+    const getRecentOnly = api({
+      [recentWorkflow]: { workflow_runs: [run] },
+      [workflow]: { workflow_runs: [] },
+      [gitPath(testSha)]: { sha: testSha, tree: { sha: testedTree } },
+      [jobsPath(42, 2)]: { jobs: [job] },
+    });
+    await expect(check(getRecentOnly)).resolves.toEqual({ runId: 42, runAttempt: 2, testCommit: testSha });
+    expect(getRecentOnly.mock.calls.map(([path]) => path)).toEqual([recentWorkflow, gitPath(testSha), jobsPath(42, 2)]);
+
+    const failedRuns = Array.from({ length: 30 }, (_, i) => ({ ...run, id: 200 + i, conclusion: 'failure' }));
+    const getFallback = api({
+      [recentWorkflow]: { workflow_runs: failedRuns },
+      [workflow]: { workflow_runs: [run] },
+      [gitPath(testSha)]: { sha: testSha, tree: { sha: testedTree } },
+      [jobsPath(42, 2)]: { jobs: [job] },
+    });
+    await expect(check(getFallback)).resolves.toEqual({ runId: 42, runAttempt: 2, testCommit: testSha });
+    expect(getFallback.mock.calls.map(([path]) => path)).toEqual([recentWorkflow, workflow, gitPath(testSha), jobsPath(42, 2)]);
   });
 
   it('uses an exact commit match without more commit lookups', async () => {
     const get = api({
-      [workflow]: { workflow_runs: [run] },
+      [recentWorkflow]: { workflow_runs: [run] },
       [jobsPath(42, 2)]: { jobs: [job] },
     });
     await expect(check(get, testSha)).resolves.toMatchObject({ runId: 42 });
@@ -63,11 +85,12 @@ describe('production promotion from a full test push', () => {
 
   it('rejects a similar PR head if the checkout merge tree differs', async () => {
     const get = api({
+      [recentWorkflow]: { workflow_runs: [run] },
       [workflow]: { workflow_runs: [run] },
       [gitPath(testSha)]: { sha: testSha, tree: { sha: differentTree } },
     });
     await expect(check(get)).resolves.toBeNull();
-    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledTimes(3);
   });
 
   it.each([
@@ -76,9 +99,12 @@ describe('production promotion from a full test push', () => {
     { repository: { full_name: 'someone/CloudSSH' } }, { path: '.github/workflows/other.yml' },
     { status: 'in_progress' }, { conclusion: 'cancelled' }, { run_attempt: 0 },
   ])('does not qualify an untrusted or incomplete source: %j', async variation => {
-    const get = api({ [workflow]: { workflow_runs: [{ ...run, ...variation }] } });
+    const get = api({
+      [recentWorkflow]: { workflow_runs: [{ ...run, ...variation }] },
+      [workflow]: { workflow_runs: [{ ...run, ...variation }] },
+    });
     await expect(check(get)).resolves.toBeNull();
-    expect(get).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -88,31 +114,39 @@ describe('production promotion from a full test push', () => {
     { ...job, steps: job.steps.map(step => step.name === fullE2E ? { ...step, conclusion: 'cancelled' } : step) },
     { ...job, steps: job.steps.filter(step => step.name !== testDeployment) },
   ])('does not qualify incomplete or unrelated attempt metadata: %j', async badJob => {
-    const get = api({ [workflow]: { workflow_runs: [run] }, [jobsPath(42, 2)]: { jobs: [badJob] } });
+    const get = api({
+      [recentWorkflow]: { workflow_runs: [run] },
+      [workflow]: { workflow_runs: [run] },
+      [jobsPath(42, 2)]: { jobs: [badJob] },
+    });
     await expect(check(get, testSha)).resolves.toBeNull();
   });
 
   it.each(['chromium', 'skip'])('ignores a passing reduced %s run and only accepts a matching full run', async profile => {
     const debugSteps = job.steps.map(step => step.name === fullE2E ? { ...step, conclusion: 'skipped' } : step);
     if (profile === 'chromium') debugSteps.push({ name: `${fullE2E} (Chromium only)`, status: 'completed', conclusion: 'success' });
-    const skippedProof = { [workflow]: { workflow_runs: [run] }, [jobsPath(42, 2)]: { jobs: [{ ...job, steps: debugSteps }] } };
+    const skippedProof = {
+      [recentWorkflow]: { workflow_runs: [run] },
+      [workflow]: { workflow_runs: [run] },
+      [jobsPath(42, 2)]: { jobs: [{ ...job, steps: debugSteps }] },
+    };
     await expect(check(api(skippedProof), testSha)).resolves.toBeNull();
 
     const old = { ...run, id: 41, run_attempt: 1 };
     const full = { ...job, run_id: old.id, run_attempt: old.run_attempt };
     const get = api({
       ...skippedProof,
-      [workflow]: { workflow_runs: [run, old] },
+      [recentWorkflow]: { workflow_runs: [run, old] },
       [jobsPath(41, 1)]: { jobs: [full] },
     });
     await expect(check(get, testSha)).resolves.toMatchObject({ runId: 41, runAttempt: 1 });
   });
 
   it('fails closed if GitHub is unreachable or its evidence is malformed', async () => {
-    await expect(check(api({ [workflow]: new Error('GitHub API unavailable') }))).rejects.toThrow('GitHub API unavailable');
-    await expect(check(api({ [workflow]: { workflow_runs: null } }))).rejects.toThrow('Invalid GitHub workflow run response');
+    await expect(check(api({ [recentWorkflow]: new Error('GitHub API unavailable') }))).rejects.toThrow('GitHub API unavailable');
+    await expect(check(api({ [recentWorkflow]: { workflow_runs: null } }))).rejects.toThrow('Invalid GitHub workflow run response');
     const get = api({
-      [workflow]: { workflow_runs: [run] },
+      [recentWorkflow]: { workflow_runs: [run] },
       [gitPath(testSha)]: { sha: candidate, tree: { sha: testedTree } },
     });
     await expect(check(get)).rejects.toThrow('Invalid GitHub Git commit response');
@@ -121,12 +155,13 @@ describe('production promotion from a full test push', () => {
   it('caps the run search and ignores a commit GitHub no longer supplies', async () => {
     const limited = Array.from({ length: 30 }, (_, i) => ({ ...run, id: 100 + i }));
     const get = api({
+      [recentWorkflow]: { workflow_runs: [...limited, { ...run, head_sha: candidate }] },
       [workflow]: { workflow_runs: [...limited, { ...run, head_sha: candidate }] },
       [gitPath(testSha)]: null,
     });
     await expect(check(get)).resolves.toBeNull();
-    expect(get).toHaveBeenCalledTimes(2);
-    expect(get).toHaveBeenLastCalledWith(gitPath(testSha), { allowMissing: true });
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(get).toHaveBeenLastCalledWith(workflow);
   });
 
   it('refuses a checkout different from the GitHub event SHA before requesting evidence', () => {
@@ -145,7 +180,10 @@ describe('production promotion from a full test push', () => {
     const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     const mockFetch = `data:text/javascript,${encodeURIComponent(`
       globalThis.fetch = async input => {
-        if (String(input) !== 'https://api.github.com${workflow}') throw Error('unexpected wait request');
+        const url = String(input);
+        if (url !== 'https://api.github.com${recentWorkflow}' && url !== 'https://api.github.com${workflow}') {
+          throw Error('unexpected wait request');
+        }
         return Response.json({ workflow_runs: [] });
       };
     `)}`;
