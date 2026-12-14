@@ -66,6 +66,32 @@ describe('AgentCore Responses delivery and context', () => {
     expect(requests[1].prompt_cache_key).toBe(requests[0].prompt_cache_key);
   });
 
+  it('remembers omitted optional parameters across turns in the same conversation and resets them on new chat', async () => {
+    const { agent } = setup();
+    const requests: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(init?.body as string);
+      const n = requests.push(body);
+      if (n === 1) {
+        return Response.json({ error: {
+          type: 'invalid_request_error', code: 'invalid_request_error', param: null,
+          message: 'invalid_request_error: parallel_tool_calls is not supported',
+        } }, { status: 400 });
+      }
+      return reply(`resp_${n}`, 'Done', [], body);
+    });
+    await agent.handleAgentStart('1', 'Turn 1');
+    await agent.handleAgentStart('1', 'Turn 2');
+    expect(requests).toHaveLength(3);
+    expect(requests[0].parallel_tool_calls).toBe(false);
+    expect(requests[1]).not.toHaveProperty('parallel_tool_calls');
+    expect(requests[2]).not.toHaveProperty('parallel_tool_calls');
+    agent.resetSession();
+    await agent.handleAgentStart('1', 'Fresh chat');
+    expect(requests).toHaveLength(4);
+    expect(requests[3].parallel_tool_calls).toBe(false);
+  });
+
   it('reports a rejected developer role without changing the format of later tasks', async () => {
     const { agent, frames } = setup();
     const requests: any[] = [];

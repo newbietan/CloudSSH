@@ -118,6 +118,7 @@ describe('Bounded, explicit capability fallback', () => {
     { detail: 'Unsupported file type in the vector store.' },
     { message: 'Unsupported file type in the vector store.' },
     { message: 'The vector store is not supported.' },
+    { message: 'invalid_request_error: The vector store is not supported.' },
     { type: 'unsupported_parameter', param: 'store' },
     { param: 'input[1].role', message: 'Unsupported role. Do not include extra messages.' },
   ])('does not learn optional parameters from diagnostic hints or unrelated prose: %j', async error => {
@@ -135,6 +136,8 @@ describe('Bounded, explicit capability fallback', () => {
     "Unknown parameter: 'include'. See instructions for supported parameters.",
     "The parameter 'include' is not supported.",
     "This endpoint does not support the 'include' parameter.",
+    'invalid_request_error: invalid_request_error: include is not supported',
+    'json: unknown field "include"',
   ])('omits only the explicitly named option in a message without param: %s', async message => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(Response.json({ error: { message } }, { status: 422 }))
@@ -145,6 +148,23 @@ describe('Bounded, explicit capability fallback', () => {
     expect(original).toHaveProperty('include');
     delete original.include;
     expect(retry).toEqual(original);
+  });
+
+  it('omits an optional parameter when a provider prefixes the rejection with invalid_request_error', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ error: {
+        type: 'invalid_request_error', code: 'invalid_request_error', param: null,
+        message: 'invalid_request_error: invalid_request_error: parallel_tool_calls is not supported',
+      } }, { status: 400 }))
+      .mockResolvedValueOnce(complete());
+    await new ResponsesClient(aiConfig).create(request, signal());
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [first, retry] = fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+    expect(first).not.toHaveProperty('truncation');
+    expect(first.parallel_tool_calls).toBe(false);
+    expect(retry).not.toHaveProperty('parallel_tool_calls');
+    expect(retry.store).toBe(false);
+    expect(retry.prompt_cache_key).toBe('cache-example');
   });
 
   it('does not retry or change the layout after a streaming failure', async () => {
@@ -200,7 +220,7 @@ describe('Bounded, explicit capability fallback', () => {
     expect(bodies[4]).toHaveProperty('prompt_cache_key'); // no cross-provider/global capability cache
   });
 
-  it.each(['truncation', 'include', 'parallel_tool_calls', 'tool_choice'])('can omit explicitly unsupported %s', async param => {
+  it.each(['include', 'parallel_tool_calls', 'tool_choice'])('can omit explicitly unsupported %s', async param => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(unsupported(param)).mockResolvedValueOnce(complete());
     await new ResponsesClient(aiConfig).create(request, signal());
     const first = JSON.parse(fetch.mock.calls[0][1]!.body as string);
@@ -255,14 +275,14 @@ describe('Bounded, explicit capability fallback', () => {
   });
 
   it('bounds a sequence of distinct unsupported options to six compatibility corrections', async () => {
-    const options = ['prompt_cache_key', 'truncation', 'include', 'parallel_tool_calls', 'tool_choice', 'tools[0].strict'];
+    const options = ['store', 'prompt_cache_key', 'include', 'parallel_tool_calls', 'tool_choice', 'tools[0].strict'];
     let index = 0;
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       index < options.length ? unsupported(options[index++]) : complete());
     await new ResponsesClient(aiConfig).create(request, signal());
     expect(fetch).toHaveBeenCalledTimes(7);
     const final = JSON.parse(fetch.mock.calls[6][1]!.body as string);
-    expect(final.store).toBe(false);
+    expect(final).not.toHaveProperty('store');
     expect(final.tools[0].strict).toBe(false);
   });
 

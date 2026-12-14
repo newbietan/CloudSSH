@@ -13,13 +13,14 @@ function parameter(value: unknown): Parameter | undefined {
 
 function isUnsupported(code: unknown, message: string): boolean {
   return (typeof code === 'string' && /^unsupported_(parameter|value|feature)$/.test(code)) ||
-    /\b(unsupported|not supported|not support|unrecognized parameter|unknown parameter)\b/i.test(message);
+    /\b(unsupported|not supported|not support|unrecognized (?:parameter|option|field)|unknown (?:parameter|option|field))\b/i.test(message);
 }
 
 /** Only infer the name next to the rejection, never a word elsewhere (e.g. “vector store”). */
 function rejectedOption(message: string): Parameter | undefined {
-  const prefix = /\b(?:unsupported|unrecognized|unknown|not support)(?: the)?(?: parameter| option| field| value)?[\s:]+['"`]?([\w.]+)\b/i;
-  const suffix = /(?:^|['"`]|\bparameter )([\w.]+)['"`]?(?: parameter)?(?: is)? not supported\b/i;
+  const name = /([\w.]+(?:\[\d+\]\.[\w.]+)?)/.source;
+  const prefix = new RegExp(`\\b(?:unsupported|unrecognized|unknown|not support)(?: the)?(?: parameter| option| field| value)?[\\s:]+['"\`]?${name}\\b`, 'i');
+  const suffix = new RegExp(`(?:^|[:;]\\s*|['"\`]|\\b(?:parameter|option|field)\\s+)${name}['"\`]?(?:\\s+(?:parameter|option|field))?(?:\\s+is)?\\s+not supported\\b`, 'i');
   const match = prefix.exec(message) ?? suffix.exec(message);
   return parameter(match?.[1].toLowerCase());
 }
@@ -77,7 +78,7 @@ export function providerError(value: unknown): {
   let param = parameter(raw.param);
   if (explicitlyUnsupported) {
     if (param === 'tools' && /\bstrict\b/i.test(message)) param = 'tools.strict';
-    if (raw.param == null) param = rejectedOption(message);
+    if (raw.param == null || raw.param === '') param = rejectedOption(message);
   }
   const diagnostics = normalizeResponseDiagnostics({ parameter: param, providerCode: code });
   return { diagnostics, ...(explicitlyUnsupported && param ? { unsupported: param } : {}) };

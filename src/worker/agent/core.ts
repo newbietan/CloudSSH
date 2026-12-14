@@ -70,6 +70,7 @@ export class AgentCore {
   private requestId?: string;
   private recovery = emptyAgentSessionState();
   private boundConfig: AIConfig | null = null;
+  private unsupportedOptions = new Set<string>();
   private config: AgentConfig;
   private loopTimeout: ReturnType<typeof setTimeout> | null = null;
   private toolExecutor: ToolExecutor;
@@ -127,6 +128,7 @@ export class AgentCore {
     this.context = new AgentContext();
     this.state = { status: 'idle', iteration: 0 };
     this.boundConfig = null;
+    this.unsupportedOptions = new Set();
     this.environment = '';
   }
 
@@ -249,7 +251,7 @@ export class AgentCore {
         max_output_tokens: aiConfig.max_output_tokens ?? undefined,
       } : undefined);
       let narrowedContext = false;
-      const client = new ResponsesClient({ ...aiConfig, ...budgets }, context.conversationId);
+      const client = new ResponsesClient({ ...aiConfig, ...budgets }, context.conversationId, this.unsupportedOptions);
       if (this.boundConfig && (this.boundConfig.base_url !== client.baseUrl ||
         this.boundConfig.model !== aiConfig.model || this.boundConfig.api_key !== aiConfig.api_key ||
         this.boundConfig.context_window !== budgets.context_window ||

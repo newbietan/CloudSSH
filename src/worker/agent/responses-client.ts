@@ -265,10 +265,13 @@ async function readJsonBody(response: Response, signal: AbortSignal, limit: numb
 
 export class ResponsesClient {
   readonly baseUrl: string;
-  private unsupported = new Set<string>();
   private budgets: AIModelBudgets;
 
-  constructor(private readonly config: AIConfig, private readonly conversationId?: string) {
+  constructor(
+    private readonly config: AIConfig,
+    private readonly conversationId?: string,
+    private readonly unsupported = new Set<string>(),
+  ) {
     try {
       this.baseUrl = normalizeAIBaseUrl(config.base_url);
     } catch {
@@ -299,8 +302,8 @@ export class ResponsesClient {
       max_output_tokens: Math.min(request.max_output_tokens, this.budgets.max_output_tokens),
     };
     // Keep store:false when the provider understands it. Omit the field if it rejects it; never flip to true.
+    // Omit truncation (API default is disabled) to avoid 400s on compatible gateways that do not accept it.
     if (!this.unsupported.has('store')) payload.store = false;
-    if (!this.unsupported.has('truncation')) payload.truncation = 'disabled'; // API default is disabled.
     if (!this.unsupported.has('include')) payload.include = ['reasoning.encrypted_content'];
     if (request.prompt_cache_key && !this.unsupported.has('prompt_cache_key')) {
       payload.prompt_cache_key = request.prompt_cache_key;
@@ -323,7 +326,7 @@ export class ResponsesClient {
     if (parameter === 'tools.strict') return Boolean(payload.tools);
     if (parameter === 'text.format') return Boolean(payload.text);
     if (parameter === 'reasoning' || parameter === 'reasoning.effort') return Boolean(payload.reasoning);
-    return ['store', 'prompt_cache_key', 'truncation', 'parallel_tool_calls', 'tool_choice', 'include'].includes(parameter) &&
+    return ['store', 'prompt_cache_key', 'parallel_tool_calls', 'tool_choice', 'include'].includes(parameter) &&
       Object.hasOwn(payload, parameter);
   }
 

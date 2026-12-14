@@ -192,10 +192,10 @@ describe('Responses protocol and execution boundary', () => {
 
   it('never sends storage/chaining overrides supplied at runtime', async () => {
     const mock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response: responseObject('resp_1') }]));
-    await new ResponsesClient(aiConfig).create({ ...request, store: true, previous_response_id: 'ignored' } as any, new AbortController().signal);
+    await new ResponsesClient(aiConfig).create({ ...request, store: true, truncation: 'auto', previous_response_id: 'ignored' } as any, new AbortController().signal);
     const sent = JSON.parse(mock.mock.calls[0][1]?.body as string);
     expect(sent.store).toBe(false);
-    expect(sent.truncation).toBe('disabled');
+    expect(sent).not.toHaveProperty('truncation');
     expect(sent).not.toHaveProperty('previous_response_id');
   });
 
