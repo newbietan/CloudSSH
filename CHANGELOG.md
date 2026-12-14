@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.15.1] - 2026-12-14
+
+### Fixed
+
+- **发布校验规避 GitHub Actions 索引漏录**。`scripts/ci-verify-tested-release.mjs` 优先读取未按 `status=success` 过滤的近期 `test` 推送记录，并在本地严格校验 `completed/success` 与全部必需验证步骤，未命中时再回退查询 `status=success`，解决 GitHub 二级索引偶发漏录导致 `Verify tested release` 误判的问题。
+
 ## [2.15.0] - 2026-12-14
 
 ### Added
