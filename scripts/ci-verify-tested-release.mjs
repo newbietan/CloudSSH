@@ -76,21 +76,32 @@ export async function findTestValidation({ repository, commit, tree, get, sleep 
     throw new Error('Invalid repository or commit metadata.');
   }
   const root = `/repos/${repository}`;
-  const data = await get(
-    `${root}/actions/workflows/deploy.yml/runs?branch=test&event=push&status=success&per_page=${MAX_RUNS}`
-  );
-  if (!Array.isArray(data?.workflow_runs)) throw new Error('Invalid GitHub workflow run response.');
-  const candidates = data.workflow_runs.slice(0, MAX_RUNS).filter(run =>
-    isTestPush(run, repository) && run.status === 'completed' && run.conclusion === 'success'
-  );
   const trees = new Map([[commit, tree]]);
-  // Exact commit matches are common after syncing branches. Squashes can use a different SHA.
-  candidates.sort((a, b) => Number(b.head_sha === commit) - Number(a.head_sha === commit));
-  for (const run of candidates) {
-    if (!trees.has(run.head_sha)) trees.set(run.head_sha, await commitTree(root, run.head_sha, get));
-    if (trees.get(run.head_sha) !== tree) continue;
-    const result = await verifyAttempt(root, run, { get, sleep, log });
-    if (result) return result;
+  const checkedAttempts = new Set();
+  // GitHub's status=success secondary index can omit a recently completed run while the unfiltered
+  // branch/event list already reports status=completed, conclusion=success. Check the recent push
+  // list first, then fall back to status=success in case >30 non-success pushes occurred.
+  const queries = [
+    `${root}/actions/workflows/deploy.yml/runs?branch=test&event=push&per_page=${MAX_RUNS}`,
+    `${root}/actions/workflows/deploy.yml/runs?branch=test&event=push&status=success&per_page=${MAX_RUNS}`,
+  ];
+  for (const query of queries) {
+    const data = await get(query);
+    if (!Array.isArray(data?.workflow_runs)) throw new Error('Invalid GitHub workflow run response.');
+    const candidates = data.workflow_runs.slice(0, MAX_RUNS).filter(run =>
+      isTestPush(run, repository) && run.status === 'completed' && run.conclusion === 'success'
+    );
+    // Exact commit matches are common after syncing branches. Squashes can use a different SHA.
+    candidates.sort((a, b) => Number(b.head_sha === commit) - Number(a.head_sha === commit));
+    for (const run of candidates) {
+      const attemptKey = `${run.id}:${run.run_attempt}`;
+      if (checkedAttempts.has(attemptKey)) continue;
+      checkedAttempts.add(attemptKey);
+      if (!trees.has(run.head_sha)) trees.set(run.head_sha, await commitTree(root, run.head_sha, get));
+      if (trees.get(run.head_sha) !== tree) continue;
+      const result = await verifyAttempt(root, run, { get, sleep, log });
+      if (result) return result;
+    }
   }
   return null;
 }
