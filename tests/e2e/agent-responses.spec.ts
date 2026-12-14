@@ -166,6 +166,7 @@ test('expands cache read/write breakdown and does not fabricate uncached counts 
   await expect(details).toBeHidden();
   await btn.click();
   await expect(details).toBeVisible();
+  expect(await details.evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
   await expect(details).toContainText('95.2%');
   await expect(details).toContainText('50,000');
   await expect(details).toContainText('43,200');

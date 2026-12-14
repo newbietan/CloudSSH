@@ -4328,7 +4328,7 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 .agent-cache-details-btn:hover,
 .agent-cache-details-btn[aria-expanded='true'] {
   color: var(--on-surface);
-  background: var(--surface-variant);
+  background: var(--bg-elevated, var(--bg-surface));
 }
 .agent-cache-details-btn .material-symbols-outlined {
   font-size: 14px;
@@ -4337,14 +4337,16 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   position: absolute;
   left: 0;
   bottom: calc(100% + 6px);
-  z-index: 30;
+  z-index: 40;
   width: min(260px, 100%);
   padding: 10px 12px;
   border-radius: var(--control-radius, 10px);
-  border: 1px solid var(--outline-variant);
-  background: var(--surface-container-high, var(--surface));
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--bg-elevated, var(--bg-surface, var(--bg)));
   color: var(--on-surface);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--shadow-modal, 0 10px 28px rgba(0, 0, 0, 0.45));
+  -webkit-backdrop-filter: var(--app-modal-filter, none);
+  backdrop-filter: var(--app-modal-filter, none);
   font-size: 11.5px;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
@@ -4372,8 +4374,7 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 .agent-cache-details-divider {
   height: 1px;
   margin: 6px 0;
-  background: var(--outline-variant);
-  opacity: 0.6;
+  background: var(--border);
 }
 
 /* Agent send button */
