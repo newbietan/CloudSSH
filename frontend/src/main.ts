@@ -32,8 +32,8 @@ import { customThemeModal, customThemeStore } from './custom-theme-manager';
 import { requestCloudflareSshCertificate } from './cf-ssh-ca';
 import { notify } from './ui-feedback';
 import { initVersionNotice } from './version-notice';
+import { initPwa } from './pwa';
 import { McpManager } from './mcp-manager';
-import { MobileDevicesManager } from './mobile-devices';
 import { rdpEntryId, RdpWorkspace } from './rdp-workspace';
 import { serverOwnerKey } from './server-removal';
 import { mountAssistantIcons } from './assistant-icons';
@@ -59,7 +59,6 @@ const snippetManager = new SnippetManager({
   onStateChange: () => syncDrawerSegmentedControl(),
 });
 
-const mobileDevicesManager = new MobileDevicesManager();
 const mcpManager = new McpManager(() => {
   if (!isLoggedIn || sharedSessionMode) return null;
   const tab = tabManager?.getActiveTab();
@@ -297,7 +296,6 @@ function showAuthSection(): boolean {
     bindingButton.onclick = null;
   }
   mcpManager.setIdentity(null);
-  mobileDevicesManager.setIdentity(null);
   if (!appConfig) return false;
   if (window.crossOriginIsolated && appConfig.rdpEnabled && location.search !== '?signin') {
     // A signed-out page needs the ordinary non-isolated document for OAuth/Turnstile.
@@ -338,7 +336,6 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
   bindingButton.hidden = !canManageAdminBinding;
   bindingButton.onclick = canManageAdminBinding ? () => void openAdminGitHubBinding(config) : null;
   mcpManager.setIdentity(serverOwnerKey(user), config.authMode);
-  mobileDevicesManager.setIdentity(config.mobilePairingEnabled === true ? `${serverOwnerKey(user)}:${user.id}` : null);
   const previousGithubId = currentGithubId;
   isLoggedIn = true;
   currentGithubId = user.github_id;
@@ -1109,7 +1106,6 @@ async function init(): Promise<void> {
 
   initTerminalDrawerControl();
   mcpManager.init();
-  mobileDevicesManager.init();
   initMobileDrawerButtons();
 
   document.addEventListener('cloudssh:active-terminal-change', () => {
@@ -1158,6 +1154,8 @@ async function init(): Promise<void> {
     finishAppLoading();
     return;
   }
+
+  initPwa();
 
   // #password-setup：单管理员密码登录生成器直路由（全模式可用）。GitHub 模式
   // 页脚不展示生成器入口（升级零感知），切换密码模式/轮换密码均经此 URL

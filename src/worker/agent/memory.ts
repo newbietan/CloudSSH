@@ -12,7 +12,7 @@ export async function distillMemory(config: AIConfig, task: MemoryTask, memory: 
   const latest = memory.workLogs[0];
   const recent = latest && Date.now() - latest.updated_at <= CONSECUTIVE_TASK_WINDOW_MS ? [latest] : [];
   const input = JSON.stringify({ goal: task.goal, conversation: task.conversation,
-    serverMemory: formatServerMemoryForPrompt({ ...memory, workLogs: recent }, task.locale, Date.now(), task.timezone) });
+    serverMemory: formatServerMemoryForPrompt({ ...memory, workLogs: recent }, task.locale, Date.now(), task.timezone, { includeCurrentTime: true }) });
   const response = await new ResponsesClient(config).create({ purpose: 'memory', stream: false,
     instructions: MEMORY_DISTILLATION_PROMPT + '\nJSON Schema:\n' + JSON.stringify(MEMORY_FORMAT.schema),
     input: [observation('conversation to remember', input)], text: { format: MEMORY_FORMAT },

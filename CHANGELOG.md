@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.15.0] - 2026-12-14
+
+### Added
+
+- **移动端可安装 PWA 与离线重试页**。内置 `manifest.webmanifest`、启动图标及无缓存 Service Worker（仅处理同源根路径断网重试，保留 URL fragment，不向 Cache Storage 写入网页、API 数据、凭据或终端输出）；仅在 iPhone、iPad 与 Android 提供站内「添加到主屏幕」安装入口与三语引导，桌面浏览器交由地址栏安装图标处理。
+- **Agent 实时缓存命中率与读写明细**。输入框下方实时显示主模型任务的累计缓存命中率，区分「服务商未报告」「无可计算的输入」与 `0%`，并在短线恢复时同步保留；点击 `ⓘ` 可展开查看最近一次调用命中率、输入 Token、缓存读取、缓存写入（支持 `input_tokens_details.cache_write_tokens`；未报告时不反推未缓存输入）及调用报告比。
+
+### Changed
+
+- **Agent 提示词缓存前缀稳定与分层重排**。主对话固定把可信系统指令放在首条 `developer` 输入项，不重复发送顶层 `instructions`；新会话按稳定度从高到低依次放置服务器环境、去除首行秒级时间锚点的服务器记忆、终端观察、任务时间与用户输入，提升多步工具调用与同服务器跨会话的 KV 缓存复用。
+- **Responses API 可选参数兼容增强**。默认不再发送规范默认值 `truncation: "disabled"`（兼容 Moonshot/Kimi 等严格校验网关）；可选参数降级改为单次请求内试探、仅在获得有效响应后按用途（主对话 / 上下文摘要）提交到当前会话；`tools.strict` 被拒时直接省略该键，并收紧错误文案参数提取边界以防连字符字段误删 `store: false`。
+- **服务商限流、额度与过载错误提示**。在 Worker 侧将 `rate_limit_exceeded`（含 HTTP 429 与 SSE 流内限流）、`insufficient_quota`、`overloaded_error` 归类为正式错误码，保持 `DEBUG_MODE` 诊断隔离边界的同时向普通前端与短线恢复展示清晰的三语提示。
+
+### Fixed
+
+- **移动端前后台恢复与账号一致性**。回到前台时即时复核当前登录账号与 SSH/Windows 列表，移除 10 秒冷却并确保请求期间切回后台不会丢弃已确认的换号结果；确认换号后清空旧用户名并锁定添加服务器、凭据库与账号设置入口。
+- **缓存明细浮层交互与视觉修复**。使用主题变量修复浮层透明叠字问题，按 `Escape` 优先关闭明细浮层而不再误关 Agent 侧栏。
+
+### Removed
+
+- **移除原生 App 预览版配对与授权体系**。下线移动设备管理界面及原生同步后端，旧 `/api/mobile/*` 接口统一返回 HTTP 410；`wrangler.toml` 追加 Durable Object `v6` 迁移永久清理 `MobileAuthDO` 设备授权记录（账户与服务器数据仍完整保留在 `UserDBDO`）。曾使用原生预览版的用户升级后请改用移动端浏览器「安装 CloudSSH」PWA。
+
 ## [2.14.9] - 2026-12-11
 
 ### Changed

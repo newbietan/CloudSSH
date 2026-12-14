@@ -80,6 +80,157 @@ describe('Native stateless Responses compatibility', () => {
 });
 
 describe('Bounded, explicit capability fallback', () => {
+  it.each([
+    { status: 400, body: { error: { code: 'unsupported_value', param: 'input[0].role' } } },
+    { status: 422, body: { error: { code: 'invalid_value', param: 'input.0.role',
+      message: "Invalid value: 'developer'. Supported values are user and assistant.",
+    } } },
+    { status: 400, body: { error: { message: 'Unsupported role: developer' } } },
+    { status: 400, body: { detail: 'Unsupported role: developer. The gateway does not store prompts.' } },
+    { status: 400, body: { error: { type: 'unsupported_value', param: 'input[0].role' } } },
+    { status: 400, body: { error: { code: 'missing_required_parameter', param: 'instructions' } } },
+    { status: 422, body: { detail: 'Instructions are required.' } },
+  ])('returns a format error without retrying a rejected leading instruction ($status, $body)', async ({ status, body }) => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(body, { status }));
+    await expect(new ResponsesClient(aiConfig).create(request, signal())).rejects.toMatchObject({
+      code: 'responses_instruction_format', status,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const initial = JSON.parse(fetch.mock.calls[0][1]!.body as string);
+    expect(initial.input).toEqual([{ role: 'developer', content: request.instructions }, ...request.input]);
+    expect(initial).not.toHaveProperty('instructions');
+    expect(initial.store).toBe(false);
+  });
+
+  it.each([
+    { status: 400, code: 'unsupported_value', param: 'input[1].role', message: 'Unsupported role: developer' },
+    { status: 400, code: 'unsupported_parameter', param: 'instructions', message: 'Unknown parameter: instructions' },
+    { status: 400, code: 'context_length_exceeded', param: 'input[0].role', message: 'Unsupported role: developer' },
+    { status: 401, code: 'unsupported_value', param: 'input[0].role', message: 'Unsupported role: developer' },
+    { status: 400, code: 'invalid_request_error', param: 'input', message: 'example text: Instructions are required.' },
+  ])('does not change layout for unrelated role/field failures ($code/$param, $status)', async ({ status, ...error }) => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ error }, { status }));
+    await expect(new ResponsesClient(aiConfig).create(request, signal())).rejects.toMatchObject({ code: 'responses_http', status });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { detail: 'Unsupported file type in the vector store.' },
+    { message: 'Unsupported file type in the vector store.' },
+    { message: 'The vector store is not supported.' },
+    { message: 'invalid_request_error: The vector store is not supported.' },
+    { message: 'json: unknown field "store-metadata"' },
+    { message: 'Unknown parameter: store-metadata' },
+    { message: 'Unknown parameter: store.metadata' },
+    { message: 'invalid_request_error: store-metadata is not supported' },
+    { type: 'unsupported_parameter', param: 'store' },
+    { param: 'input[1].role', message: 'Unsupported role. Do not include extra messages.' },
+  ])('does not learn optional parameters from diagnostic hints or unrelated prose: %j', async error => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(error, { status: 400 }))
+      .mockResolvedValueOnce(complete());
+    const client = new ResponsesClient(aiConfig);
+    await expect(client.create(request, signal())).rejects.toMatchObject({ code: 'responses_http' });
+    expect(fetch).toHaveBeenCalledOnce();
+    await client.create(request, signal());
+    expect(fetch.mock.calls[1][1]?.body).toBe(fetch.mock.calls[0][1]?.body);
+  });
+
+  it.each([
+    "Unknown parameter: 'include'. See instructions for supported parameters.",
+    "The parameter 'include' is not supported.",
+    "This endpoint does not support the 'include' parameter.",
+    'invalid_request_error: invalid_request_error: include is not supported',
+    'json: unknown field "include"',
+  ])('omits only the explicitly named option in a message without param: %s', async message => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ error: { message } }, { status: 422 }))
+      .mockResolvedValueOnce(complete());
+    await new ResponsesClient(aiConfig).create(request, signal());
+    const [original, retry] = fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+    expect(original.store).toBe(false);
+    expect(original).toHaveProperty('include');
+    delete original.include;
+    expect(retry).toEqual(original);
+  });
+
+  it('omits an optional parameter when a provider prefixes the rejection with invalid_request_error', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ error: {
+        type: 'invalid_request_error', code: 'invalid_request_error', param: null,
+        message: 'invalid_request_error: invalid_request_error: parallel_tool_calls is not supported',
+      } }, { status: 400 }))
+      .mockResolvedValueOnce(complete());
+    await new ResponsesClient(aiConfig).create(request, signal());
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [first, retry] = fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+    expect(first).not.toHaveProperty('truncation');
+    expect(first.parallel_tool_calls).toBe(false);
+    expect(retry).not.toHaveProperty('parallel_tool_calls');
+    expect(retry.store).toBe(false);
+    expect(retry.prompt_cache_key).toBe('cache-example');
+  });
+
+  it('does not retry or change the layout after a streaming failure', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([
+      { type: 'response.output_text.delta', delta: 'Partial' },
+      { type: 'error', error: { code: 'unsupported_value', param: 'input[0].role' } },
+    ]));
+    const onText = vi.fn();
+    await expect(new ResponsesClient(aiConfig).create(request, signal(), onText)).rejects.toMatchObject({
+      code: 'responses_failed', diagnostics: { stage: 'stream' },
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(onText).toHaveBeenCalledExactlyOnceWith('Partial');
+  });
+
+  it('keeps auxiliary prompts in their original format and does not recast their errors', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ detail: 'Instructions are required' }, { status: 400 }))
+      .mockResolvedValueOnce(complete());
+    const client = new ResponsesClient(aiConfig);
+    await expect(client.create({ ...request, purpose: 'checkpoint', stream: false }, signal()))
+      .rejects.toMatchObject({ code: 'responses_http' });
+    await client.create(request, signal());
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [checkpoint, main] = fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+    expect(checkpoint.instructions).toBe(request.instructions);
+    expect(checkpoint.input).toEqual(request.input);
+    expect(main.input[0]).toEqual({ role: 'developer', content: request.instructions });
+  });
+
+  it('commits omitted options only after a retry succeeds, and isolates capabilities by purpose', async () => {
+    const bodies: any[] = [];
+    let call = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(JSON.parse(init!.body as string));
+      call++;
+      // Call 1: main rejects prompt_cache_key; Call 2: retry still fails with 400 (must NOT commit!).
+      if (call === 1) return unsupported('prompt_cache_key');
+      if (call === 2) return Response.json({ error: { code: 'invalid_request_error', message: 'other failure' } }, { status: 400 });
+      // Call 3: next main call must still send prompt_cache_key and succeed.
+      if (call === 3) return complete();
+      // Call 4: checkpoint rejects include; Call 5: retry without include succeeds (commits only for checkpoint).
+      if (call === 4) return unsupported('include');
+      if (call === 5) return Response.json(responseObject('resp_cp', 'summary'));
+      // Call 6: subsequent main call must still include `include`.
+      return complete();
+    });
+    const client = new ResponsesClient(aiConfig);
+    await expect(client.create(request, signal())).rejects.toMatchObject({ code: 'responses_http', status: 400 });
+    await client.create(request, signal());
+    expect(bodies[0]).toHaveProperty('prompt_cache_key');
+    expect(bodies[1]).not.toHaveProperty('prompt_cache_key');
+    expect(bodies[2]).toHaveProperty('prompt_cache_key');
+
+    await client.create({ ...request, purpose: 'checkpoint', stream: false, tools: undefined }, signal());
+    expect(bodies[3]).toHaveProperty('include');
+    expect(bodies[4]).not.toHaveProperty('include');
+
+    await client.create(request, signal());
+    expect(bodies[5]).toHaveProperty('include');
+  });
+
   it('learns only unsupported options within a client; changed bodies get new idempotency keys', async () => {
     const bodies: any[] = [];
     const keys: string[] = [];
@@ -96,8 +247,9 @@ describe('Bounded, explicit capability fallback', () => {
     expect(fetch).toHaveBeenCalledTimes(4);
     expect(bodies[0].tools[0].strict).toBe(true);
     expect(bodies[1]).not.toHaveProperty('prompt_cache_key');
-    expect(bodies[2].tools.every((tool: any) => tool.strict === false)).toBe(true);
+    expect(bodies[2].tools.every((tool: any) => !('strict' in tool))).toBe(true);
     expect(bodies[3]).not.toHaveProperty('prompt_cache_key');
+    expect(bodies[3].tools.every((tool: any) => !('strict' in tool))).toBe(true);
     expect(bodies.every(body => body.store === false && !body.previous_response_id)).toBe(true);
     expect(new Set(keys.slice(0, 3)).size).toBe(3);
     expect(AGENT_TOOLS.every(tool => tool.strict)).toBe(true);
@@ -105,7 +257,7 @@ describe('Bounded, explicit capability fallback', () => {
     expect(bodies[4]).toHaveProperty('prompt_cache_key'); // no cross-provider/global capability cache
   });
 
-  it.each(['truncation', 'include', 'parallel_tool_calls', 'tool_choice'])('can omit explicitly unsupported %s', async param => {
+  it.each(['include', 'parallel_tool_calls', 'tool_choice'])('can omit explicitly unsupported %s', async param => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(unsupported(param)).mockResolvedValueOnce(complete());
     await new ResponsesClient(aiConfig).create(request, signal());
     const first = JSON.parse(fetch.mock.calls[0][1]!.body as string);
@@ -113,8 +265,9 @@ describe('Bounded, explicit capability fallback', () => {
     expect(first).toHaveProperty(param);
     expect(next).not.toHaveProperty(param);
     expect(next.store).toBe(false);
+    expect(first.input[0]).toEqual({ role: 'developer', content: request.instructions });
     expect(next.input).toEqual(first.input);
-    expect(next.instructions).toBe(first.instructions);
+    expect(next).not.toHaveProperty('instructions');
   });
 
   it('falls back from unsupported JSON schema guidance without abandoning local validation', async () => {
@@ -159,15 +312,15 @@ describe('Bounded, explicit capability fallback', () => {
   });
 
   it('bounds a sequence of distinct unsupported options to six compatibility corrections', async () => {
-    const options = ['prompt_cache_key', 'truncation', 'include', 'parallel_tool_calls', 'tool_choice', 'tools[0].strict'];
+    const options = ['store', 'prompt_cache_key', 'include', 'parallel_tool_calls', 'tool_choice', 'tools[0].strict'];
     let index = 0;
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       index < options.length ? unsupported(options[index++]) : complete());
     await new ResponsesClient(aiConfig).create(request, signal());
     expect(fetch).toHaveBeenCalledTimes(7);
     const final = JSON.parse(fetch.mock.calls[6][1]!.body as string);
-    expect(final.store).toBe(false);
-    expect(final.tools[0].strict).toBe(false);
+    expect(final).not.toHaveProperty('store');
+    expect(final.tools[0]).not.toHaveProperty('strict');
   });
 
   it('honors bounded Retry-After and keeps the key stable for identical transient retries', async () => {

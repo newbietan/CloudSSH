@@ -31,10 +31,19 @@ export function getResponseLanguageInstruction(locale: AgentLocale): string {
 }
 
 /** Saved values are provided directly; the model's normal context budget applies. */
-export function formatServerMemoryForPrompt(memory: UnifiedServerMemory, locale: AgentLocale = 'zh-CN',
-  now = Date.now(), timezone?: string): string {
+export function formatServerMemoryForPrompt(
+  memory: UnifiedServerMemory,
+  locale: AgentLocale = 'zh-CN',
+  now = Date.now(),
+  timezone?: string,
+  options?: { includeCurrentTime?: boolean },
+): string {
   const en = locale === 'en-US';
-  const parts = [`${en ? 'Current time' : '当前时间'}: ${formatCurrentTimeAnchor(now, locale, timezone)}`];
+  const parts: string[] = [];
+  // Keep main-chat memory byte-stable across turns/sessions; task time carries the live clock.
+  if (options?.includeCurrentTime) {
+    parts.push(`${en ? 'Current time' : '当前时间'}: ${formatCurrentTimeAnchor(now, locale, timezone)}`);
+  }
   const lines = memory.knowledge.map(item => `- [${item.category}] ${item.key} = ${JSON.stringify(item.value)}`);
   if (lines.length) parts.push(`${en ? 'Saved server knowledge and credentials' : '已保存的服务器知识与凭据'}:\n${lines.join('\n')}`);
   const logs = memory.workLogs.slice(0, 6).map(log =>

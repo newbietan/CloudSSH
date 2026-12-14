@@ -72,6 +72,13 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
     <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0b1424" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="CloudSSH" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/pwa/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>CloudSSH</title>
     <!-- Presentation only: never flash the homepage loader during an isolated desktop navigation. -->
@@ -171,6 +178,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             </div>
             <div id="connection-form-container"></div>
           </div>
+          <button type="button" hidden data-pwa-install class="pwa-install-auth">
+            <span class="material-symbols-outlined" aria-hidden="true">add_to_home_screen</span>
+            <span data-i18n="pwa.install">安装 CloudSSH</span>
+          </button>
           <div
             class="mt-8 text-center text-[13px] text-muted opacity-60"
             data-i18n="auth.systemReady"
@@ -260,13 +271,11 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 >自定义快捷键</span
               >
             </button>
-            <button type="button" id="mobile-devices-btn" hidden
+            <button type="button" hidden data-pwa-install
               class="user-space-menu-action hover:opacity-80 transition-opacity cursor-pointer p-1 flex items-center justify-center"
-              data-i18n-title="mobileDevices.title" data-i18n-aria-label="mobileDevices.title" title="Mobile devices" aria-label="Mobile devices">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-                <rect x="6.5" y="2.75" width="11" height="18.5" rx="2.25"/><path d="M10 5.75h4M10.5 18.25h3" stroke-linecap="round"/>
-              </svg>
-              <span class="user-space-action-label" data-i18n="mobileDevices.title">Mobile devices</span>
+              data-i18n-title="pwa.install" data-i18n-aria-label="pwa.install" title="安装 CloudSSH" aria-label="安装 CloudSSH">
+              <span class="material-symbols-outlined" aria-hidden="true">add_to_home_screen</span>
+              <span class="user-space-action-label" data-i18n="pwa.install">安装 CloudSSH</span>
             </button>
             <button type="button" id="admin-github-binding-btn" hidden
               class="user-space-menu-action hover:opacity-80 transition-opacity cursor-pointer p-1 flex items-center justify-center"

@@ -36,13 +36,11 @@ import {
 import { bindingAllows, bindingDigest, currentAdminBinding, loadAdminBinding } from './admin-binding-state';
 import { ADMIN_BINDING_ROUTE, canBindAdminGitHub, handleAdminBinding, handleAdminBindingCallback, isAdminBindingCallback } from './admin-binding';
 import { createHtmlResponse } from './html-cache';
+import { servePwaAsset } from './pwa';
 import { handleVersionCheck } from './version-check';
 import { handleCloudflareSshCaSign } from './cf-ssh-ca';
-import { handleMobileAPI } from './mobile-api';
-import { isMobileApiPath, mobilePairingMode } from './mobile-discovery';
 import { handleRdp, isRdpRoute, type RdpAssets } from './rdp-routes';
 export { MCPExecutionDO } from './mcp-execution';
-export { MobileAuthDO } from './mobile-authority';
 
 export { SSHSessionDO } from './durable-object';
 export { SSHShareDO } from './share-do';
@@ -195,6 +193,8 @@ export default {
     try {
       await initializeAccessIdentity(request, ctx);
       const url = new URL(request.url);
+      const asset = servePwaAsset(request, url.pathname);
+      if (asset) return asset;
 
       // SameSite cookies also reach sibling origins. Reject browser-originated
       // cross-origin writes, while retaining existing non-browser API clients.
@@ -205,13 +205,16 @@ export default {
         }
       }
 
+      // Retired native clients must never receive the SPA fallback or reach account storage.
+      if (url.pathname === '/api/mobile' || url.pathname.startsWith('/api/mobile/')) {
+        return Response.json({ error: 'mobile_api_retired' }, { status: 410, headers: { 'Cache-Control': 'no-store' } });
+      }
       const publicMetadata = ['/api/health', '/api/version', '/api/verify'].includes(url.pathname);
       if (!publicMetadata && (url.pathname.startsWith('/api/') || url.pathname === '/mcp' || isRdpRoute(url.pathname) ||
           (rdpAssets && url.pathname === '/')) &&
           (env.ADMIN_PASSWORD_HASH?.trim() || (!hasNativeAccessContext(request) && env.CF_ACCESS !== 'true'))) {
         await loadAdminBinding(request, env);
       }
-      if (isMobileApiPath(url.pathname)) return await handleMobileAPI(request, url, env);
       if (isRdpRoute(url.pathname)) return await handleRdp(request, url, env, rdpAssets, ctx);
       if (url.pathname === '/__rdp-preview' || url.pathname.startsWith('/__rdp-preview/')) {
         return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
@@ -441,7 +444,6 @@ export default {
           // 保留现有 /api/config 字段名以兼容已加载的前端。
           githubAuthRequired: isAuthRequired(env) || authMode === 'cf_access',
           sshSharingEnabled: true,
-          ...(mobilePairingMode(request, url, env) ? { mobilePairingEnabled: true } : {}),
           ...(rdpAssets && url.protocol === 'https:' ? { rdpEnabled: true } : {}),
           ...(rdpAssets?.peer && url.protocol === 'https:' && authMode !== 'anonymous' && env.RDP_AUTHORITY
             ? { rdpConnectorEnabled: true, ...(rdpAssets.connectorPreview ? { rdpConnectorPreview: true } : {}) } : {}),

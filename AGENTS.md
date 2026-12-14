@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users connect to SSH servers through a browser-based terminal UI with integrated SFTP file management and AI Agent assistant.
 
-当前版本：`2.14.9`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.15.0`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 ## Architecture
 
@@ -29,9 +29,7 @@ CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users con
 src/
 ├── worker/           # Cloudflare Worker entry and Durable Objects
 │   ├── index.ts      # Worker 路由、SSH/SFTP 路由前限流、MCP 请求按需加载
-│   ├── mobile-discovery.ts / mobile-api.ts / mobile-data.ts # HTTPS 网页设备管理、原生签名路由与本人数据白名单
-│   ├── mobile-authority.ts / mobile-auth-proof.ts # MobileAuthDO、一次性配对、设备密钥、逐请求防重放和撤销
-│   ├── mobile-direct-ssh.ts / mobile-envelope.ts # 在所属 UserDB 内封装选中目标的连接凭据，不新增中继
+│   ├── pwa.ts # Worker 内置清单、安装图标与 Service Worker 的同源 GET/HEAD 路由
 │   ├── html-cache.ts # 仅按 ETag 协商首页缓存、基础安全响应头
 │   ├── version-check.ts # 官方 main 版本检查、有界读取与缓存
 │   ├── durable-object.ts  # SSHSessionDO - manages SSH sessions
@@ -103,6 +101,7 @@ src/
 ├── ai-model-policy.ts # 前后端共享的模型上下文/输出 Token 预算与范围校验
 ├── agent-response-diagnostics.ts # 调用阶段、参数、错误码与本地请求 UUID 的共享诊断白名单
 ├── agent-session-state.ts # 同一 SSH 会话内 Agent 短线恢复状态类型、32K 字符上限与前端校验
+├── agent-cache-usage.ts # Agent 主任务缓存用量的有界 WebSocket 快照与共享校验
 ├── server-memory-schema.ts # Unified server memory schema for work logs and knowledge entries
 ├── share-resume-schema.ts  # One-time share session re-attach challenge and resume token schema
 ├── sftp-download-policy.ts # Browser/Worker shared SFTP archive download limits, path validation, and zip naming
@@ -115,6 +114,7 @@ src/
 └── types.ts          # Shared TypeScript type definitions
 
 frontend/
+├── public/manifest.webmanifest / sw.js / pwa/ # 启动清单、仅首页断网重试与安装 PNG
 ├── src/
 │   ├── main.ts            # Frontend entry point (路由、theme、i18n、事件处理、Esc 快速返回终端)
 │   ├── app-bootstrap.ts   # 首屏配置/身份并行读取、10s 超时与失败关闭，确认后一次展示正确页面
@@ -143,7 +143,7 @@ frontend/
 │   ├── auth-challenge-dialog.ts # RFC 4256 multi-round authentication prompt UI
 │   ├── mobile-terminal.ts # Mobile viewport, shortcut toolbar, clipboard and landscape controller
 │   ├── mobile-shortcuts-manager.ts # 移动端快捷键管理器与可视化配置弹窗（云端同步 + 本地镜像双写）
-│   ├── mobile-devices.ts # 网页一次性绑定二维码、六位确认、逐设备管理；本地 qrcode-generator@2.0.4，无第三方二维码服务
+│   ├── pwa.ts # 主页安装入口（仅 iOS/iPadOS/Android 显示，桌面交给浏览器地址栏）、系统安装事件与三语引导，已安装窗口隐藏入口
 │   ├── mobile-input.ts    # Pure iOS IME diff and one-shot modifier helpers
 │   ├── known-hosts.ts     # 已验证主机指纹/密钥类型校验、本地/云端条件写入
 │   ├── device-identity.ts # 分享会话秒级恢复设备非可导出 ECDSA P-256 身份密钥生成与持久化校验
@@ -260,8 +260,10 @@ The frontend is **NOT** served separately in production. The build process:
 
 1. Builds frontend with Vite (`frontend/dist/`)
 2. Checks for HTML closing tags that would end the inline elements early, then inlines the CSS and JS into one HTML string
-3. Writes to `src/worker/html.ts` as a template literal
-4. Worker serves this inlined HTML for all requests
+3. Writes the HTML template literal and a fixed allowlist of install resources to `src/worker/html.ts`
+4. The Worker handles install resources before the HTML fallback. Never enable Workers Static Assets for this purpose. Preserve native Access context and document isolation.
+
+**PWA**: The manifest ID, start URL and scope stay at `/`. Never derive them from a share fragment, sign-in return or WebSocket URL. The service worker only handles top-level GET navigations to the same-origin root without a query. On network failure its embedded retry form keeps the fragment in the browser. Never store application HTML, API results, credentials, terminal output or user data in Cache Storage. Keep installation optional and never reload active sessions for updates. Regenerate the checked-in PNGs with `node scripts/generate-pwa-icons.mjs` only when changing the artwork. See [mobile installation and migration](docs/mobile-demo.md).
 
 **Important**: `src/worker/html.ts` is auto-generated. Never edit it directly - changes will be overwritten.
 
@@ -269,7 +271,7 @@ The frontend is **NOT** served separately in production. The build process:
 
 ## Durable Objects
 
-Six Durable Objects handle state:
+Five Durable Objects handle state:
 
 1. **SSHSessionDO** (`src/worker/durable-object.ts`)
    - Manages WebSocket ↔ TCP socket connections
@@ -294,9 +296,7 @@ Six Durable Objects handle state:
    - Owns the deployment-local RDP device-envelope signing root; generated once on demand, never exported or configured as a Secret
    - Bound via `RDP_AUTHORITY` in both environments; append-only SQLite migration `v4`; UserDBDO owns verified device registrations and hibernatable presence
 
-6. **MobileAuthDO** (`src/worker/mobile-authority.ts`)
-   - Owns bounded, three-minute QR invitations (only hashes), pairing approval, public device keys and replay windows. No bearer tokens or accounts’ SSH/RDP secrets.
-   - Bound via `MOBILE_AUTH` in both environments; append-only SQLite migration `v5`. Same-origin Web owner signs off with phone-displayed code; a paired device only signs native routes, never Web login, and an old browser-login prototype cannot elevate into a binding. Revocation removes that device and all its scopes, including pending SSH credentials.
+The native iPhone preview was retired. Preserve the historical `v5` migration and append-only `v6` removal of `MobileAuthDO`. Deployment permanently removes the old pairing data in that environment. No device login, SSH/RDP credential delivery API or extra mobile secrets are required. The web shortcut API, share session identity and Windows connector remain independent.
 
 ## Environment Variables
 
@@ -308,7 +308,6 @@ Required for optional features (configured in `wrangler.toml` or Cloudflare Dash
 - `TURNSTILE_SECRET` / `TURNSTILE_SITEKEY` - Bot verification（默认不部署，用户自行选择加入；经 Git/CLI 部署的实例建议 SECRET 用 Dashboard Secret 类型——Secret 不受 wrangler 部署覆盖）
 - `BASE_URL` - OAuth callback URL
 - `DEBUG_MODE` - Optional; `true` appends debug info to API responses（wrangler.toml `[vars]` 已声明 `DEBUG_MODE`）
-- `MOBILE_API_ENABLED` - Optional off switch. No new variables required: pairing is default for HTTPS GitHub/administrator password deployments with `MOBILE_AUTH`. `false` pauses only mobile routes. Anonymous and site Access modes are not supported; never bypass Access. See [mobile device pairing](docs/mobile-demo.md).
 - `IDLE_TIMEOUT` - Optional; user inactivity idle timeout duration (e.g. `30m`, `1h`, `1800`; defaults to `30m`; `0` disables idle timeout)。wrangler.toml `[vars]` 默认下发 `"30m"`，自定义请改配置文件
 - `ADMIN_PASSWORD_HASH` - Optional; 单管理员密码登录（`pbkdf2$sha256$<iterations>$<salt>$<verifier>`）。生成方式：部署后站点页脚「管理员密码登录设置」浏览器内生成（主路径，无需本地工具）或 `pnpm run hash-password`。非空即启用密码模式：与 GitHub OAuth 互斥且优先级更高，全实例仅本地管理员一个账号；置空/删除即刻退回 GitHub 模式
 
@@ -350,11 +349,8 @@ Required for optional features (configured in `wrangler.toml` or Cloudflare Dash
 | `/api/health` | GET | No | Health check |
 | `/api/version` | GET | No | 官方 main 最新稳定版本（缓存元数据，失败返回 latestVersion: null） |
 | `/api/config` | GET | No | Feature flags (turnstile, GitHub auth enabled) |
-| `/api/mobile/v1/capabilities` | GET HTTPS | No login | Reports pairing support without identity; unsupported modes/unknown routes are JSON 404. |
-| `/api/mobile/v1/owner/pairings[/:id][/approve]`, `/owner/devices[/:id]` | GET/POST/DELETE HTTPS | Existing Web account, strict same-origin writes | Create QR, verify the six digits shown on the phone, list/revoke each paired installation. |
-| `/api/mobile/v1/pair/claim`, `/pair/status`, `/device` | POST/GET/DELETE HTTPS | One-time QR/key proof or signed request | Pending claim can only check status or cancel. No extra mobile sign-in or cookies. |
-| `/api/mobile/v1/me`, `/servers`, `/data/*` | GET HTTPS | Signed device | Own account only, whitelisted data and no list secrets. `PUT /servers/:id` only changes name/tags with revision compare-and-swap. |
-| `/api/mobile/v1/grants/{challenge,redeem}`, `/rdp/:id/connection` | POST HTTPS | Signed device | Automatic on-demand credential envelope for one pinned direct target. No RDP browser ticket or extra user consent. |
+| `/manifest.webmanifest`, `/sw.js`, `/pwa/*.png` | GET/HEAD | Existing edge policy | Fixed installation assets. PNGs use private HTTP caching. Revalidate manifest and service worker. |
+| `/api/mobile`, `/api/mobile/*` | Retired | No DB lookup | 410 JSON, no-store. The web shortcut API remains available. |
 | `/api/cf-ssh-ca/sign` | POST | Same-Origin | Cloudflare Zero Trust 原生 SSH CA 证书签发代理 |
 | `/mcp` | POST | Personal Bearer Token | 无状态 Streamable HTTP：server_list / ssh_exec / sftp_list / sftp_read / sftp_write / session_output；GET/DELETE 返回 405 |
 | `/api/mcp/config` | GET/POST/PUT | Yes | 唯一配置元数据、首次幂等生成或修改逐服务器权限；无到期/撤销 |
@@ -379,7 +375,7 @@ pnpm run verify      # typecheck + test + build:frontend + test:e2e 完整门禁
 - E2E 首次运行需安装浏览器：`pnpm exec playwright install chromium webkit`。
 - Playwright CI 默认 2 个 worker 和完整 Chromium / 移动 WebKit；仅 `test` push 可通过 `bash scripts/push-test.sh --e2e=chromium` 或 `--e2e=skip` 显式缩小当次 E2E 范围，不影响 PR、手动验证或 `main`。所选项目保留全部用例、最多 2 次重试、首次重试 trace 与失败截图。HTML 报告位于 `playwright-report/`，JSON 位于 `test-results/results.json`；E2E 实际执行成功或失败时在部署密钥注入前上传两目录，保留 7 天（取消/未执行时不上传），不通过 `continue-on-error` 放行失败。可用 `CI=true pnpm exec playwright test --workers=1` 对照/回退排查；以同类 runner 的多轮耗时和稳定性评估，不预设提速比例，详见 `tests/README.md`。
 - E2E spec 统一从 `tests/e2e/fixtures.ts` 导入 `test` / `expect`。自动 context 级基础 Mock 仅放行初始化 GET；业务接口及写操作须显式按方法 Mock，未声明请求即使被前端 catch 也会使测试失败并附脱敏路径证据。`tests/e2e-fixtures.test.ts` 防止 spec 绕过 fixture（详见 `tests/README.md`）。
-- Playwright 使用全新 `--mode e2e --strictPort` Vite（不复用普通开发服务）。默认 4173 不自动漂移；本地可显式用 `CLOUDSSH_E2E_PORT` 指定回环测试源，WebSocket 与重定向夹具须使用同一源。E2E 禁用 Worker 代理和 Service Worker；`frontend/e2e-server.ts` 对漏网 API 返回带标记的 501 JSON，而非 SPA HTML，守卫同时捕获 `route.continue()` 绕过。生产构建与正常开发代理不受影响。
+- Playwright 使用全新 `--mode e2e --strictPort` Vite（不复用普通开发服务）。默认 4173 不自动漂移；本地可显式用 `CLOUDSSH_E2E_PORT` 指定回环测试源，WebSocket 与重定向夹具须使用同一源。E2E 禁用 Worker 代理，默认禁用 Service Worker。只有 PWA 离线用例在独立回环端口启用 Service Worker，复用初始化 GET 白名单与 501 标记。`frontend/e2e-server.ts` 对漏网 API 返回带标记的 501 JSON，而非 SPA HTML，守卫同时捕获 `route.continue()` 绕过。生产构建与正常开发代理不受影响。
 - 新增前端文案必须同时提供 zh-CN/zh-TW/en-US 词条，`i18n.test.ts` 会校验多端词条对齐。
 
 ## Git 工作流规范
@@ -484,19 +480,21 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 
 39. **未绑定时的单管理员密码登录（与 GitHub OAuth 互斥，密码优先）** - 没有管理员 GitHub 映射时，认证模式由环境变量在部署时决定，运行时单一激活：`ADMIN_PASSWORD_HASH` 非空即密码模式（优先级最高，GitHub 配置原地保留但路由 501 禁用，前端入口整体替换为管理员登录）；置空/删除即刻退回 GitHub 模式（GitHub 侧配置与数据零影响）；哈希非空但格式损坏 → fail closed（登录 500、`/api/config` 暴露 `passwordHashInvalid`、前端错误面板），**绝不静默回退**。本地管理员使用哨兵 `github_id = -1`（GitHub ID 恒为正数无碰撞）路由到专属 UserDBDO 实例 `idFromName('-1')`，零数据迁移；首次登录幂等 upsert 唯一用户行，密码模式下 GitHub OAuth 回调被 501 堵死（唯一的建用户入口），单用户排他性由“不存在注册路径”天然保证。会话令牌格式 `-1:<fp8>:<randomHex>`（fp8 = 哈希串 SHA-256 前 8 hex，内嵌密码代际指纹）：换 `ADMIN_PASSWORD_HASH` 即全灭旧会话，`getAuthenticatedUser` 在 Worker 侧校验指纹，无需 DO 清理。**双向模式门**：密码模式拒绝 GitHub 会话/一次性令牌，GitHub/匿名模式拒绝哨兵会话/令牌（`getAuthenticatedUser` + `/api/ssh` token 路径两处，防止模式切换后旧凭据残活）。登录验证采用客户端预拉伸（server relief）：浏览器按 `/api/config` 公开参数（盐/迭代数非机密）在本地跑 PBKDF2（Free 套餐 10ms CPU 上限使服务端高强度 KDF 不可行），Worker 仅做一次 SHA-256 + 恒时比对（`timingSafeEqualBytes` 手写恒时比较，勿改回非常时比较），原始密码永不离开浏览器；哈希生成入口（模式感知）：仅匿名模式（未配置任何登录方式）显示认证页脚「管理员密码登录设置」链接——GitHub 模式（含 `REQUIRE_AUTH` 强制面板）一律隐藏，既有用户升级后界面零变化；`#password-setup` URL 路由全模式可用（`main.ts` init 消费后从地址栏清除，README 引导 GitHub 实例切换与密码轮换）；坏哈希面板保留「重新生成」链接。生成器（`admin-hash-generator.ts`）供 Dashboard-only 部署用户在浏览器内用自定义密码生成，密码同样不出浏览器；另配 `scripts/hash-password.mjs`（本地 CLI）；生成器（`buildAdminPasswordHash`）、登录预拉伸（`stretchAdminPassword`）、服务端 `parseAdminPasswordHash` 与脚本四方口径必须一致（`tests/worker/password-auth.test.ts` 守护，格式 `pbkdf2$sha256$<iterations>$<salt-b64url>$<verifier-b64url>`）。防爆破三道防线：同源 Origin 校验（防跨站登录 CSRF）→ Turnstile（已配置时必验）→ 哨兵 DO 持久化登录节流（5 次连败后指数退避 60s×2^n 封顶 15 分钟，跨 isolate 权威；Worker 恒时比对后的布尔结果通过同一次 DO `attempt` 请求检查锁定并记账，中间不含异步等待，锁定期间即使密码正确也不重置；连败超 15 分钟衰减重置；公网部署建议开启 Turnstile，否则攻击者可持频造成持续锁定骚扰）。密码模式**不改变匿名 SSH 行为**，需强制登录请配合 `REQUIRE_AUTH=true`。模式切换为平行数据宇宙：密码模式期间新建数据留在哨兵 DO，切回 GitHub 不合并（旧 GitHub 数据即刻恢复）。前端：`auth-form.ts` 按 `authMode` 整体替换登录入口（按钮/强制登录面板/坏哈希错误面板三处文案同步），登录对话框复用 `auth-challenge-dialog` 样式类，错误按状态码映射 i18n 不回显后端原文；`server-list.ts` 对本地管理员 `avatar_url` 为 null 渲染首字母回退块，勿直接 `img.src = null`。
 
-    **管理员 GitHub 绑定与换绑（#228）**：用户可跳过绑定；配置现有 OAuth App 后在管理员用户空间重验密码并完成一次性 GitHub OAuth，再同源明确确认。复用 `/api/auth/callback`（`bind.` 独立目的），HTTPS 同部署 Origin、Host-only cookie、5 分钟有界单槽、服务端仅保存状态摘要，绑定浏览器会话、密码哈希和映射代际。OAuth 结果只作为候选，不直接登录、不修改映射；禁止未授权直接指定 GitHub ID、禁止当前相同账号换绑、保留白名单且不与 Access 混用。首次确认在 `-1` UserDB 内同一 SQLite 事务退休本地账户、删除其站内行及本地加密密钥并写映射；不触及 GitHub 库的既有业务数据，不承诺跨 DO 物理清除独立审计留存或强制踢出已建立终端。换绑 CAS 只更新明确授权的新 GitHub 数据库路由和随机代际，不清除旧/新 GitHub 数据。绑定后正数 GitHub ID 为唯一浏览器管理员，密码登录不依赖上游；关闭密码不解绑，重新启用用新盐哈希。OAuth 与密码会话标记来源及映射代际，待用 SSH 票据还绑定发起会话；RDP/手机未完成绑定与待用能力带当前映射边界，并保留已注册设备的独立身份。MCP、RDP、移动设备等沿用账户 GitHub 数据与授权，不以 `hybrid` 新身份重建；旧账号停止在当前单管理员入口被接受。部署级映射不读跨请求缓存，权威失败关闭，不重建 `-1` 或回退匿名。
+    **管理员 GitHub 绑定与换绑（#228）**：用户可跳过绑定；配置现有 OAuth App 后在管理员用户空间重验密码并完成一次性 GitHub OAuth，再同源明确确认。复用 `/api/auth/callback`（`bind.` 独立目的），HTTPS 同部署 Origin、Host-only cookie、5 分钟有界单槽、服务端仅保存状态摘要，绑定浏览器会话、密码哈希和映射代际。OAuth 结果只作为候选，不直接登录、不修改映射；禁止未授权直接指定 GitHub ID、禁止当前相同账号换绑、保留白名单且不与 Access 混用。首次确认在 `-1` UserDB 内同一 SQLite 事务退休本地账户、删除其站内行及本地加密密钥并写映射；不触及 GitHub 库的既有业务数据，不承诺跨 DO 物理清除独立审计留存或强制踢出已建立终端。换绑 CAS 只更新明确授权的新 GitHub 数据库路由和随机代际，不清除旧/新 GitHub 数据。绑定后正数 GitHub ID 为唯一浏览器管理员，密码登录不依赖上游；关闭密码不解绑，重新启用用新盐哈希。OAuth 与密码会话标记来源及映射代际，待用 SSH 票据还绑定发起会话；RDP 未完成绑定与待用能力带当前映射边界，并保留已注册设备的独立身份。MCP、RDP 等沿用账户 GitHub 数据与授权，不以 `hybrid` 新身份重建；旧账号停止在当前单管理员入口被接受。部署级映射不读跨请求缓存，权威失败关闭，不重建 `-1` 或回退匿名。
 
 40. **Responses Agent：个人运维助手，不是审计平台** - 使用标准 `/responses` 与 `store:false`，本地维护普通对话和原生工具调用；不依赖服务商响应链或 `/responses/compact`。保留标准 reasoning 续接字段与 assistant phase，但不展示或写入长期记忆；真实 item ID/call_id 不伪造，工具调用只在完整完成且参数有效后执行。停止/替换任务先清理旧 exec，历史编辑不撤销远端操作。任务上限固定为 175 步，不再根据进度评分反复扩展。
 
     **上下文**：预算按模型决定，不让用户手填。服务商模型列表里的窗口字段优先，否则用近两年模型前缀，未知模型为 128,000/8,192。服务商只报告小上下文而未报告有效输出上限时，默认输出取 min(8192, 窗口/4)，避免 8K 窗口被输出预算吃空；有效的服务商输出上限仍优先。接近容量时摘要较早对话，保留最近约 16,000 Token 的工具交互；摘要最多 20 秒、1,500 输出 Token。摘要后若仍放不下，继续折叠更早交互并缩短最新工具输出。服务商报上下文超限时，本次任务降一档窗口并再压缩一次。`store:false` 保持本地完整输入；对方不认识该字段就省略，不改成 `store:true`。`context-limits.ts` 的 2.5 bytes/token 只是没有用量时的后备。不保留独立 ExecutionJournal、任务证据包或永久执行事实检查点。
 
-    **同一 SSH 会话短线恢复**：异常断线且可重连时保留并挂起 AgentPanel（SFTP 仍沿用关闭/重建语义）；`session_resumed` 与全新 `shell_ready` 必须显式区分，只有前者可恢复原任务，新 Shell 销毁旧面板并提示，换号/关闭标签同样销毁。恢复后通过当前 WebSocket 的一次 `agent_sync(syncId)` → `agent_frame/state` 获取服务端权威状态，5s 无有效回应显示重试同步/停止入口，不轮询、不刷新用户空闲计时，不将未知 JSON 转成 Shell 输入；匿名/分享不返回 Agent 状态。同步先恢复 `requestId/runId` 再接收旧任务帧，`textId` 防止重复追加回复；Core 只在内存保留当前阶段、工具名、步数、最近结果/错误码及最多 32,000 字符回复，不含配置、工具参数或 reasoning，不建执行日志、不跨新 SSH 会话续跑。等待中的确认按原 `confirmationId`/命令/原因恢复；同步期间禁止批准，恢复的确认一律人工决定，隐藏面板延后展示而不静默拒绝，正常在线 Auto 的 3s 语义不变。停止复用原协议，但界面必须等待服务端结束或状态确认才能恢复发送；busy 错误触发同步而非把前端假置空闲，原新请求不得自动重发。Chromium/WebKit 的 `e2e/agent-recovery.spec.ts` 和 `worker/agent-session-sync.test.ts` 覆盖真实 socket 事件、离线结束、工具不重跑、确认与账号隔离。
+    **同一 SSH 会话短线恢复**：异常断线且可重连时保留并挂起 AgentPanel（SFTP 仍沿用关闭/重建语义）；`session_resumed` 与全新 `shell_ready` 必须显式区分，只有前者可恢复原任务，新 Shell 销毁旧面板并提示，换号/关闭标签同样销毁。恢复后通过当前 WebSocket 的一次 `agent_sync(syncId)` → `agent_frame/state` 获取服务端权威状态，5s 无有效回应显示重试同步/停止入口，不轮询、不刷新用户空闲计时，不将未知 JSON 转成 Shell 输入；匿名/分享不返回 Agent 状态。同步先恢复 `requestId/runId` 再接收旧任务帧，`textId` 防止重复追加回复；Core 只在内存保留当前阶段、工具名、步数、最近结果/错误码、主任务缓存计数及最多 32,000 字符回复，不含配置、工具参数或 reasoning，不建执行日志、不跨新 SSH 会话续跑。等待中的确认按原 `confirmationId`/命令/原因恢复；同步期间禁止批准，恢复的确认一律人工决定，隐藏面板延后展示而不静默拒绝，正常在线 Auto 的 3s 语义不变。停止复用原协议，但界面必须等待服务端结束或状态确认才能恢复发送；busy 错误触发同步而非把前端假置空闲，原新请求不得自动重发。Chromium/WebKit 的 `e2e/agent-recovery.spec.ts` 和 `worker/agent-session-sync.test.ts` 覆盖真实 socket 事件、离线结束、工具不重跑、确认与账号隔离。
 
     **浏览器中断草稿隔离**：30 分钟草稿仅按稳定 `github_id` + `serverId` 保存（本地管理员为 `-1`），不能用各分片可能相同的 `user.id` 或单独的 `serverId`；身份缺失或匿名时禁止读写。启动删除无法确认归属的旧无用户 key，绝不迁移到当前账号；退出关闭原账号面板并清理其全部服务器草稿，销毁后的迟到帧不得重建草稿。身份从认证响应经 `TabManager` 传入面板，换号时关闭旧标签，保留同账号中断恢复、完成清理与原有 TTL。`tests/agent-session-draft.test.ts` / `e2e/agent-responses.spec.ts` 覆盖命名空间、同浏览器换号、登出和迟到帧。
 
     **知识与工作历程**：保存的配置、知识和完整凭据直接提供给 Agent，不重复索取；移除关键词召回、来源/时效规则、授权判定和额外脱敏。凭据保留空格/换行/空密码，单值上限 16,384 字符，不静默截断；界面掩码不影响 Agent 使用原值。LLM 从普通会话生成自然语言 workLog 与 knowledge，连续工作可在 30 分钟内合并。不建立机器执行流水或来源审计。沿用现有 AES-GCM 存储；根密钥仍在同一 UserDBDO SQLite 的 `system_config.encryption_secret`，不是独立 Secret/KMS，也不抵御整库或运行时失陷。
 
     **唯一后台路径**：任务结束后通过 `/internal/servers/:id/agent-memory` 保存会话，由 UserDBDO Alarm 提炼；不维护 SSH 会话内的第二执行队列或在线状态轮询。每次读取当前 AI 配置和记忆 revision，一次生成、最多 25 秒。首次失败后以 2/4/8 秒最多重试三次，耗尽删除；记录尝试次数和下次唤醒时间以跨实例恢复。记忆写入与任务删除同事务，保留基本服务器归属/版本检查；不增加租约、完成回执、epoch 或失败审计。旧凭据及失败任务兼容读取。
+
+    **提示缓存**：主对话只在首个 `developer` 输入项放入可信系统指令，历史及非可信观察维持原角色；摘要与后台记忆保留顶层 `instructions`。HTTP 400/422 明确拒绝首项角色或要求顶层字段时提示不兼容，不换布局重发。诊断用 `detail`/`type` 不能触发可选参数降级，不根据无关文本省略 `store:false`。`mainCache` 仅按主任务有效的原始整数报告加权，区分 0 与缺失，不计摘要或记忆。输入区按当前 `requestId/runId` 和递增调用数接收 `cache_usage`。同一 SSH 会话随 `agent_sync` 恢复，异常统计只隐藏指标，不得阻断任务或待确认操作。新任务清除显示，不轮询、不持久化。压缩可能破坏部分历史缓存。
 
     **协议与诊断**：仅对明确不支持的可选参数有界兼容，不移除 `store:false`、工具或凭据边界；保留 HTTP 瞬时重试和完整完成语义。Base URL 绑定及同源校验不变。普通错误仅简短本地化展示，详细白名单诊断仍只在 `DEBUG_MODE=true` 时输出网页终端，不输出原始服务商错误。详见 `docs/agent-context-memory.md`。
 
@@ -533,6 +531,8 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
     **MCP exec 诊断**：非 PTY `exec` 区分 SSH 通道打开拒绝/超时、远端拒绝执行请求、执行超时、连接中断和无退出状态。仅有明确证据时返回 `not_executed`；请求可能已送达则保留 `unknown`，不自动重试或回滚。已知非零退出仍返回原退出码，并在近期活动中与未执行、结果未知区分。`mcp_activity.failure_reason` 为可空、幂等补列，只读写白名单原因；界面三语显示，不保存命令、参数、路径或输出，不延长保留期。保持原有授权和连接池策略。
 
 50. **移动端精细操作（#195）** - 选择模式由明确「选择」入口开启，以 xterm 公开选区/缓冲 API 为权威，44px 端点命中区须保留抓取偏移、短选区重叠时按可见端点距离判定；宽字符按 cell width 对齐，不按 JS 字符串长度推算列数。边缘滚动仅普通缓冲区本地历史、最多约18行/秒，松手/取消/resize/关闭/连接切换停止，不发送远端滚轮或方向键，不复制第二份历史。仅选择模式捕获原生菜单，普通状态与手动粘贴保留系统菜单；操作栏复制失败保留选区，AI 附加仍受原权限与显式发送约束。字号为本机 `cloudssh_terminal_font_size`（12–18px或自动12/13/14px），不混入主题或账户配置；字号/列重排清除选区并提示，高度变化只在原行仍匹配时恢复选区。手动粘贴单次≤65,536字符，明确拒绝超限、不静默截断，Enter只换行；文本不持久化，绑定发起WebSocket，切标签/离开终端/断线/重连/销毁均销毁，迟到读取不得发送到新会话，成功仍经 xterm/trzsz/Shell-ready 管线。SFTP 多选复用原选择模型、通用打开复用 `openEntry`（含软链接与串行下载），不在多选中双击打开。「打开／多选」须与右侧独立横向滚动区并排隔离，不能以 sticky 叠放遮盖滚动文字；保留工具按钮不压缩/单行与44px触摸目标。用户主动中断传输经 `runAfterTransferConfirmation`，在批准后复核队列代际与标签/身份；`hide`/`dispose`仍同步强制清理，不能把确认塞入断线与账号切换路径。移动标签菜单复用原操作与独立连接令牌；新spec及既有移动终端/用户空间/剪贴板纳入WebKit，但自动化不替代真机原生菜单/IME/触感验收。详见 `docs/mobile-ux.md`。
+
+    **网页 App 恢复**：移动端和独立窗口在列表可见、无待决编辑时，从后台或 BFCache 恢复应先复核账号，再刷新清单，合并重复事件。身份变化清空列表，短时断网可原地重试。不得刷新页面中断 SSH/RDP 会话或覆盖编辑草稿。测试见 `tests/e2e/pwa.spec.ts`、`tests/e2e/mobile-user-space.spec.ts` 和 `tests/worker/pwa.test.ts`。
 
     **移动阅读空间与材质**：沿用≤767px或粗指针且≤1180px断点，隐藏Agent四个`data-prompt-key`普通建议及空容器占位，但保留`agent-resume-task-chip`恢复入口，桌面不隐藏。终端更多菜单MCP入口紧邻Agent之后，所有直接子项禁止flex压缩，由整菜单纵向滚动，不能让主题选择或字号行溢出重叠；原匿名/分享权限不变。内置`data-theme="liquid-glass"`只在该移动断点通过body继承覆盖阅读表面变量，并对共用弹窗、菜单和抽屉使用实底；保留页背景、圆角、边缘和阴影，不改根内联调色板、桌面或自定义主题。`mobile-glass.spec.ts`核查16类表面、主题/断点切换、真实场景截图与菜单正文不透出终端文字，不能只靠加大模糊掩盖叠字。
 
@@ -579,7 +579,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 | Production | `cloudssh` | `main` | `<name>.workers.dev` + 自定义域名 |
 | Test | `cloudssh-test` | `test` | `<name>-test.workers.dev` + 自定义域名 |
 
-两个环境的 Durable Objects（SSHSessionDO、UserDBDO、SSHShareDO、MCPExecutionDO、RdpAuthorityDO、MobileAuthDO）数据完全隔离。
+两个环境的 Durable Objects（SSHSessionDO、UserDBDO、SSHShareDO、MCPExecutionDO、RdpAuthorityDO）数据完全隔离。
 
 ### 部署方式
 

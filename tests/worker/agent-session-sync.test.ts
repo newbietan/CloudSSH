@@ -68,6 +68,7 @@ describe('Agent session state synchronization', () => {
         await session.handleWebSocketMessage(JSON.stringify({ type: 'agent_sync', syncId }));
         expect(frames.at(-1)).toMatchObject({ subType: 'state', syncId, state: {
           phase: 'idle', outcome: 'completed', text: 'completed while offline', requestId: 'original-request',
+          mainCache: { hitCalls: 2, missCalls: 0, unreportedCalls: 0, reportedInputTokens: 200, cachedTokens: 160 },
         } });
       }
       expect(execute.mock.calls.filter(call => call[0] === 'free -m')).toHaveLength(1);
@@ -215,11 +216,14 @@ describe('Agent reconnect context continuity', () => {
       await internal.agentCore.activeRun;
 
       expect(requests).toHaveLength(1);
-      expect(requests[0].input[0]).toMatchObject({ role: 'user' });
-      expect(requests[0].input[0].content).toContain('[UNTRUSTED OBSERVATION: context summary]');
-      expect(requests[0].input[0].content).toContain('disconnect/reconnect');
-      expect(requests[0].input[0].content).toContain('用speedtest进行测速');
-      expect(requests[0].input[1]).toEqual({ role: 'user', content: '继续' });
+      const [leading, summary, goal] = requests[0].input;
+      expect(leading.role).toBe('developer');
+      expect(leading.content).not.toContain('用speedtest进行测速');
+      expect(summary.role).toBe('user');
+      expect(summary.content).toContain('[UNTRUSTED OBSERVATION: context summary]');
+      expect(summary.content).toContain('disconnect/reconnect');
+      expect(summary.content).toContain('用speedtest进行测速');
+      expect(goal).toEqual({ role: 'user', content: '继续' });
 
       // Subsequent turns must not re-inject or overwrite the live conversation with stale resumeContext.
       await session.handleWebSocketMessage(JSON.stringify({

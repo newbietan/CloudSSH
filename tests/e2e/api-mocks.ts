@@ -4,7 +4,7 @@ import { OPTIONAL_THIRD_PARTY_ASSETS } from './helpers';
 
 // Only initialization reads have defaults. Writes and feature-specific APIs must be mocked
 // explicitly by their test; a blanket success response would hide missing business coverage.
-const DEFAULT_GET_RESPONSES: Record<string, { status: number; json: unknown }> = {
+export const DEFAULT_GET_RESPONSES: Record<string, { status: number; json: unknown }> = {
   '/api/config': {
     status: 200,
     json: {

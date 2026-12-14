@@ -1,5 +1,5 @@
 /// <reference lib="es2022" />
-import { expect, test } from './fixtures';
+import { expect, type Page, test } from './fixtures';
 import { blockOptionalThirdPartyAssets } from './helpers';
 
 const servers = Array.from({ length: 10 }, (_, index) => ({
@@ -46,6 +46,142 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/api/ai/config', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: '{"configured":false}' })
   );
+});
+
+async function resumeList(page: Page) {
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Reflect.deleteProperty(document, 'visibilityState');
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+}
+
+test('回到前台仅为当前账号刷新一次 SSH 和 Windows 清单，保留搜索条件', async ({ page }) => {
+  await page.route('**/api/config', route => route.fulfill({ json: {
+    authMode: 'github', turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, rdpEnabled: true,
+  } }));
+  const desktop = { id: '12345678-1234-1234-1234-123456789abc', name: 'Windows', host: '8.8.8.8', tags: [], route: 'direct' };
+  await page.route('**/api/rdp/profiles', route => route.fulfill({ json: { profiles: [] } }));
+  await page.goto('/?lang=zh-CN');
+  await expect(page.locator('#card-1')).toBeVisible();
+  await page.locator('#server-search').fill('生产');
+  const requests: string[] = [];
+  await page.route('**/api/auth/me', route => { requests.push('me'); return route.fallback(); });
+  await page.route('**/api/servers', route => {
+    requests.push('ssh');
+    return route.fulfill({ json: [{ ...servers[0], name: '生产 SSH' }] });
+  });
+  await page.route('**/api/rdp/profiles', route => {
+    requests.push('rdp');
+    return route.fulfill({ json: { profiles: [{ ...desktop, name: '生产 Windows' }] } });
+  });
+  await resumeList(page);
+  await expect(page.locator('#card-1')).toContainText('生产 SSH');
+  await expect(page.locator('#rdp-card-' + desktop.id)).toContainText('生产 Windows');
+  await expect(page.locator('#server-search')).toHaveValue('生产');
+  expect(requests[0]).toBe('me');
+  expect(requests.sort()).toEqual(['me', 'rdp', 'ssh']);
+});
+
+test('回到前台跳过正在编辑的表单，账号变更时清空列表且不再读取服务器', async ({ page }) => {
+  await page.goto('/?lang=zh-CN');
+  await page.locator('#edit-1').click();
+  await page.locator('#server-name').fill('正在编辑');
+  const requests: string[] = [];
+  await page.route('**/api/auth/me', route => {
+    requests.push('me');
+    return route.fulfill({ json: { id: 1, github_id: 2, username: 'other', avatar_url: '' } });
+  });
+  await page.route('**/api/servers', route => { requests.push('ssh'); return route.fallback(); });
+  await resumeList(page);
+  await expect(page.locator('#server-name')).toHaveValue('正在编辑');
+  await page.locator('#modal-close-btn').click();
+  expect(requests).toEqual([]);
+  await resumeList(page);
+  await expect(page.locator('#server-list-notice')).toContainText('无法确认访问权限');
+  await expect(page.locator('.server-card')).toHaveCount(0);
+  await expect(page.locator('#empty-state')).toBeHidden();
+  await expect(page.locator('#user-info')).toBeEmpty();
+  await expect(page.locator('#add-server-btn')).toBeDisabled();
+  await expect(page.locator('#credentials-btn')).toBeDisabled();
+  await expect(page.locator('#ai-config-btn')).toBeDisabled();
+  expect(requests).toEqual(['me']);
+});
+
+test('连续短间隔切前台每次都会核验账号，且请求期间切回后台不丢弃已确认的换号结果', async ({ page }) => {
+  await page.goto('/?lang=zh-CN');
+  await expect(page.locator('#card-1')).toBeVisible();
+  let checks = 0;
+  let releaseSecondCheck!: () => void;
+  const secondCheckGate = new Promise<void>(resolve => { releaseSecondCheck = resolve; });
+  await page.route('**/api/auth/me', async route => {
+    checks++;
+    if (checks === 1) {
+      return route.fulfill({ json: { id: 1, github_id: 1, username: 'mobile-layout-tester-with-a-long-name', avatar_url: '' } });
+    }
+    await secondCheckGate;
+    return route.fulfill({ json: { id: 2, github_id: 2, username: 'switched-user', avatar_url: '' } });
+  });
+  await resumeList(page);
+  await expect.poll(() => checks).toBe(1);
+  // Second resume happens immediately (<10s) and goes back to background while /api/auth/me is in flight.
+  const secondResume = page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Reflect.deleteProperty(document, 'visibilityState');
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await secondResume;
+  await expect.poll(() => checks).toBe(2);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  releaseSecondCheck();
+  await expect(page.locator('#server-list-notice')).toContainText('无法确认访问权限');
+  await expect(page.locator('.server-card')).toHaveCount(0);
+  await expect(page.locator('#add-server-btn')).toBeDisabled();
+  await expect(page.locator('#user-info')).toBeEmpty();
+});
+
+test.describe('独立窗口恢复', () => {
+  test.use({ hasTouch: false, viewport: { width: 1200, height: 800 } });
+
+  test('账号核验暂时不可用时隐藏旧列表，离线和 503 后均可在原页面重试', async ({ page }) => {
+    await page.addInitScript(() => {
+      const match = window.matchMedia.bind(window);
+      window.matchMedia = query => match(query === '(display-mode: standalone)' ? 'all' : query);
+    });
+    await page.goto('/?lang=zh-CN');
+    await expect(page.locator('#card-1')).toBeVisible();
+    let checks = 0, reads = 0;
+    await page.route('**/api/auth/me', route => {
+      if (++checks === 1) return route.abort('internetdisconnected');
+      if (checks === 2) return route.fulfill({ status: 503, json: {} });
+      return route.fallback();
+    });
+    await page.route('**/api/servers', route => {
+      reads++;
+      return route.fulfill({ json: [{ ...servers[0], name: '重新上线' }] });
+    });
+    await resumeList(page);
+    await expect(page.locator('#server-list-notice')).toContainText('未能加载 SSH 列表');
+    await expect(page.locator('.server-card')).toHaveCount(0);
+    expect(reads).toBe(0);
+    const retry = page.locator('#server-list-retry');
+    const unavailable = page.waitForResponse(response => response.status() === 503);
+    await retry.click();
+    await unavailable;
+    await expect(page.locator('#server-list-notice')).toContainText('未能加载 SSH 列表');
+    expect(reads).toBe(0);
+    await retry.click();
+    await expect(page.locator('#card-1')).toContainText('重新上线');
+    await expect(page.locator('#server-list-notice')).toBeHidden();
+    expect(checks).toBe(3);
+    expect(reads).toBe(1);
+  });
 });
 
 test('移动端用户空间保持单行顶栏并通过菜单访问次要操作', async ({ page }) => {

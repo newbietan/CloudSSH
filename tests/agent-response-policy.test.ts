@@ -76,6 +76,30 @@ describe('AI model budgets and safe diagnostics', () => {
     expect(message).not.toMatch(/SECRET|<script>|agent\.error/);
     expect(responseErrorMessage('SECRET', 'SECRET' as any, { requestId: 'SECRET' })).not.toContain('SECRET');
   });
+  it.each(['zh-CN', 'zh-TW', 'en-US'] as const)('maps explicit rate-limit, quota, and overload codes to clear messages in %s', locale => {
+    setLocale(locale, { persist: false });
+    const streamRateLimit = responseErrorMessage('responses_failed', undefined, {
+      purpose: 'main', stage: 'stream', providerCode: 'rate_limit_exceeded', requestId,
+    });
+    const http429 = responseErrorMessage('responses_http', 429, { purpose: 'main', stage: 'http', requestId });
+    const quota = responseErrorMessage('responses_http', 429, {
+      purpose: 'main', stage: 'http', providerCode: 'insufficient_quota', requestId,
+    });
+    const overloaded = responseErrorMessage('responses_failed', undefined, {
+      purpose: 'main', stage: 'stream', providerCode: 'overloaded_error', requestId,
+    });
+    expect(streamRateLimit).toBe(http429);
+    expect(streamRateLimit).toBe(responseErrorMessage('responses_rate_limit'));
+    expect(quota).toBe(responseErrorMessage('responses_quota'));
+    expect(overloaded).toBe(responseErrorMessage('responses_overloaded'));
+    expect(streamRateLimit).not.toBe(responseErrorMessage('responses_failed'));
+    expect(quota).not.toBe(streamRateLimit);
+    expect(overloaded).not.toBe(streamRateLimit);
+    for (const msg of [streamRateLimit, quota, overloaded]) {
+      expect(msg).not.toMatch(/rate_limit_exceeded|insufficient_quota|overloaded_error|agent\.errors/);
+      expect(msg).not.toContain(requestId);
+    }
+  });
   it('formats only allowlisted diagnostics for the debug terminal', () => {
     const message = responseErrorDebugMessage('responses_http', 400, { purpose: 'memory', stage: 'http',
       parameter: 'text.format', providerCode: 'unsupported_parameter', requestId,

@@ -49,6 +49,46 @@ async function state(page: Page, overrides: Record<string, unknown> = {}) {
   }, overrides);
 }
 
+test('同一任务短线恢复时以服务端缓存统计为准，再接收在线更新', async ({ page }) => {
+  await mount(page);
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__recovery;
+    panel.sendMessage('Inspect cache');
+    const requestId = sent.at(-1).requestId;
+    panel.handleAgentFrame({ subType: 'run_start', runId: 1, requestId });
+    panel.suspendConnection();
+    panel.resumeConnection();
+    panel.handleAgentFrame({ subType: 'cache_usage', runId: 1, requestId, mainCache: {
+      hitCalls: 0, missCalls: 1, unreportedCalls: 0, reportedInputTokens: 100, cachedTokens: 0,
+    } });
+  });
+  const status = page.locator('#agent-cache-usage');
+  await expect(status).toBeHidden();
+  await state(page, { mainCache: {
+    hitCalls: 2, missCalls: 0, unreportedCalls: 0, reportedInputTokens: 300, cachedTokens: 240,
+  } });
+  await expect(status).toHaveText('缓存命中率 80%');
+  // A bad metric clears the old value without blocking the task or subsequent frames.
+  await page.evaluate(() => {
+    const { panel } = (window as any).__recovery;
+    panel.suspendConnection();
+    panel.resumeConnection();
+  });
+  await state(page, { mainCache: { cachedTokens: -1 }, text: 'recovered output', textId: 1 });
+  await expect(page.locator('#agent-messages')).toContainText('recovered output');
+  await expect(page.locator('#agent-connection-status')).toBeHidden();
+  await expect(status).toBeHidden();
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__recovery;
+    const requestId = sent.find((frame: any) => frame.type === 'agent_start').requestId;
+    panel.handleAgentFrame({ subType: 'cache_usage', runId: 1, requestId, mainCache: {
+      hitCalls: 2, missCalls: 1, unreportedCalls: 0, reportedInputTokens: 400, cachedTokens: 240,
+    } });
+  });
+  await expect(status).toHaveText('缓存命中率 60%');
+  expect(await page.evaluate(() => (window as any).__recovery.sent.filter((frame: any) => frame.type === 'agent_start'))).toHaveLength(1);
+});
+
 test('真实 WebSocket 关闭与 session_resumed 事件驱动恢复，不重新发送原任务', async ({ page }) => {
   await mockAnonymousSession(page);
   await page.route('**/api/servers/1/memory', route => route.fulfill({ json: { workLogs: [], knowledge: [] } }));
@@ -210,9 +250,13 @@ test('恢复待确认操作不会重启自动批准，用户仍能明确批准�
     panel.suspendConnection();
     panel.resumeConnection();
   });
-  await state(page, { phase: 'waiting_confirmation', confirmation: {
-    confirmationId: 'same-confirmation', command: 'restart example-service', reason: 'service restart',
-  } });
+  await state(page, {
+    phase: 'waiting_confirmation', mainCache: 'invalid',
+    confirmation: {
+      confirmationId: 'same-confirmation', command: 'restart example-service', reason: 'service restart',
+    },
+  });
+  await expect(page.locator('#agent-cache-usage')).toBeHidden();
   await expect(page.locator('#agent-messages')).toContainText('restart example-service');
   await page.clock.runFor(4_000);
   expect(await page.evaluate(() => (window as any).__recovery.sent.some((f: any) => f.type === 'agent_confirm'))).toBe(false);

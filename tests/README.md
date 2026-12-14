@@ -2,6 +2,11 @@
 
 本目录包含 CloudSSH 的单元测试、协议集成测试、构建回归和浏览器 E2E。测试框架以 Vitest 和 Playwright 为主。
 
+## 网页 App 回归
+
+- `pnpm exec vitest run tests/worker/pwa.test.ts` 校验内联产物和源文件字节、图标尺寸、启动 URL、Service Worker 请求范围、旧客户端 HTTP 410 和 v5 → v6 迁移。修改 PWA 资源后先运行 `pnpm run build:frontend`。
+- `pnpm exec playwright test tests/e2e/pwa.spec.ts tests/e2e/mobile-user-space.spec.ts` 覆盖安装引导、独立模式、前后台切换和身份复核。Chromium 和移动 WebKit 的离线用例用独立的回环端口提供 Worker 构建产物，断开首页连接后验证重试和分享链接恢复。仅该用例启用真实 Service Worker，复用初始化 GET 白名单和带标记的 501 兜底。系统安装和启动图标需要在真实设备验收。
+
 ## 目录结构
 
 ```text
@@ -97,7 +102,7 @@ pnpm run verify
 ## E2E 网络隔离约定
 
 - 所有 `tests/e2e/*.spec.ts` 必须从 `./fixtures` 导入 `test` / `expect`，不得直接使用原始 Playwright `test`。`tests/e2e-fixtures.test.ts` 会扫描新旧 spec，防止漏接自动守卫。
-- 自动 fixture 在每个浏览器 context 上安装基础 GET Mock：`/api/config`、`/api/auth/me`（默认匿名）、`/api/user/theme`（空主题库）、`/api/user/mobile-shortcuts` 和 `/api/version`（无更新）。不再依赖手动调用 helper；popup/同 context 新页面同样受保护，Service Worker 禁用以免绕过路由。
+- 自动 fixture 在每个浏览器 context 上安装基础 GET Mock：`/api/config`、`/api/auth/me`（默认匿名）、`/api/user/theme`（空主题库）、`/api/user/mobile-shortcuts` 和 `/api/version`（无更新）。不再依赖手动调用 helper；popup/同 context 新页面同样受保护，默认禁用 Service Worker 以免绕过路由。
 - 业务接口与所有 PUT/POST/DELETE 必须在触发交互前显式 Mock，并核对请求方法、路径/参数、载荷和结果。页面级 `page.route()` 优先于 context 默认值；不处理的方法应 `route.fallback()`，不能统一返回成功。
 - 未声明的 API 会被中止并记录。即使应用 `catch` 后继续运行，fixture 清理阶段仍令测试失败，报告中附 `unmocked-api-requests`，只记录方法和路径，不记录查询值/正文/凭据。手工创建独立 context 时应调用 `installApiMocks()` 并在关闭后检查其守卫。
 - Playwright 始终启动全新 `--mode e2e --strictPort` Vite，不复用普通开发服务器；默认 4173 被占用时明确失败，不自动换端口。可显式设置 `CLOUDSSH_E2E_PORT=44173 pnpm run test:e2e` 选择同一回环测试源（仅本地测试，不是部署变量）。E2E 不运行 8787 后端；漏到服务器的 `/api` 请求返回带标记的 **501 JSON**，而不是 SPA 的 **200 HTML**，页面 `route.continue()` 的绕过也会被守卫识别。普通开发仍保留 Worker 代理。

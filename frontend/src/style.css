@@ -4295,6 +4295,88 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   opacity: 0.7;
 }
 
+/* Per-task prompt cache status, below (never inside) the composer controls. */
+.agent-cache-bar:not([hidden]) {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+.agent-cache-usage {
+  color: var(--on-surface-variant);
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.agent-cache-details-btn:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--on-surface-variant);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.agent-cache-details-btn:hover,
+.agent-cache-details-btn[aria-expanded='true'] {
+  color: var(--on-surface);
+  background: var(--bg-elevated, var(--bg-surface));
+}
+.agent-cache-details-btn .material-symbols-outlined {
+  font-size: 14px;
+}
+.agent-cache-details:not([hidden]) {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  width: min(260px, 100%);
+  padding: 10px 12px;
+  border-radius: var(--control-radius, 10px);
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--bg-elevated, var(--bg-surface, var(--bg)));
+  color: var(--on-surface);
+  box-shadow: var(--shadow-modal, 0 10px 28px rgba(0, 0, 0, 0.45));
+  -webkit-backdrop-filter: var(--app-modal-filter, none);
+  backdrop-filter: var(--app-modal-filter, none);
+  font-size: 11.5px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.agent-cache-details-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.agent-cache-details-row + .agent-cache-details-row {
+  margin-top: 3px;
+}
+.agent-cache-details-row--strong .agent-cache-details-value {
+  color: var(--accent, var(--primary));
+  font-weight: 600;
+}
+.agent-cache-details-label {
+  color: var(--on-surface-variant);
+}
+.agent-cache-details-value {
+  text-align: right;
+  white-space: nowrap;
+}
+.agent-cache-details-divider {
+  height: 1px;
+  margin: 6px 0;
+  background: var(--border);
+}
+
 /* Agent send button */
 .agent-send-btn {
   width: 36px;
@@ -6139,3 +6221,39 @@ html[data-rdp-entry] #app-loading { display: none; }
 }
 
 
+
+.pwa-install-auth:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  margin: 16px auto 0;
+  padding: 0 14px;
+  border-radius: var(--control-radius);
+  color: var(--accent);
+  background: var(--accent-bg);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pwa-install-auth .material-symbols-outlined { font-size: 18px; }
+.pwa-guide { --app-modal-width: 24rem; }
+.pwa-guide img { border-radius: 10px; }
+.pwa-guide .app-modal__close { width: 44px; height: 44px; }
+.pwa-guide ol {
+  display: grid;
+  gap: 14px;
+  padding: 20px 0 20px 1.5rem;
+  list-style: decimal;
+  line-height: 1.6;
+}
+.pwa-guide li { padding-inline-start: 4px; }
+.pwa-guide li::marker { color: var(--accent); font-weight: 700; }
+.pwa-guide p {
+  padding-top: 12px;
+  border-top: 1px solid var(--app-modal-bar-edge);
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  line-height: 1.6;
+}
