@@ -198,7 +198,9 @@ export class ServerList {
     rdp: { generation: 0, loaded: false, failed: false, pending: false },
   };
   private listAccessDenied = false;
-  private nextResumeCheck = 0;
+  private resumeArmed = false;
+  private lastResumeEventAt = 0;
+  private pendingResumeCheck = false;
   private checkingOwner = false;
   private retryOwnerCheck = false;
   private onLogout: () => void;
@@ -273,6 +275,7 @@ export class ServerList {
     grid?.classList.remove('invisible');
     grid?.replaceChildren();
     document.getElementById('server-list-notice')?.classList.add('hidden');
+    this.setAccountControlsDisabled(false);
     this.credentialManager.dispose();
     this.shareManager.dispose();
     this.rdp?.dispose();
@@ -281,6 +284,7 @@ export class ServerList {
   }
 
   private async init(): Promise<void> {
+    this.setAccountControlsDisabled(false);
     this.renderUserInfo();
     this.bindEvents();
     this.applyCfSshCaAvailability();
@@ -350,9 +354,15 @@ export class ServerList {
     const events = { signal: this.modalEvents.signal };
     if (window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(display-mode: standalone)').matches ||
         (navigator as Navigator & { standalone?: boolean }).standalone === true) {
-      document.addEventListener('visibilitychange', () => void this.refreshOnResume(), events);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          this.resumeArmed = true;
+          return;
+        }
+        void this.refreshOnResume('visibility');
+      }, events);
       window.addEventListener('pageshow', (event) => {
-        if (event.persisted) void this.refreshOnResume();
+        if (event.persisted) void this.refreshOnResume('pageshow');
       }, events);
     }
     this.resetKeyPicker = bindPrivateKeyFile(document.getElementById('server-key-picker')!,
@@ -364,6 +374,7 @@ export class ServerList {
     document
       .getElementById('credentials-btn')
       ?.addEventListener('click', () => {
+        if (this.listAccessDenied) return;
         void this.credentialManager.open();
       }, events);
 
@@ -429,7 +440,7 @@ export class ServerList {
 
     document.getElementById('server-list-retry')?.addEventListener('click', () => {
       if (this.listAccessDenied) { location.reload(); return; }
-      if (this.retryOwnerCheck) { void this.refreshOnResume(true); return; }
+      if (this.retryOwnerCheck) { void this.refreshOnResume('retry'); return; }
       for (const kind of ['ssh', 'rdp'] as const) {
         if (this.listState[kind].failed && !this.listState[kind].pending) void this.fetchList(kind);
       }
@@ -548,10 +559,29 @@ export class ServerList {
     } catch { return 'unavailable'; }
   }
 
-  private async refreshOnResume(retry = false): Promise<void> {
+  private setAccountControlsDisabled(disabled: boolean): void {
+    const selectors = [
+      '#add-server-btn', '#empty-add-btn', '#credentials-btn',
+      '#ai-config-btn', '[data-mcp-open]', '#mobile-shortcuts-config-btn', '#admin-github-binding-btn',
+    ];
+    for (const selector of selectors) {
+      const button = document.querySelector<HTMLButtonElement>(selector);
+      if (button) button.disabled = disabled;
+    }
+  }
+
+  private async refreshOnResume(source: 'visibility' | 'pageshow' | 'retry' = 'visibility'): Promise<void> {
+    if (this.disposed || this.listAccessDenied) return;
     const now = Date.now();
     const { ssh, rdp } = this.listState;
-    if (this.checkingOwner || (!retry && now < this.nextResumeCheck) || ssh.pending || rdp.pending) return;
+    if (this.checkingOwner) {
+      if (source !== 'retry' && this.resumeArmed) this.pendingResumeCheck = true;
+      return;
+    }
+    if (source === 'visibility' && !this.resumeArmed) return;
+    // BFCache restores may fire visibilitychange and pageshow back-to-back for one resume.
+    if (source === 'pageshow' && !this.resumeArmed && now - this.lastResumeEventAt < 500) return;
+    if (ssh.pending || rdp.pending) return;
     const edit = this.modalGeneration;
     const onList = () => !this.disposed && !this.listAccessDenied && document.visibilityState === 'visible' &&
       edit === this.modalGeneration && !this.sshSaving && !this.rdpSaving &&
@@ -559,8 +589,9 @@ export class ServerList {
       !document.querySelector('dialog[open], .responsive-modal:not(.hidden), #server-grid .removing, #server-grid button:disabled');
     if (!onList()) return;
 
-    // BFCache restores may fire both events. Revalidate the page owner before reading either list.
-    this.nextResumeCheck = now + 10_000;
+    this.resumeArmed = false;
+    this.pendingResumeCheck = false;
+    this.lastResumeEventAt = now;
     const sshGeneration = ssh.generation;
     const rdpGeneration = rdp.generation;
     const grid = document.getElementById('server-grid');
@@ -570,11 +601,23 @@ export class ServerList {
     this.checkingOwner = false;
     if (this.disposed) return;
     grid?.classList.remove('invisible');
+    // Never drop a confirmed account change even if the page moved back to background or opened a dialog.
+    if (owner === 'changed') {
+      this.retryOwnerCheck = false;
+      this.clearLists(true);
+      this.renderServerGrid();
+      return;
+    }
+    if (this.pendingResumeCheck && document.visibilityState === 'visible') {
+      this.pendingResumeCheck = false;
+      void this.refreshOnResume('visibility');
+      return;
+    }
     if (!onList() || ssh.generation !== sshGeneration || rdp.generation !== rdpGeneration) return;
     this.retryOwnerCheck = owner === 'unavailable';
     if (owner !== 'same') {
       // Temporary network errors hide unverified cards, but allow a retry without losing open SSH tabs.
-      this.clearLists(owner === 'changed');
+      this.clearLists(false);
       this.renderServerGrid();
       return;
     }
@@ -583,7 +626,14 @@ export class ServerList {
 
   private clearLists(accessDenied: boolean): void {
     this.listAccessDenied = accessDenied;
-    if (accessDenied) this.hideModal();
+    if (accessDenied) {
+      this.hideModal();
+      this.credentialManager.close();
+      this.shareManager.dispose();
+      this.setAccountControlsDisabled(true);
+      const userInfo = document.getElementById('user-info');
+      if (userInfo) userInfo.replaceChildren();
+    }
     this.servers = [];
     this.rdpProfiles = [];
     for (const kind of ['ssh', 'rdp'] as const) {
@@ -600,7 +650,7 @@ export class ServerList {
 
   private async fetchList(kind: 'ssh' | 'rdp', onList?: () => boolean): Promise<void> {
     if (this.disposed || this.listAccessDenied || (kind === 'rdp' && !this.rdp)) return;
-    if (this.retryOwnerCheck) return this.refreshOnResume(true);
+    if (this.retryOwnerCheck) return this.refreshOnResume('retry');
     const state = this.listState[kind];
     const generation = ++state.generation;
     const current = () => !this.disposed && !this.listAccessDenied && generation === state.generation && (!onList || onList());
@@ -1097,6 +1147,7 @@ export class ServerList {
   }
 
   private async deleteServer(serverId: number): Promise<void> {
+    if (this.listAccessDenied) return;
     const server = this.servers.find((s) => s.id === serverId);
     if (!server) return;
 
@@ -1139,7 +1190,7 @@ export class ServerList {
   }
 
   private async deleteRdp(row: RdpProfile): Promise<void> {
-    if (!this.rdp || this.disposed || !(await confirmAction({
+    if (!this.rdp || this.disposed || this.listAccessDenied || !(await confirmAction({
       title: t('rdp.remove'), message: t('rdp.removeConfirm'),
       confirmText: t('common.delete'), cancelText: t('server.keep'), variant: 'danger',
     })) || this.disposed) return;
@@ -1155,7 +1206,7 @@ export class ServerList {
   }
 
   private editRdp(row: RdpProfile): void {
-    if (!this.rdp || this.disposed) return;
+    if (!this.rdp || this.disposed || this.listAccessDenied) return;
     this.showModal('add');
     this.rdp.reset(row);
     document.getElementById('server-kind-switch')?.classList.add('hidden');
@@ -1259,6 +1310,7 @@ export class ServerList {
   // ==================== Modal 操作 ====================
 
   showModal(mode: 'add' | 'edit' | 'clone', server?: ServerConfig): void {
+    if (this.listAccessDenied) return;
     if (this.disposed) return;
     this.modalGeneration++;
     this.rdpSaving = this.sshSaving = false;
@@ -1781,6 +1833,7 @@ export class ServerList {
   }
 
   private async handleSubmit(): Promise<void> {
+    if (this.listAccessDenied) return;
     const generation = this.modalGeneration;
     const editingServerId = this.editingServerId;
     if (this.sshSaving || !this.hasSshChanges()) return;

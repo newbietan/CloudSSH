@@ -119,6 +119,10 @@ describe('Bounded, explicit capability fallback', () => {
     { message: 'Unsupported file type in the vector store.' },
     { message: 'The vector store is not supported.' },
     { message: 'invalid_request_error: The vector store is not supported.' },
+    { message: 'json: unknown field "store-metadata"' },
+    { message: 'Unknown parameter: store-metadata' },
+    { message: 'Unknown parameter: store.metadata' },
+    { message: 'invalid_request_error: store-metadata is not supported' },
     { type: 'unsupported_parameter', param: 'store' },
     { param: 'input[1].role', message: 'Unsupported role. Do not include extra messages.' },
   ])('does not learn optional parameters from diagnostic hints or unrelated prose: %j', async error => {
@@ -195,6 +199,38 @@ describe('Bounded, explicit capability fallback', () => {
     expect(main.input[0]).toEqual({ role: 'developer', content: request.instructions });
   });
 
+  it('commits omitted options only after a retry succeeds, and isolates capabilities by purpose', async () => {
+    const bodies: any[] = [];
+    let call = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(JSON.parse(init!.body as string));
+      call++;
+      // Call 1: main rejects prompt_cache_key; Call 2: retry still fails with 400 (must NOT commit!).
+      if (call === 1) return unsupported('prompt_cache_key');
+      if (call === 2) return Response.json({ error: { code: 'invalid_request_error', message: 'other failure' } }, { status: 400 });
+      // Call 3: next main call must still send prompt_cache_key and succeed.
+      if (call === 3) return complete();
+      // Call 4: checkpoint rejects include; Call 5: retry without include succeeds (commits only for checkpoint).
+      if (call === 4) return unsupported('include');
+      if (call === 5) return Response.json(responseObject('resp_cp', 'summary'));
+      // Call 6: subsequent main call must still include `include`.
+      return complete();
+    });
+    const client = new ResponsesClient(aiConfig);
+    await expect(client.create(request, signal())).rejects.toMatchObject({ code: 'responses_http', status: 400 });
+    await client.create(request, signal());
+    expect(bodies[0]).toHaveProperty('prompt_cache_key');
+    expect(bodies[1]).not.toHaveProperty('prompt_cache_key');
+    expect(bodies[2]).toHaveProperty('prompt_cache_key');
+
+    await client.create({ ...request, purpose: 'checkpoint', stream: false, tools: undefined }, signal());
+    expect(bodies[3]).toHaveProperty('include');
+    expect(bodies[4]).not.toHaveProperty('include');
+
+    await client.create(request, signal());
+    expect(bodies[5]).toHaveProperty('include');
+  });
+
   it('learns only unsupported options within a client; changed bodies get new idempotency keys', async () => {
     const bodies: any[] = [];
     const keys: string[] = [];
@@ -211,8 +247,9 @@ describe('Bounded, explicit capability fallback', () => {
     expect(fetch).toHaveBeenCalledTimes(4);
     expect(bodies[0].tools[0].strict).toBe(true);
     expect(bodies[1]).not.toHaveProperty('prompt_cache_key');
-    expect(bodies[2].tools.every((tool: any) => tool.strict === false)).toBe(true);
+    expect(bodies[2].tools.every((tool: any) => !('strict' in tool))).toBe(true);
     expect(bodies[3]).not.toHaveProperty('prompt_cache_key');
+    expect(bodies[3].tools.every((tool: any) => !('strict' in tool))).toBe(true);
     expect(bodies.every(body => body.store === false && !body.previous_response_id)).toBe(true);
     expect(new Set(keys.slice(0, 3)).size).toBe(3);
     expect(AGENT_TOOLS.every(tool => tool.strict)).toBe(true);
@@ -283,7 +320,7 @@ describe('Bounded, explicit capability fallback', () => {
     expect(fetch).toHaveBeenCalledTimes(7);
     const final = JSON.parse(fetch.mock.calls[6][1]!.body as string);
     expect(final).not.toHaveProperty('store');
-    expect(final.tools[0].strict).toBe(false);
+    expect(final.tools[0]).not.toHaveProperty('strict');
   });
 
   it('honors bounded Retry-After and keeps the key stable for identical transient retries', async () => {

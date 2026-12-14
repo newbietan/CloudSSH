@@ -23,6 +23,7 @@ export class AgentContext {
   private turns = new Map<number, Turn>();
   private nextTurn = 0;
   private currentGoal = '';
+  private environment = '';
   private terminal = '';
   private memory = '';
   private tokens = 0;
@@ -44,10 +45,18 @@ export class AgentContext {
     return true;
   }
 
-  beginTurn(message: string, userIndex?: number): void {
+  validateTurn(userIndex?: number): void {
     if (this.openCalls.size) throw new ResponsesError('responses_invalid');
+    if (userIndex == null) return;
+    if (!Number.isSafeInteger(userIndex) || userIndex < 0) throw new ResponsesError('responses_history');
+    if (!this.turns.has(userIndex) && (this.history.length || this.summary || this.turns.size)) {
+      throw new ResponsesError('responses_history');
+    }
+  }
+
+  beginTurn(message: string, userIndex?: number, beforeUser?: () => void): void {
+    this.validateTurn(userIndex);
     if (userIndex != null) {
-      if (!Number.isSafeInteger(userIndex) || userIndex < 0) throw new ResponsesError('responses_history');
       const point = this.turns.get(userIndex);
       if (point) {
         this.history = [...point.history]; this.pending = [...point.pending];
@@ -55,19 +64,29 @@ export class AgentContext {
         for (const index of this.turns.keys()) if (index >= userIndex) this.turns.delete(index);
         this.nextTurn = userIndex;
         this.pending.push(observation('history edit', 'Editing this conversation does not undo changes on the server. Check current state before repeating commands.'));
-      } else if (this.history.length || this.summary || this.turns.size) {
-        throw new ResponsesError('responses_history');
       }
-      this.terminal = ''; this.memory = '';
+      this.environment = ''; this.terminal = ''; this.memory = '';
     } else {
       this.pending = this.pending.filter(item => 'type' in item && item.type === 'function_call_output');
     }
     this.turns.set(this.nextTurn++, { history: [...this.history], pending: [...this.pending],
       summary: this.summary, recent: [...this.recent], tokens: this.tokens });
     this.currentGoal = message;
-    if (!this.history.length && this.summary) this.pending = this.checkpointSegment(this.summary, this.recent);
-    else this.pending.push({ role: 'user', content: message });
+    if (!this.history.length && this.summary) {
+      this.pending = this.checkpointSegment(this.summary, this.recent);
+      beforeUser?.();
+    } else {
+      beforeUser?.();
+      this.pending.push({ role: 'user', content: message });
+    }
     this.pruneTurns();
+  }
+
+  observeEnvironment(environment: string): void {
+    if (environment && environment !== this.environment) {
+      this.environment = environment;
+      this.pending.push(observation('environment', environment));
+    }
   }
 
   observeTerminal(snapshot: string): void {
@@ -189,7 +208,7 @@ export class AgentContext {
     const next = this.checkpointSegment(summary, retained);
     if (bytes(next) > MAX_CONTEXT_BYTES) throw new ResponsesError('responses_budget');
     this.summary = summary; this.recent = retained; this.pending = next;
-    this.history = []; this.turns.clear(); this.tokens = 0; this.terminal = ''; this.memory = '';
+    this.history = []; this.turns.clear(); this.tokens = 0; this.environment = ''; this.terminal = ''; this.memory = '';
   }
 
   retainedBytes(): number {

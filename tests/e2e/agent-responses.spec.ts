@@ -146,6 +146,51 @@ test('shows cumulative main cache updates, distinguishes unknown from zero, and 
   await expect(status).not.toHaveAttribute('title');
 });
 
+test('expands cache read/write breakdown and does not fabricate uncached counts when writes are unreported', async ({ page }) => {
+  await mount(page);
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__responsesAgent;
+    panel.sendMessage('Inspect cache breakdown');
+    const requestId = sent.at(-1).requestId;
+    panel.handleAgentFrame({ subType: 'run_start', runId: 1, requestId });
+    panel.handleAgentFrame({ subType: 'cache_usage', runId: 1, requestId, mainCache: {
+      hitCalls: 7, missCalls: 1, unreportedCalls: 0,
+      reportedInputTokens: 50_000, cachedTokens: 43_200,
+      cacheWriteTokens: 5_600, cacheWriteReportedCalls: 8,
+      lastInputTokens: 10_000, lastCachedTokens: 9_520, lastCacheWriteTokens: 480,
+    } });
+  });
+  const btn = page.locator('#agent-cache-details-btn');
+  const details = page.locator('#agent-cache-details');
+  await expect(page.locator('#agent-cache-usage')).toHaveText('缓存命中率 86.4%');
+  await expect(details).toBeHidden();
+  await btn.click();
+  await expect(details).toBeVisible();
+  await expect(details).toContainText('95.2%');
+  await expect(details).toContainText('50,000');
+  await expect(details).toContainText('43,200');
+  await expect(details).toContainText('5,600');
+  await expect(details).toContainText('1,200');
+  await expect(details).toContainText('8/8');
+  await page.keyboard.press('Escape');
+  await expect(details).toBeHidden();
+
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__responsesAgent;
+    const requestId = sent.at(-1).requestId;
+    panel.handleAgentFrame({ subType: 'cache_usage', runId: 1, requestId, mainCache: {
+      hitCalls: 8, missCalls: 1, unreportedCalls: 0,
+      reportedInputTokens: 60_000, cachedTokens: 50_000,
+      cacheWriteTokens: null, cacheWriteReportedCalls: 0,
+      lastInputTokens: 10_000, lastCachedTokens: 6_800, lastCacheWriteTokens: null,
+    } });
+  });
+  await btn.click();
+  await expect(details).toContainText('缓存写入');
+  await expect(details).toContainText('未报告');
+  await expect(details).not.toContainText('未缓存输入');
+});
+
 test('late memory updates do not erase an interrupted task draft', async ({ page }) => {
   await mount(page);
   await page.evaluate(() => {

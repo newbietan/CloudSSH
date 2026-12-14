@@ -1,4 +1,6 @@
-import { MAX_AGENT_REPORTED_TOKENS_PER_CALL, parseCachedTokens } from '../../agent-cache-usage';
+import {
+  MAX_AGENT_REPORTED_TOKENS_PER_CALL, parseCachedTokens, parseCacheWriteTokens,
+} from '../../agent-cache-usage';
 import { normalizeAIBaseUrl } from '../../ai-endpoint';
 import { resolveAIModelBudgets, type AIModelBudgets } from '../../ai-model-policy';
 import { normalizeResponseDiagnostics, type ResponseDiagnostics } from '../../agent-response-diagnostics';
@@ -16,6 +18,8 @@ export class ResponsesError extends Error {
   }
 }
 
+export type ResponsePurpose = 'main' | 'checkpoint' | 'memory';
+
 export interface ResponseRequest {
   input: ResponseInput[];
   instructions: string;
@@ -26,7 +30,27 @@ export interface ResponseRequest {
   text?: { format: { type: 'json_schema'; name: string; strict: true; schema: Record<string, unknown> } };
   reasoning?: { effort: 'low' };
   allowIncomplete?: boolean;
-  purpose?: 'main' | 'checkpoint' | 'memory';
+  purpose?: ResponsePurpose;
+}
+
+/** Session-scoped optional-parameter compatibility, isolated by request purpose and committed only on success. */
+export class ResponsesCapabilities {
+  private readonly unsupportedByPurpose = new Map<ResponsePurpose, Set<string>>();
+
+  snapshot(purpose: ResponsePurpose): Set<string> {
+    return new Set(this.unsupportedByPurpose.get(purpose));
+  }
+
+  commit(purpose: ResponsePurpose, unsupported: Iterable<string>): void {
+    let bucket = this.unsupportedByPurpose.get(purpose);
+    for (const option of unsupported) {
+      if (!bucket) {
+        bucket = new Set();
+        this.unsupportedByPurpose.set(purpose, bucket);
+      }
+      bucket.add(option);
+    }
+  }
 }
 
 const MAX_RESPONSE_CHARS = 1_000_000;
@@ -66,12 +90,17 @@ function parseUsage(value: unknown): ResponseUsage | undefined {
   const inputDetails = raw.input_tokens_details as Record<string, unknown> | null;
   const outputDetails = raw.output_tokens_details as Record<string, unknown> | null;
   const cached = parseCachedTokens(raw.input_tokens, inputDetails?.cached_tokens);
+  const cacheWrite = parseCacheWriteTokens(raw.input_tokens, inputDetails?.cache_write_tokens);
   const reasoning = usageCount(outputDetails?.reasoning_tokens);
+  const parsedInputDetails = {
+    ...(cached !== undefined ? { cached_tokens: cached } : {}),
+    ...(cacheWrite !== undefined ? { cache_write_tokens: cacheWrite } : {}),
+  };
   return {
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     total_tokens: usageCount(raw.total_tokens) || (inputTokens + outputTokens),
-    ...(cached !== undefined ? { input_tokens_details: { cached_tokens: cached } } : {}),
+    ...(Object.keys(parsedInputDetails).length ? { input_tokens_details: parsedInputDetails } : {}),
     ...(reasoning !== undefined ? { output_tokens_details: { reasoning_tokens: reasoning } } : {}),
   };
 }
@@ -270,7 +299,7 @@ export class ResponsesClient {
   constructor(
     private readonly config: AIConfig,
     private readonly conversationId?: string,
-    private readonly unsupported = new Set<string>(),
+    private readonly capabilities = new ResponsesCapabilities(),
   ) {
     try {
       this.baseUrl = normalizeAIBaseUrl(config.base_url);
@@ -281,12 +310,12 @@ export class ResponsesClient {
     catch { throw new ResponsesError('responses_limits'); }
   }
 
-  private payload(request: ResponseRequest): Record<string, unknown> {
+  private payload(request: ResponseRequest, unsupported: ReadonlySet<string>): Record<string, unknown> {
     if (!Number.isInteger(request.max_output_tokens) || request.max_output_tokens < 1) {
       throw new ResponsesError('responses_limits');
     }
     let instructions = request.instructions;
-    if (request.text && this.unsupported.has('text.format')) {
+    if (request.text && unsupported.has('text.format')) {
       // Still validated locally by checkpoint/memory code; never switch to Chat Completions.
       instructions += '\nReturn only one JSON object matching this JSON Schema, without Markdown:\n' +
         JSON.stringify(request.text.format.schema);
@@ -303,26 +332,29 @@ export class ResponsesClient {
     };
     // Keep store:false when the provider understands it. Omit the field if it rejects it; never flip to true.
     // Omit truncation (API default is disabled) to avoid 400s on compatible gateways that do not accept it.
-    if (!this.unsupported.has('store')) payload.store = false;
-    if (!this.unsupported.has('include')) payload.include = ['reasoning.encrypted_content'];
-    if (request.prompt_cache_key && !this.unsupported.has('prompt_cache_key')) {
+    if (!unsupported.has('store')) payload.store = false;
+    if (!unsupported.has('include')) payload.include = ['reasoning.encrypted_content'];
+    if (request.prompt_cache_key && !unsupported.has('prompt_cache_key')) {
       payload.prompt_cache_key = request.prompt_cache_key;
     }
-    if (request.text && !this.unsupported.has('text.format')) payload.text = request.text;
-    if (request.reasoning?.effort === 'low' && !this.unsupported.has('reasoning') &&
-      !this.unsupported.has('reasoning.effort')) payload.reasoning = { effort: 'low' };
+    if (request.text && !unsupported.has('text.format')) payload.text = request.text;
+    if (request.reasoning?.effort === 'low' && !unsupported.has('reasoning') &&
+      !unsupported.has('reasoning.effort')) payload.reasoning = { effort: 'low' };
     if (request.tools) {
-      payload.tools = request.tools.map(tool => ({ ...tool,
-        strict: this.unsupported.has('tools.strict') ? false : tool.strict }));
-      if (!this.unsupported.has('tool_choice')) payload.tool_choice = 'auto';
+      payload.tools = request.tools.map(tool => {
+        if (!unsupported.has('tools.strict')) return { ...tool };
+        const { strict: _strict, ...withoutStrict } = tool;
+        return withoutStrict;
+      });
+      if (!unsupported.has('tool_choice')) payload.tool_choice = 'auto';
       // Tool execution remains sequential and locally validated even if the model returns a batch.
-      if (!this.unsupported.has('parallel_tool_calls')) payload.parallel_tool_calls = false;
+      if (!unsupported.has('parallel_tool_calls')) payload.parallel_tool_calls = false;
     }
     return payload;
   }
 
-  private canOmit(parameter: string, payload: Record<string, unknown>): boolean {
-    if (this.unsupported.has(parameter)) return false;
+  private canOmit(parameter: string, payload: Record<string, unknown>, unsupported: ReadonlySet<string>): boolean {
+    if (unsupported.has(parameter)) return false;
     if (parameter === 'tools.strict') return Boolean(payload.tools);
     if (parameter === 'text.format') return Boolean(payload.text);
     if (parameter === 'reasoning' || parameter === 'reasoning.effort') return Boolean(payload.reasoning);
@@ -338,7 +370,7 @@ export class ResponsesClient {
 
   /** Same serialized-body budget used by create(), for atomic checkpoint preflight. */
   canFit(request: ResponseRequest): boolean {
-    const payload = this.payload(request);
+    const payload = this.payload(request, this.capabilities.snapshot(request.purpose ?? 'main'));
     return this.withinBudget(JSON.stringify(payload), payload.max_output_tokens);
   }
 
@@ -358,6 +390,8 @@ export class ResponsesClient {
       signal.throwIfAborted();
       if (!address.valid) throw new ResponsesError('responses_address');
       const purpose = request.purpose ?? 'main';
+      // Mutate only a per-request trial copy; commit learned omissions only after a valid response.
+      const trialUnsupported = this.capabilities.snapshot(purpose);
       const providerHeaders = resolveResponsesProviderHeaders(this.baseUrl,
         purpose === 'main' ? this.conversationId : undefined);
       let transientRetries = 0;
@@ -365,7 +399,7 @@ export class ResponsesClient {
       for (;;) {
         signal.throwIfAborted();
         stage = 'http';
-        const payload = this.payload(request);
+        const payload = this.payload(request, trialUnsupported);
         const body = JSON.stringify(payload);
         // UTF-8 bytes are a conservative estimate, not a model-specific tokenizer.
         if (!this.withinBudget(body, payload.max_output_tokens)) {
@@ -402,8 +436,8 @@ export class ResponsesClient {
             throw new ResponsesError('responses_instruction_format', response.status, failure.diagnostics);
           }
           if (validationError && failure.unsupported && compatibilityRetries < 6 &&
-            this.canOmit(failure.unsupported, payload)) {
-            this.unsupported.add(failure.unsupported);
+            this.canOmit(failure.unsupported, payload, trialUnsupported)) {
+            trialUnsupported.add(failure.unsupported);
             compatibilityRetries++;
             requestId = crypto.randomUUID(); // Changed body MUST NOT reuse an idempotency key.
             continue;
@@ -417,6 +451,7 @@ export class ResponsesClient {
         const result = stage === 'stream'
           ? await this.readStream(response, effectiveRequest, signal, onText)
           : parseResponse(await readJsonBody(response, signal, MAX_RESPONSE_CHARS), effectiveRequest);
+        this.capabilities.commit(purpose, trialUnsupported);
         return { ...result, requestId };
       }
     } catch (error) {

@@ -16,13 +16,14 @@ function isUnsupported(code: unknown, message: string): boolean {
     /\b(unsupported|not supported|not support|unrecognized (?:parameter|option|field)|unknown (?:parameter|option|field))\b/i.test(message);
 }
 
-/** Only infer the name next to the rejection, never a word elsewhere (e.g. “vector store”). */
+/** Only infer the name next to the rejection, never a word elsewhere (e.g. “vector store” or “store-metadata”). */
 function rejectedOption(message: string): Parameter | undefined {
-  const name = /([\w.]+(?:\[\d+\]\.[\w.]+)?)/.source;
-  const prefix = new RegExp(`\\b(?:unsupported|unrecognized|unknown|not support)(?: the)?(?: parameter| option| field| value)?[\\s:]+['"\`]?${name}\\b`, 'i');
-  const suffix = new RegExp(`(?:^|[:;]\\s*|['"\`]|\\b(?:parameter|option|field)\\s+)${name}['"\`]?(?:\\s+(?:parameter|option|field))?(?:\\s+is)?\\s+not supported\\b`, 'i');
+  const id = /(\w+(?:\[\d+\])?(?:\.\w+)*)/.source;
+  const quotedOrBare = `(?:(['"\`])${id}\\1|${id}(?![\\w\\-\\[]|\\.\\w))`;
+  const prefix = new RegExp(`\\b(?:unsupported|unrecognized|unknown|not support)(?: the)?(?: parameter| option| field| value)?[\\s:]+${quotedOrBare}`, 'i');
+  const suffix = new RegExp(`(?:^|[:;]\\s*|\\b(?:parameter|option|field)\\s+)${quotedOrBare}(?:\\s+(?:parameter|option|field))?(?:\\s+is)?\\s+not supported\\b`, 'i');
   const match = prefix.exec(message) ?? suffix.exec(message);
-  return parameter(match?.[1].toLowerCase());
+  return parameter((match?.[2] ?? match?.[3])?.toLowerCase());
 }
 
 /** Only leading-role validation or an explicit requirement for the top-level field. */

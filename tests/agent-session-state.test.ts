@@ -17,6 +17,12 @@ describe('Agent main cache usage wire contract', () => {
     const miss = { ...noCacheReport, missCalls: 1, unreportedCalls: 0, reportedInputTokens: 500, cachedTokens: 0 };
     expect(normalizeAgentCacheUsage(miss)).toEqual(miss);
     expect(isAgentSessionState({ ...emptyAgentSessionState(1, 'request'), mainCache: miss })).toBe(true);
+    const detailed = {
+      hitCalls: 2, missCalls: 1, unreportedCalls: 0, reportedInputTokens: 5000, cachedTokens: 3200,
+      cacheWriteTokens: 1200, cacheWriteReportedCalls: 3,
+      lastInputTokens: 2000, lastCachedTokens: 1800, lastCacheWriteTokens: 100,
+    };
+    expect(normalizeAgentCacheUsage(detailed)).toEqual(detailed);
   });
 
   it.each([
@@ -29,6 +35,10 @@ describe('Agent main cache usage wire contract', () => {
     { hitCalls: 1, reportedInputTokens: 10, cachedTokens: 0 },
     { missCalls: 1, reportedInputTokens: 10, cachedTokens: '0' },
     { missCalls: 1, reportedInputTokens: 10_000_001, cachedTokens: 0 },
+    { missCalls: 1, reportedInputTokens: 100, cachedTokens: 0, cacheWriteTokens: 50, cacheWriteReportedCalls: 0 },
+    { missCalls: 1, reportedInputTokens: 100, cachedTokens: 0, cacheWriteTokens: null, cacheWriteReportedCalls: 1 },
+    { missCalls: 1, reportedInputTokens: 100, cachedTokens: 0, lastInputTokens: 50, lastCachedTokens: 51 },
+    { missCalls: 1, reportedInputTokens: 100, cachedTokens: 0, lastInputTokens: 50, lastCachedTokens: 10, lastCacheWriteTokens: 51 },
   ])('discards malformed counters without rejecting a valid task: %j', overrides => {
     const mainCache = { ...noCacheReport, ...overrides };
     const state = { ...emptyAgentSessionState(2, 'request'), phase: 'thinking', mainCache };

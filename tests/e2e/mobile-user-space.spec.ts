@@ -103,7 +103,47 @@ test('回到前台跳过正在编辑的表单，账号变更时清空列表且�
   await expect(page.locator('#server-list-notice')).toContainText('无法确认访问权限');
   await expect(page.locator('.server-card')).toHaveCount(0);
   await expect(page.locator('#empty-state')).toBeHidden();
+  await expect(page.locator('#user-info')).toBeEmpty();
+  await expect(page.locator('#add-server-btn')).toBeDisabled();
+  await expect(page.locator('#credentials-btn')).toBeDisabled();
+  await expect(page.locator('#ai-config-btn')).toBeDisabled();
   expect(requests).toEqual(['me']);
+});
+
+test('连续短间隔切前台每次都会核验账号，且请求期间切回后台不丢弃已确认的换号结果', async ({ page }) => {
+  await page.goto('/?lang=zh-CN');
+  await expect(page.locator('#card-1')).toBeVisible();
+  let checks = 0;
+  let releaseSecondCheck!: () => void;
+  const secondCheckGate = new Promise<void>(resolve => { releaseSecondCheck = resolve; });
+  await page.route('**/api/auth/me', async route => {
+    checks++;
+    if (checks === 1) {
+      return route.fulfill({ json: { id: 1, github_id: 1, username: 'mobile-layout-tester-with-a-long-name', avatar_url: '' } });
+    }
+    await secondCheckGate;
+    return route.fulfill({ json: { id: 2, github_id: 2, username: 'switched-user', avatar_url: '' } });
+  });
+  await resumeList(page);
+  await expect.poll(() => checks).toBe(1);
+  // Second resume happens immediately (<10s) and goes back to background while /api/auth/me is in flight.
+  const secondResume = page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Reflect.deleteProperty(document, 'visibilityState');
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await secondResume;
+  await expect.poll(() => checks).toBe(2);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  releaseSecondCheck();
+  await expect(page.locator('#server-list-notice')).toContainText('无法确认访问权限');
+  await expect(page.locator('.server-card')).toHaveCount(0);
+  await expect(page.locator('#add-server-btn')).toBeDisabled();
+  await expect(page.locator('#user-info')).toBeEmpty();
 });
 
 test.describe('独立窗口恢复', () => {

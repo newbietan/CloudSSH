@@ -71,7 +71,7 @@ export interface ResponseUsage {
   output_tokens: number;
   total_tokens: number;
   /** Absent when cache usage was not reported accurately; explicit zero is a miss. */
-  input_tokens_details?: { cached_tokens?: number };
+  input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
   output_tokens_details?: { reasoning_tokens?: number };
 }
 

@@ -120,7 +120,12 @@ export class AgentPanel {
   private contextEl: HTMLElement | null = null;
   private inputEl: HTMLTextAreaElement | null = null;
   private sendBtn: HTMLElement | null = null;
+  private cacheUsageBarEl: HTMLElement | null = null;
   private cacheUsageEl: HTMLElement | null = null;
+  private cacheDetailsBtnEl: HTMLButtonElement | null = null;
+  private cacheDetailsEl: HTMLElement | null = null;
+  private cacheDetailsOpen = false;
+  private cacheDetailsEvents: AbortController | null = null;
   private mainCacheUsage: AgentCacheUsage | null = null;
   private isVisible: boolean = false;
   private disposed = false;
@@ -562,7 +567,16 @@ export class AgentPanel {
               <span class="material-symbols-outlined" style="font-size:20px;">arrow_upward</span>
             </button>
           </div>
-          <div id="agent-cache-usage" class="agent-cache-usage" role="status" aria-atomic="true" hidden></div>
+          <div id="agent-cache-bar" class="agent-cache-bar" hidden>
+            <div id="agent-cache-usage" class="agent-cache-usage" role="status" aria-atomic="true" hidden></div>
+            <button id="agent-cache-details-btn" type="button" class="agent-cache-details-btn"
+              aria-expanded="false" aria-controls="agent-cache-details"
+              data-i18n-title="agent.cacheDetailsToggle" data-i18n-aria-label="agent.cacheDetailsToggle"
+              title="查看缓存用量明细" aria-label="查看缓存用量明细" hidden>
+              <span class="material-symbols-outlined" aria-hidden="true">info</span>
+            </button>
+            <div id="agent-cache-details" class="agent-cache-details" role="region" hidden></div>
+          </div>
         </div>
       </div>
     `;
@@ -598,7 +612,28 @@ export class AgentPanel {
     this.contextEl = this.panelEl.querySelector('#agent-context');
     this.inputEl = this.panelEl.querySelector('#agent-input') as HTMLTextAreaElement;
     this.sendBtn = this.panelEl.querySelector('#agent-send-btn');
+    this.cacheUsageBarEl = this.panelEl.querySelector('#agent-cache-bar');
     this.cacheUsageEl = this.panelEl.querySelector('#agent-cache-usage');
+    this.cacheDetailsBtnEl = this.panelEl.querySelector('#agent-cache-details-btn');
+    this.cacheDetailsEl = this.panelEl.querySelector('#agent-cache-details');
+    this.cacheDetailsEvents = new AbortController();
+    const cacheSignal = this.cacheDetailsEvents.signal;
+    this.cacheDetailsBtnEl?.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (!this.mainCacheUsage) return;
+      this.setCacheDetailsOpen(!this.cacheDetailsOpen);
+    }, { signal: cacheSignal });
+    document.addEventListener('click', (event) => {
+      if (!this.cacheDetailsOpen || !this.cacheUsageBarEl) return;
+      if (!this.cacheUsageBarEl.contains(event.target as Node)) this.setCacheDetailsOpen(false);
+    }, { signal: cacheSignal });
+    document.addEventListener('keydown', (event) => {
+      if (this.cacheDetailsOpen && event.key === 'Escape') {
+        event.stopPropagation();
+        this.setCacheDetailsOpen(false);
+        this.cacheDetailsBtnEl?.focus();
+      }
+    }, { signal: cacheSignal });
     this.renderMainCacheUsage();
     this.memoryDrawerEl = this.panelEl.querySelector('#agent-memory-drawer');
     this.memoryTabWorkLogBtn = this.panelEl.querySelector('#agent-tab-work-log');
@@ -959,8 +994,15 @@ export class AgentPanel {
     return true;
   }
 
+  private setCacheDetailsOpen(open: boolean): void {
+    this.cacheDetailsOpen = open && this.mainCacheUsage !== null;
+    if (this.cacheDetailsEl) this.cacheDetailsEl.hidden = !this.cacheDetailsOpen;
+    this.cacheDetailsBtnEl?.setAttribute('aria-expanded', String(this.cacheDetailsOpen));
+  }
+
   private setMainCacheUsage(usage: AgentCacheUsage | null): void {
     this.mainCacheUsage = usage;
+    if (!usage) this.cacheDetailsOpen = false;
     this.renderMainCacheUsage();
   }
 
@@ -968,19 +1010,32 @@ export class AgentPanel {
     const el = this.cacheUsageEl;
     if (!el) return;
     const usage = this.mainCacheUsage;
-    el.hidden = usage === null;
+    const hidden = usage === null;
+    if (this.cacheUsageBarEl) this.cacheUsageBarEl.hidden = hidden;
+    el.hidden = hidden;
+    if (this.cacheDetailsBtnEl) {
+      this.cacheDetailsBtnEl.hidden = hidden;
+      this.cacheDetailsBtnEl.setAttribute('aria-expanded', String(!hidden && this.cacheDetailsOpen));
+    }
     let label = '';
+    const locale = getLocale();
+    const percent = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 });
+    const tokenFormatter = new Intl.NumberFormat(locale);
+    const formatRatio = (cached: number, input: number): string => {
+      const ratio = cached / input;
+      return ratio > 0 && ratio < 0.001 ? `<${percent.format(0.001)}` : percent.format(ratio);
+    };
     if (!usage) {
       el.removeAttribute('title');
+      if (this.cacheDetailsEl) {
+        this.cacheDetailsEl.hidden = true;
+        this.cacheDetailsEl.replaceChildren();
+      }
     } else if (usage.cachedTokens === null || usage.reportedInputTokens === 0) {
       label = t(usage.cachedTokens === null ? 'agent.cacheUnreported' : 'agent.cacheNoInput');
       el.removeAttribute('title');
     } else {
-      const locale = getLocale();
-      const percent = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 });
-      const tokenFormatter = new Intl.NumberFormat(locale);
-      const ratio = usage.cachedTokens / usage.reportedInputTokens;
-      const rate = ratio > 0 && ratio < 0.001 ? `<${percent.format(0.001)}` : percent.format(ratio);
+      const rate = formatRatio(usage.cachedTokens, usage.reportedInputTokens);
       const total = agentCacheCallCount(usage);
       const reported = total - usage.unreportedCalls;
       label = reported === total ? t('agent.cacheRate', { rate })
@@ -991,6 +1046,80 @@ export class AgentPanel {
       });
     }
     if (el.textContent !== label) el.textContent = label;
+    if (usage && this.cacheDetailsEl) {
+      this.renderCacheDetails(usage, tokenFormatter, formatRatio);
+      this.cacheDetailsEl.hidden = !this.cacheDetailsOpen;
+    }
+  }
+
+  private renderCacheDetails(
+    usage: AgentCacheUsage,
+    tokenFormatter: Intl.NumberFormat,
+    formatRatio: (cached: number, input: number) => string,
+  ): void {
+    const details = this.cacheDetailsEl;
+    if (!details) return;
+    const total = agentCacheCallCount(usage);
+    const reported = total - usage.unreportedCalls;
+    const notReported = t('agent.cacheNotReportedShort');
+
+    const row = (name: string, value: string, emphasize = false): HTMLDivElement => {
+      const line = document.createElement('div');
+      line.className = emphasize ? 'agent-cache-details-row agent-cache-details-row--strong' : 'agent-cache-details-row';
+      const keyEl = document.createElement('span');
+      keyEl.className = 'agent-cache-details-label';
+      keyEl.textContent = name;
+      const valEl = document.createElement('span');
+      valEl.className = 'agent-cache-details-value';
+      valEl.textContent = value;
+      line.append(keyEl, valEl);
+      return line;
+    };
+    const divider = (): HTMLDivElement => {
+      const hr = document.createElement('div');
+      hr.className = 'agent-cache-details-divider';
+      return hr;
+    };
+
+    const fragment = document.createDocumentFragment();
+    if (usage.lastInputTokens !== undefined && usage.lastCachedTokens !== undefined && usage.lastInputTokens > 0) {
+      fragment.append(row(t('agent.cacheLastCall'), formatRatio(usage.lastCachedTokens, usage.lastInputTokens), true));
+    }
+    const cumulativeRate = usage.cachedTokens !== null && usage.reportedInputTokens > 0
+      ? formatRatio(usage.cachedTokens, usage.reportedInputTokens)
+      : notReported;
+    fragment.append(row(t('agent.cacheTaskTotal'), cumulativeRate, true), divider());
+
+    const inputText = usage.cachedTokens !== null ? tokenFormatter.format(usage.reportedInputTokens) : notReported;
+    const readText = usage.cachedTokens !== null ? tokenFormatter.format(usage.cachedTokens) : notReported;
+    const writeReported = usage.cacheWriteReportedCalls ?? 0;
+    let writeText = notReported;
+    if (usage.cacheWriteTokens !== undefined && usage.cacheWriteTokens !== null && writeReported > 0) {
+      const formattedWrite = tokenFormatter.format(usage.cacheWriteTokens);
+      writeText = writeReported < total
+        ? t('agent.cachePartialCount', { value: formattedWrite, reported: writeReported, total })
+        : formattedWrite;
+    }
+
+    fragment.append(
+      row(t('agent.cacheInputTokens'), inputText),
+      row(t('agent.cacheReadTokens'), readText),
+      row(t('agent.cacheWriteTokens'), writeText),
+    );
+    // Only derive uncached input when every reported call provided both read and write counts.
+    if (usage.cachedTokens !== null && usage.cacheWriteTokens !== undefined && usage.cacheWriteTokens !== null &&
+      writeReported === reported && reported > 0 &&
+      usage.cachedTokens + usage.cacheWriteTokens <= usage.reportedInputTokens) {
+      const uncached = usage.reportedInputTokens - usage.cachedTokens - usage.cacheWriteTokens;
+      fragment.append(row(t('agent.cacheUncachedTokens'), tokenFormatter.format(uncached)));
+    }
+
+    fragment.append(
+      divider(),
+      row(t('agent.cacheMainCalls'), t('agent.cacheCallsUnit', { count: total })),
+      row(t('agent.cacheReportedCalls'), `${reported}/${total}`),
+    );
+    details.replaceChildren(fragment);
   }
 
   private updateInputState(): void {
@@ -2384,7 +2513,13 @@ export class AgentPanel {
     this.inputEl = null;
     this.isInputComposing = false;
     this.sendBtn = null;
+    this.cacheDetailsEvents?.abort();
+    this.cacheDetailsEvents = null;
+    this.cacheUsageBarEl = null;
     this.cacheUsageEl = null;
+    this.cacheDetailsBtnEl = null;
+    this.cacheDetailsEl = null;
+    this.cacheDetailsOpen = false;
     this.mainCacheUsage = null;
     this.memoryDrawerEl = null;
     this.memoryTabWorkLogBtn = null;

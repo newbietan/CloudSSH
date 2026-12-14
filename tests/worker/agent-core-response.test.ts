@@ -59,11 +59,47 @@ describe('AgentCore Responses delivery and context', () => {
     const leading = requests[0].input[0];
     expect(leading).toMatchObject({ role: 'developer', content: expect.stringContaining('untrusted data') });
     expect(leading.content).not.toContain('terminal unchanged');
-    expect(requests[0].input[1]).toEqual({ role: 'user', content: '检查内存' });
+    expect(requests[0].input.at(-1)).toEqual({ role: 'user', content: '检查内存' });
+    const envIdx = requests[0].input.findIndex((item: any) => item.content?.includes?.('[UNTRUSTED OBSERVATION: environment]'));
+    const memIdx = requests[0].input.findIndex((item: any) => item.content?.includes?.('[UNTRUSTED OBSERVATION: server memory]'));
+    const termIdx = requests[0].input.findIndex((item: any) => item.content?.includes?.('[UNTRUSTED OBSERVATION: terminal]'));
+    const timeIdx = requests[0].input.findIndex((item: any) => item.content?.includes?.('[UNTRUSTED OBSERVATION: task time]'));
+    const userIdx = requests[0].input.length - 1;
+    expect(envIdx).toBeGreaterThan(0);
+    expect(memIdx).toBeGreaterThan(envIdx);
+    expect(termIdx).toBeGreaterThan(memIdx);
+    expect(timeIdx).toBeGreaterThan(termIdx);
+    expect(userIdx).toBeGreaterThan(timeIdx);
+    expect(requests[0].input[memIdx].content).not.toContain('当前时间:');
     expect(requests.every(body => !Object.hasOwn(body, 'instructions') &&
       body.input.filter((item: { role?: string }) => item.role === 'developer').length === 1)).toBe(true);
     expect(requests[1].tools).toEqual(requests[0].tools);
     expect(requests[1].prompt_cache_key).toBe(requests[0].prompt_cache_key);
+  });
+
+  it('produces a byte-identical leading prefix across separate sessions on the same server before volatile context', async () => {
+    const fixedMemory = {
+      revision: 2, workLogs: [], knowledge: [{
+        id: 1, user_id: 1, server_id: 1, category: 'config' as const, key: 'nginx_conf',
+        value: '/etc/nginx/nginx.conf', created_at: 1, updated_at: 1,
+      }],
+    };
+    const memory = { fetchUnifiedMemory: async () => fixedMemory, enqueueMemory: async () => {} };
+    const first = setup({ memory });
+    const second = setup({ memory });
+    const bodies: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(init?.body as string);
+      bodies.push(body);
+      return reply(`resp_${bodies.length}`, 'OK', [], body);
+    });
+    await first.agent.handleAgentStart('1', '第一个问题');
+    await second.agent.handleAgentStart('1', '完全不同的第二个问题');
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0].input.slice(0, 3)).toEqual(bodies[1].input.slice(0, 3));
+    expect(bodies[0].input[0].role).toBe('developer');
+    expect(bodies[0].input[1].content).toContain('[UNTRUSTED OBSERVATION: environment]');
+    expect(bodies[0].input[2].content).toContain('[UNTRUSTED OBSERVATION: server memory]');
   });
 
   it('remembers omitted optional parameters across turns in the same conversation and resets them on new chat', async () => {
@@ -130,8 +166,10 @@ describe('AgentCore Responses delivery and context', () => {
     await agent.handleAgentStart('1', 'Inspect several items', 'en-US', 'UTC', undefined, 'cache-task');
     const updates = frames.filter(frame => frame.subType === 'cache_usage');
     const first = { hitCalls: 1, missCalls: 0, unreportedCalls: 0,
-      reportedInputTokens: 100, cachedTokens: 50 };
-    const last = { ...first, missCalls: 1, reportedInputTokens: 300, unreportedCalls: 2 };
+      reportedInputTokens: 100, cachedTokens: 50, cacheWriteTokens: null, cacheWriteReportedCalls: 0,
+      lastInputTokens: 100, lastCachedTokens: 50, lastCacheWriteTokens: null };
+    const last = { ...first, missCalls: 1, reportedInputTokens: 300, unreportedCalls: 2,
+      lastInputTokens: 200, lastCachedTokens: 0, lastCacheWriteTokens: null };
     expect(updates).toHaveLength(4);
     expect(updates.every(frame => frame.requestId === 'cache-task' && frame.runId === 1)).toBe(true);
     expect(updates.map(frame => frame.mainCache)).toEqual([
@@ -169,6 +207,62 @@ describe('AgentCore Responses delivery and context', () => {
     expect(exec).toHaveBeenCalledTimes(2); // one environment probe and one actual command
     expect(JSON.stringify(frames)).not.toMatch(/OPAQUE_STATE|PRIVATE_REASONING/);
     expect((agent as any).context.formatItemsForCompaction()).not.toMatch(/OPAQUE_STATE|PRIVATE_REASONING/);
+  });
+
+  it('tracks cache_write_tokens and latest-call metrics when reported by provider', async () => {
+    const { agent, frames } = setup();
+    let step = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      const idx = step++;
+      const fixture = idx === 1 ? responseObject('done') : responseObject('step_0', '', [functionCall('call_0')]);
+      const usage = idx === 0
+        ? { input_tokens: 2000, output_tokens: 50, total_tokens: 2050, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 1800 } }
+        : { input_tokens: 2400, output_tokens: 40, total_tokens: 2440, input_tokens_details: { cached_tokens: 1800, cache_write_tokens: 400 } };
+      return sse([{ type: 'response.completed', response: { ...fixture, usage } }]);
+    });
+    await agent.handleAgentStart('1', 'Check cache writes', 'en-US', 'UTC', undefined, 'write-task');
+    expect(frames.at(-1)).toMatchObject({
+      subType: 'run_end', outcome: 'completed', usage: {
+        mainCache: {
+          hitCalls: 1, missCalls: 1, unreportedCalls: 0,
+          reportedInputTokens: 4400, cachedTokens: 1800,
+          cacheWriteTokens: 2200, cacheWriteReportedCalls: 2,
+          lastInputTokens: 2400, lastCachedTokens: 1800, lastCacheWriteTokens: 400,
+          tokenHitRate: 1800 / 4400,
+        },
+      },
+    });
+  });
+
+  it('keeps checkpoint capability omissions isolated from subsequent main calls', async () => {
+    const { agent } = setup({ aiConfig: { ...aiConfig, context_window: 64_000, budget_source: 'provider' as const } });
+    seedOlderHistory(agent);
+    const requests: any[] = [];
+    let checkpointCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(init?.body as string);
+      requests.push(body);
+      if (!body.stream) {
+        checkpointCalls++;
+        if (checkpointCalls === 1) {
+          return Response.json({ error: { code: 'unsupported_parameter', param: 'include', message: 'include is not supported' } }, { status: 400 });
+        }
+        return Response.json(responseObject('resp_cp', 'Compact summary.'));
+      }
+      const first = requests.filter(r => r.stream).length === 1;
+      const fixture = first ? responseObject('resp_1', '', [functionCall()], body)
+        : responseObject('resp_2', 'All done', [], body);
+      const usage = { ...fixture.usage, input_tokens: first ? 55_000 : 200 };
+      return sse([{ type: 'response.completed', response: { ...fixture, usage } }]);
+    });
+    await agent.handleAgentStart('1', 'Run compaction isolation test');
+    const cpRequests = requests.filter(r => !r.stream);
+    const mainRequests = requests.filter(r => r.stream);
+    expect(cpRequests).toHaveLength(2);
+    expect(cpRequests[0]).toHaveProperty('include');
+    expect(cpRequests[1]).not.toHaveProperty('include');
+    expect(mainRequests).toHaveLength(2);
+    expect(mainRequests[1]).toHaveProperty('include');
   });
 
   it('applies model budgets and requires a fresh chat when they change', async () => {
