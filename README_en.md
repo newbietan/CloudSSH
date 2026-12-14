@@ -117,6 +117,7 @@
 - **SFTP Graphical File Manager & Online Editor**: Runs concurrently over SFTP v3 with breadcrumb path navigation, bidirectional sorting (directories pinned first), single / `Cmd` / `Shift` / select-all multi-select, batch downloads and recursive deletion, on-demand symlink resolution, new blank file creation, mixed drag-and-drop of files and folders (preserving hierarchy and empty folders), and upload resume. Includes a CodeMirror editor (≤2MB text, UTF-8 saveable / GB18030 read-only, BOM/EOL preservation, remote-change conflict check, and wrap toggle).
 - **Native `trzsz` Transfers**: Built-in `trz` / `tsz` command support and drag-and-drop uploads, compatible with `tmux`.
 - **Touch & Mobile Refinements**: On-screen keyboard and safe-area layout, shortcut modifier bar, dedicated touch selection handles with edge scrolling, per-device 12–18px / Auto font sizing, manual paste dialog (up to 65,536 chars), confirmation before interrupting active transfers, and foreground WebSocket heartbeat recovery; see [mobile interaction notes](docs/mobile-ux.md).
+- **Install CloudSSH as a web app (PWA)** using Safari’s **Share → Add to Home Screen** on iPhone and iPad or **Install CloudSSH** in Chrome on Android. Sign in with your existing web account. Remote sessions require a connection. Upgrading removes native preview device grants and retains cloud profiles. Read the [installation and migration notes](docs/mobile-demo.md#english) before upgrading.
 
 ### UI, Themes & Localization
 

@@ -8,7 +8,7 @@ import { readApiJson } from './api-errors';
 import { CredentialManager } from './credential-manager';
 import { notifyServerRemoved, serverOwnerKey } from './server-removal';
 import { agentSessionDraftKey } from './agent/session-draft';
-import type { AppConfig } from './app-bootstrap';
+import { type AppConfig, isInitialUser } from './app-bootstrap';
 import { copyTextToClipboard } from './clipboard';
 import { isValidTunnelHostname, maskIPAddress } from './host-display';
 import { getLocale, onLocaleChange, t } from './i18n';
@@ -198,6 +198,9 @@ export class ServerList {
     rdp: { generation: 0, loaded: false, failed: false, pending: false },
   };
   private listAccessDenied = false;
+  private nextResumeCheck = 0;
+  private checkingOwner = false;
+  private retryOwnerCheck = false;
   private onLogout: () => void;
   private onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void;
   private editingServerId: number | null = null;
@@ -266,7 +269,9 @@ export class ServerList {
     this.servers = [];
     this.rdpProfiles = [];
     this.credentials = [];
-    document.getElementById('server-grid')?.replaceChildren();
+    const grid = document.getElementById('server-grid');
+    grid?.classList.remove('invisible');
+    grid?.replaceChildren();
     document.getElementById('server-list-notice')?.classList.add('hidden');
     this.credentialManager.dispose();
     this.shareManager.dispose();
@@ -343,6 +348,13 @@ export class ServerList {
 
   private bindEvents(): void {
     const events = { signal: this.modalEvents.signal };
+    if (window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(display-mode: standalone)').matches ||
+        (navigator as Navigator & { standalone?: boolean }).standalone === true) {
+      document.addEventListener('visibilitychange', () => void this.refreshOnResume(), events);
+      window.addEventListener('pageshow', (event) => {
+        if (event.persisted) void this.refreshOnResume();
+      }, events);
+    }
     this.resetKeyPicker = bindPrivateKeyFile(document.getElementById('server-key-picker')!,
       document.querySelector<HTMLTextAreaElement>('#server-private-key')!, 'server-private-key-file', this.modalEvents.signal);
     // 退出登录
@@ -417,6 +429,7 @@ export class ServerList {
 
     document.getElementById('server-list-retry')?.addEventListener('click', () => {
       if (this.listAccessDenied) { location.reload(); return; }
+      if (this.retryOwnerCheck) { void this.refreshOnResume(true); return; }
       for (const kind of ['ssh', 'rdp'] as const) {
         if (this.listState[kind].failed && !this.listState[kind].pending) void this.fetchList(kind);
       }
@@ -521,17 +534,76 @@ export class ServerList {
 
   // ==================== 数据获取 ====================
 
-  private async fetchServers(): Promise<void> {
-    await Promise.all([this.fetchList('ssh'), this.fetchRdpProfiles()]);
+  private async checkOwner(): Promise<'same' | 'changed' | 'unavailable'> {
+    try {
+      const response = await fetch('/api/auth/me', {
+        cache: 'no-store', redirect: 'error',
+        signal: AbortSignal.any([this.modalEvents.signal, AbortSignal.timeout(5000)]),
+      });
+      if (response.status === 401 || response.status === 403) return 'changed';
+      if (!response.ok) return 'unavailable';
+      const owner: unknown = await response.json();
+      if (!isInitialUser(owner)) return 'unavailable';
+      return owner.id === this.user.id && serverOwnerKey(owner) === serverOwnerKey(this.user) ? 'same' : 'changed';
+    } catch { return 'unavailable'; }
+  }
+
+  private async refreshOnResume(retry = false): Promise<void> {
+    const now = Date.now();
+    const { ssh, rdp } = this.listState;
+    if (this.checkingOwner || (!retry && now < this.nextResumeCheck) || ssh.pending || rdp.pending) return;
+    const edit = this.modalGeneration;
+    const onList = () => !this.disposed && !this.listAccessDenied && document.visibilityState === 'visible' &&
+      edit === this.modalGeneration && !this.sshSaving && !this.rdpSaving &&
+      !!document.querySelector('#app:not([hidden]) #user-space-section:not(.hidden)') &&
+      !document.querySelector('dialog[open], .responsive-modal:not(.hidden), #server-grid .removing, #server-grid button:disabled');
+    if (!onList()) return;
+
+    // BFCache restores may fire both events. Revalidate the page owner before reading either list.
+    this.nextResumeCheck = now + 10_000;
+    const sshGeneration = ssh.generation;
+    const rdpGeneration = rdp.generation;
+    const grid = document.getElementById('server-grid');
+    grid?.classList.add('invisible');
+    this.checkingOwner = true;
+    const owner = await this.checkOwner();
+    this.checkingOwner = false;
+    if (this.disposed) return;
+    grid?.classList.remove('invisible');
+    if (!onList() || ssh.generation !== sshGeneration || rdp.generation !== rdpGeneration) return;
+    this.retryOwnerCheck = owner === 'unavailable';
+    if (owner !== 'same') {
+      // Temporary network errors hide unverified cards, but allow a retry without losing open SSH tabs.
+      this.clearLists(owner === 'changed');
+      this.renderServerGrid();
+      return;
+    }
+    await this.fetchServers(onList);
+  }
+
+  private clearLists(accessDenied: boolean): void {
+    this.listAccessDenied = accessDenied;
+    if (accessDenied) this.hideModal();
+    this.servers = [];
+    this.rdpProfiles = [];
+    for (const kind of ['ssh', 'rdp'] as const) {
+      this.listState[kind].loaded = false;
+      this.listState[kind].failed = kind === 'ssh' || !!this.rdp;
+    }
+  }
+
+  private async fetchServers(onList?: () => boolean): Promise<void> {
+    await Promise.all([this.fetchList('ssh', onList), this.fetchList('rdp', onList)]);
   }
 
   fetchRdpProfiles(): Promise<void> { return this.fetchList('rdp'); }
 
-  private async fetchList(kind: 'ssh' | 'rdp'): Promise<void> {
+  private async fetchList(kind: 'ssh' | 'rdp', onList?: () => boolean): Promise<void> {
     if (this.disposed || this.listAccessDenied || (kind === 'rdp' && !this.rdp)) return;
+    if (this.retryOwnerCheck) return this.refreshOnResume(true);
     const state = this.listState[kind];
     const generation = ++state.generation;
-    const current = () => !this.disposed && !this.listAccessDenied && generation === state.generation;
+    const current = () => !this.disposed && !this.listAccessDenied && generation === state.generation && (!onList || onList());
     state.pending = true;
     if (state.failed) this.renderListNotice();
     try {
@@ -541,6 +613,10 @@ export class ServerList {
         if (!res.ok) throw res;
         const rows = await res.json() as ServerConfig[];
         if (!current()) return;
+        if (onList && rows.some(row => row.user_id !== this.user.id)) {
+          this.clearLists(true);
+          return;
+        }
         this.servers = rows.map(server => ({ ...server, tags: Array.isArray(server.tags) ? server.tags : [] }));
       } else {
         const rows = await this.rdp!.list(signal);
@@ -554,15 +630,12 @@ export class ServerList {
       state.failed = true;
       // Never keep the previous account's cards on an explicit authentication/permission failure.
       if (error instanceof Response && (error.status === 401 || error.status === 403)) {
-        this.listAccessDenied = true;
-        this.hideModal();
-        this.servers = [];
-        this.rdpProfiles = [];
+        this.clearLists(true);
       }
     } finally {
       if (!this.disposed && generation === state.generation) {
         state.pending = false;
-        this.renderServerGrid();
+        if (!onList || onList() || this.listAccessDenied) this.renderServerGrid();
       }
     }
   }

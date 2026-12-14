@@ -387,8 +387,8 @@ describe('UserDBDO SSH Credential Library', () => {
     expect((shareConfig as unknown as Record<string, unknown>).credential_id).toBeUndefined();
   });
 
-  it('supports native mobile SSH availability and invalidates revision on password rotation', async () => {
-    const { database, req } = await createFixture();
+  it('keeps shared passwords out of the web directory and uses the rotated password on reconnect', async () => {
+    const { req } = await createFixture();
 
     const credRes = await req('/internal/credentials', 'POST', {
       user_id: 7,
@@ -400,7 +400,7 @@ describe('UserDBDO SSH Credential Library', () => {
 
     const srvRes = await req('/internal/servers', 'POST', {
       user_id: 7,
-      name: 'mobile-node',
+      name: 'shared-node',
       host: '203.0.113.10',
       port: 22,
       username: 'root',
@@ -409,16 +409,21 @@ describe('UserDBDO SSH Credential Library', () => {
     });
     const srv = (await srvRes.json()) as { id: number };
 
-    database.exec(`
-      INSERT INTO known_hosts(user_id, host, port, fingerprint)
-      VALUES (7, '203.0.113.10', 22, 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
-    `);
-
-    const list1Res = await req('/internal/mobile/servers', 'POST', { userId: 7 });
-    expect(list1Res.status).toBe(200);
-    const list1 = (await list1Res.json()) as { servers: Array<{ id: number; status: string; revision: string }> };
-    expect(list1.servers[0]).toMatchObject({ id: srv.id, status: 'ready' });
-    const rev1 = list1.servers[0].revision;
+    const connect = async () => {
+      const list = await req('/internal/servers?user_id=7');
+      expect(list.status).toBe(200);
+      const rows = (await list.json()) as Array<Record<string, unknown>>;
+      expect(rows).toMatchObject([{ id: srv.id, credential_id: cred.id, credential_name: 'shared-pwd' }]);
+      expect(rows[0]).not.toHaveProperty('credential');
+      expect(rows[0]).not.toHaveProperty('password');
+      const ticket = await req(`/internal/servers/${srv.id}/connect`, 'POST', { user_id: 7 });
+      expect(ticket.status).toBe(200);
+      const { token } = (await ticket.json()) as { token: string };
+      const session = await req('/internal/connect-token/consume', 'POST', { token });
+      expect(session.status).toBe(200);
+      return (await session.json()) as SSHConnectionConfig;
+    };
+    expect((await connect()).password).toBe('initial-password');
 
     // Rotate password in credential library
     const rotRes = await req(`/internal/credentials/${cred.id}`, 'PUT', {
@@ -427,10 +432,7 @@ describe('UserDBDO SSH Credential Library', () => {
     });
     expect(rotRes.status).toBe(200);
 
-    const list2Res = await req('/internal/mobile/servers', 'POST', { userId: 7 });
-    const list2 = (await list2Res.json()) as { servers: Array<{ id: number; status: string; revision: string }> };
-    expect(list2.servers[0].status).toBe('ready');
-    expect(list2.servers[0].revision).not.toBe(rev1);
+    expect((await connect()).password).toBe('rotated-password');
   });
 
   it('cleans up credentials table when retiring standalone administrator shard', async () => {

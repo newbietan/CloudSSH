@@ -40,9 +40,6 @@ import { deserializeServerRow, parseStoredServerTags, serializeServerTags } from
 import { isValidTunnelHostname } from './tunnel-stream';
 import { extractPrivateKeyAndCertificate } from '../ssh/user-cert';
 import { sanitizeTeamName } from './cf-ssh-ca';
-import { type MobileGrant, mobileError, mobileJSON } from './mobile-authority';
-import { mobileSSHAvailability, mobileSSHRevision, mobileSSHSnapshot, type MobileSSHRow, sealMobileSSH } from './mobile-direct-ssh';
-import { mobileHash } from './mobile-auth-proof';
 
 const AUTH_METHODS = new Set(['password', 'publickey', 'none']);
 const MAX_JUMP_HOSTS = 3;
@@ -647,22 +644,6 @@ export class UserDBDO {
         return await this.handleSessionDelete(request);
       }
 
-      if (path === '/internal/mobile/me' && request.method === 'POST') {
-        const { userId } = await request.json<{ userId: number }>();
-        const user = Number.isSafeInteger(userId) && userId > 0
-          ? this.one<{ username: string }>('SELECT username FROM users WHERE id=?', userId) : null;
-        return user ? mobileJSON({ username: user.username.slice(0, 160) }) : mobileError('unauthorized', 401);
-      }
-      if (path === '/internal/mobile/servers' && request.method === 'POST') {
-        return await this.handleMobileServers(request);
-      }
-      if (path === '/internal/mobile/edit-server' && request.method === 'POST') {
-        return await this.handleMobileServerEdit(request);
-      }
-      if (path === '/internal/mobile/record-server' && request.method === 'POST') {
-        return await this.handleMobileServerConnected(request);
-      }
-
       // --- 服务器 CRUD ---
       if (path === '/internal/servers' && request.method === 'GET') {
         const userIdStr = url.searchParams.get('user_id');
@@ -1203,16 +1184,6 @@ export class UserDBDO {
 
   // ==================== 服务器 CRUD ====================
 
-  private readonly mobileSSHSelect = `SELECT s.id, s.user_id, s.name, s.host, s.port, s.username,
-      CASE WHEN s.credential_id IS NOT NULL THEN COALESCE(c.kind, s.auth_method) ELSE s.auth_method END AS auth_method,
-      CASE WHEN s.credential_id IS NOT NULL THEN COALESCE(c.credential, '') ELSE s.credential END AS credential,
-      s.credential_id, c.updated_version AS credential_version,
-      s.transport_type, s.jump_server_id, s.cf_ssh_ca_team, s.tags, s.os, k.fingerprint, s.last_connected_at
-      FROM servers s
-      LEFT JOIN credentials c ON c.id=s.credential_id AND c.user_id=s.user_id
-      LEFT JOIN known_hosts k ON k.user_id=s.user_id AND k.host=s.host AND k.port=s.port
-      WHERE s.user_id=?`;
-
   private readonly serverSelect = `SELECT s.id, s.user_id, s.name, s.host, s.port, s.username, s.auth_method,
       s.credential_id, c.name AS credential_name,
       s.region, s.inferred_hint, s.tags, s.os, s.jump_server_id,
@@ -1220,100 +1191,6 @@ export class UserDBDO {
       (s.cf_access_client_secret IS NOT NULL AND s.cf_access_client_secret != '') AS has_cf_access_client_secret,
       s.cf_ssh_ca_team, s.last_connected_at, s.created_at, s.updated_at
       FROM servers s LEFT JOIN credentials c ON c.id = s.credential_id AND c.user_id = s.user_id`;
-
-  private async handleMobileServers(request: Request): Promise<Response> {
-    const body = await request.json<{
-      userId: number; after?: number; afterTime?: number; order?: 'name' | 'recent' | null;
-      query?: string | null; origin?: string; grant?: MobileGrant;
-    }>();
-    const { userId } = body;
-    if (!Number.isSafeInteger(userId) || userId < 1) return mobileError('unauthorized', 401);
-    const select = this.mobileSSHSelect;
-    if (!body.grant) {
-      const after = body.after ?? null;
-      const search = body.query
-        ? `AND (instr(lower(s.name), lower(?)) > 0 OR instr(lower(s.host), lower(?)) > 0 OR EXISTS (
-             SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags) THEN s.tags ELSE '[]' END) AS tag
-             WHERE tag.type = 'text' AND instr(lower(tag.value), lower(?)) > 0))`
-        : '';
-      const filters = body.query ? [body.query, body.query, body.query] : [];
-      type DirectoryRow = MobileSSHRow & { last_connected_at: number | null };
-      let rows: DirectoryRow[];
-      if (body.order === 'name') {
-        const anchor = after === null ? null : this.one<{ name: string }>('SELECT name FROM servers WHERE user_id=? AND id=?', userId, after);
-        if (after !== null && !anchor) return mobileError('server_changed', 409);
-        rows = this.query<DirectoryRow>(`${select} ${search}
-          AND (? IS NULL OR (s.name COLLATE NOCASE, s.id) > (?, ?)) ORDER BY s.name COLLATE NOCASE, s.id LIMIT 41`,
-        userId, ...filters, after, anchor?.name ?? null, after);
-      } else if (body.order === 'recent') {
-        rows = this.query<DirectoryRow>(`${select} ${search}
-          AND (? IS NULL OR (COALESCE(s.last_connected_at, 0), s.id) < (?, ?))
-          ORDER BY COALESCE(s.last_connected_at, 0) DESC, s.id DESC LIMIT 41`,
-        userId, ...filters, after, body.afterTime ?? null, after);
-      } else {
-        rows = this.query<DirectoryRow>(`${select} ${search} AND (? IS NULL OR s.id < ?) ORDER BY s.id DESC LIMIT 41`,
-          userId, ...filters, after, after);
-      }
-      const servers = await Promise.all(rows.slice(0, 40).map(async (row) => ({
-        id: row.id, name: row.name, host: row.host, port: row.port, authMethod: row.auth_method,
-        tags: parseStoredServerTags(row.tags), os: row.os, lastConnectedAtMS: row.last_connected_at,
-        status: mobileSSHAvailability(row), revision: await mobileSSHRevision(row),
-        editRevision: await mobileHash(JSON.stringify([row.name, row.tags])),
-      })));
-      const last = rows.length > 40 ? servers.at(-1) : undefined;
-      if (body.order === 'recent') {
-        return mobileJSON({ servers, nextCursor: null, nextRecentCursor: last ? `${last.lastConnectedAtMS ?? 0}.${last.id}` : null });
-      }
-      return mobileJSON({ servers, nextCursor: last?.id ?? null });
-    }
-    const { grant, origin } = body;
-    if (!origin || grant.userId !== userId || grant.expiresAtMS <= Date.now()) {
-      return mobileError('unauthorized', 401);
-    }
-    const load = () => this.one<MobileSSHRow>(`${select} AND s.id=?`, userId, grant.serverId);
-    const row = load();
-    if (!row) return mobileError('not_found', 404);
-    const status = mobileSSHAvailability(row);
-    if (status !== 'ready') return mobileError(status, 409);
-    const snapshot = mobileSSHSnapshot(row);
-    if (await mobileSSHRevision(row) !== grant.revision) return mobileError('server_changed', 409);
-    const secret = row.auth_method === 'password' ? await this.decryptCredential(row.credential, userId) : null;
-    const result = await sealMobileSSH(origin, grant, row, secret);
-    const latest = load();
-    if (!latest || mobileSSHSnapshot(latest) !== snapshot || grant.expiresAtMS <= Date.now()) {
-      return mobileError('server_changed', 409);
-    }
-    return mobileJSON(result);
-  }
-
-  private async handleMobileServerConnected(request: Request): Promise<Response> {
-    const { userId, serverId, revision } = await request.json<{ userId: number; serverId: number; revision: string }>();
-    const load = () => this.one<MobileSSHRow>(`${this.mobileSSHSelect} AND s.id=?`, userId, serverId);
-    const row = load();
-    if (!row || mobileSSHAvailability(row) !== 'ready' || await mobileSSHRevision(row) !== revision) {
-      return mobileError('server_changed', 409);
-    }
-    const latest = load();
-    if (!latest || mobileSSHSnapshot(latest) !== mobileSSHSnapshot(row)) return mobileError('server_changed', 409);
-    const updated = this.one<{ time: number }>(`UPDATE servers SET last_connected_at = MAX(COALESCE(last_connected_at, 0), ?)
-      WHERE user_id=? AND id=? RETURNING last_connected_at AS time`, Date.now(), userId, serverId);
-    return updated ? mobileJSON({ lastConnectedAtMS: updated.time }) : mobileError('server_changed', 409);
-  }
-
-  private async handleMobileServerEdit(request: Request): Promise<Response> {
-    const { userId, serverId, editRevision, name, tags } = await request.json<{
-      userId: number; serverId: number; editRevision: string; name: string; tags: string[];
-    }>();
-    const current = this.one<{ name: string; tags: string }>('SELECT name, tags FROM servers WHERE id=? AND user_id=?', serverId, userId);
-    if (!current) return mobileError('not_found', 404);
-    if (await mobileHash(JSON.stringify([current.name, current.tags])) !== editRevision) return mobileError('server_changed', 409);
-    // This endpoint changes only two display fields; an interleaved write to either field
-    // or deletion cannot be overwritten by stale mobile state. Changes to secrets are untouched.
-    const updated = this.one(`UPDATE servers SET name=?, tags=?, updated_at=datetime('now')
-      WHERE id=? AND user_id=? AND name=? AND tags IS ? RETURNING id`,
-      name, serializeServerTags(tags), serverId, userId, current.name, current.tags);
-    return updated ? mobileJSON({}) : mobileError('server_changed', 409);
-  }
 
   private handleGetServers(userId: number): Response {
     const rows = this.query<ServerRow>(

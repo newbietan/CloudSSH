@@ -6149,3 +6149,39 @@ html[data-rdp-entry] #app-loading { display: none; }
 }
 
 
+
+.pwa-install-auth:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  margin: 16px auto 0;
+  padding: 0 14px;
+  border-radius: var(--control-radius);
+  color: var(--accent);
+  background: var(--accent-bg);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pwa-install-auth .material-symbols-outlined { font-size: 18px; }
+.pwa-guide { --app-modal-width: 24rem; }
+.pwa-guide img { border-radius: 10px; }
+.pwa-guide .app-modal__close { width: 44px; height: 44px; }
+.pwa-guide ol {
+  display: grid;
+  gap: 14px;
+  padding: 20px 0 20px 1.5rem;
+  list-style: decimal;
+  line-height: 1.6;
+}
+.pwa-guide li { padding-inline-start: 4px; }
+.pwa-guide li::marker { color: var(--accent); font-weight: 700; }
+.pwa-guide p {
+  padding-top: 12px;
+  border-top: 1px solid var(--app-modal-bar-edge);
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  line-height: 1.6;
+}
