@@ -63,17 +63,20 @@ export function initPwa(): void {
   }
   if ('serviceWorker' in navigator) void registerOfflinePage();
 
-  const buttons = document.querySelectorAll<HTMLButtonElement>('[data-pwa-install]');
-  const standalone = window.matchMedia('(display-mode: standalone)');
   const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const isAndroid = /Android/i.test(navigator.userAgent);
+  // Desktop browsers keep their own address-bar install entry; the in-app control is mobile-only.
+  if (!apple && !isAndroid) return;
+
+  const buttons = document.querySelectorAll<HTMLButtonElement>('[data-pwa-install]');
+  const standalone = window.matchMedia('(display-mode: standalone)');
   let installed = (navigator as Navigator & { standalone?: boolean }).standalone === true;
   let pending: InstallEvent | null = null;
   let prompting = false;
   function render(): void {
     for (const button of buttons) {
-      button.hidden = installed || standalone.matches || !(apple || isAndroid || pending);
+      button.hidden = installed || standalone.matches;
       button.disabled = prompting;
     }
   }
@@ -101,7 +104,7 @@ export function initPwa(): void {
         await requestInstall();
         if ((await current.userChoice).outcome === 'accepted') installed = true;
       } catch {
-        if (!installed && (apple || isAndroid)) showInstallGuide(apple);
+        if (!installed) showInstallGuide(apple);
       } finally {
         prompting = false;
         render();

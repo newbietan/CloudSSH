@@ -47,6 +47,26 @@ test('standalone windows and share recipients do not get install controls', asyn
   await expect(page.locator('[data-pwa-install]:not([hidden])')).toHaveCount(0);
 });
 
+test.describe('desktop browsers', () => {
+  test.use({
+    viewport: { width: 1280, height: 800 }, hasTouch: false,
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36',
+  });
+  test('never show the in-app install control and leave the native prompt to the browser', async ({ page }) => {
+    await page.goto('/?lang=en-US');
+    await expect(page.locator('#auth-section')).toBeVisible();
+    const prevented = await page.evaluate(() => {
+      const event = Object.assign(new Event('beforeinstallprompt', { cancelable: true }), {
+        prompt: async () => {}, userChoice: Promise.resolve({ outcome: 'dismissed' }),
+      });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+    expect(prevented).toBe(false);
+    await expect(page.locator('[data-pwa-install]:not([hidden])')).toHaveCount(0);
+  });
+});
+
 test.describe('Android installation', () => {
   test.use({ userAgent: android });
   test('user action consumes each prompt once, falls back to manual steps and hides after install', async ({ page }) => {

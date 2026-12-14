@@ -143,7 +143,7 @@ frontend/
 │   ├── auth-challenge-dialog.ts # RFC 4256 multi-round authentication prompt UI
 │   ├── mobile-terminal.ts # Mobile viewport, shortcut toolbar, clipboard and landscape controller
 │   ├── mobile-shortcuts-manager.ts # 移动端快捷键管理器与可视化配置弹窗（云端同步 + 本地镜像双写）
-│   ├── pwa.ts # 主页安装入口、系统安装事件与三语引导，已安装窗口隐藏入口
+│   ├── pwa.ts # 主页安装入口（仅 iOS/iPadOS/Android 显示，桌面交给浏览器地址栏）、系统安装事件与三语引导，已安装窗口隐藏入口
 │   ├── mobile-input.ts    # Pure iOS IME diff and one-shot modifier helpers
 │   ├── known-hosts.ts     # 已验证主机指纹/密钥类型校验、本地/云端条件写入
 │   ├── device-identity.ts # 分享会话秒级恢复设备非可导出 ECDSA P-256 身份密钥生成与持久化校验
