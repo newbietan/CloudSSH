@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { normalizeAIBaseUrl } from '../../../src/ai-endpoint';
 import { APP_VERSION } from '../../../src/version';
+import { getAIRequestHeaders } from '../../../src/worker/agent/ai-request-headers';
 import { ResponsesClient } from '../../../src/worker/agent/responses-client';
 import { AGENT_TOOLS, parseToolArguments } from '../../../src/worker/agent/tools';
 import { aiConfig, functionCall, responseObject, sse } from './responses-fixtures';
@@ -11,6 +12,14 @@ const request = { input: [{ role: 'user' as const, content: 'Inspect' }], instru
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('Responses protocol and execution boundary', () => {
+  it('returns fresh default AI request headers with the current app version', () => {
+    const first = getAIRequestHeaders();
+    const second = getAIRequestHeaders();
+    expect(first).toEqual({ 'User-Agent': `CloudSSH/${APP_VERSION}` });
+    expect(second).toEqual(first);
+    expect(second).not.toBe(first);
+  });
+
   it.each(['checkpoint', 'memory'] as const)('identifies CloudSSH on %s requests', async purpose => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(responseObject('ok')));
     await new ResponsesClient(aiConfig).create(

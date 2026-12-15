@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **AI 模型列表与 Responses 请求补充默认 User-Agent**。为 `GET /models` 与全部 `POST /responses`（含主对话、上下文摘要、后台记忆与重试）统一发送 `User-Agent: CloudSSH/<版本号>`，兼容在鉴权前校验客户端标识的前置网关（如 CloudFront + CLIProxyAPI），避免因缺少 UA 触发 HTTP 403 并被误报为密钥无效；同时保留服务商预设覆盖能力，并将 `x-opencode-session` 维持在 OpenCode Go 预设范围内（[#243](https://github.com/newbietan/CloudSSH/pull/243)）。
 - **移动端前台恢复并发列表刷新竞态**。修复后台快速多次切回前台且服务器列表正在拉取时，第二次恢复复核被跳过的问题，改为排队在当前请求结束后补查，保持账号与列表状态一致。
 - **PWA 离线重启 E2E 测试稳定性**。为 `tests/e2e/pwa.spec.ts` 本地回环测试服务显式返回 `Connection: close` 并对称校验分享链接离线 503 页面渲染，避免 Linux WebKit CI 在 keep-alive 连接超期边界触发偶发 `flaky`。
 
