@@ -139,7 +139,7 @@ describe('Responses provider presets', () => {
     'https://opencode.ai/inference/go/v1/child',
     'https://opencode.ai/inference/go-other/v1',
     'https://opencode.ai/inference/openai/v1',
-  ])('leaves the standard request unchanged for %s', async base_url => {
+  ])('sends the default User-Agent without the Go session header for %s', async base_url => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => reply('done'));
     await new ResponsesClient({ ...aiConfig, base_url }, 'not-a-header-for-this-provider')
       .create(request, new AbortController().signal);
@@ -147,7 +147,7 @@ describe('Responses provider presets', () => {
     const headers = new Headers(init?.headers);
     expect(url).toBe(`${base_url}/responses`);
     expect(headers.has(SESSION_HEADER)).toBe(false);
-    expect(headers.has('User-Agent')).toBe(false);
+    expect(headers.get('User-Agent')).toBe(`CloudSSH/${APP_VERSION}`);
     expect(requestBody(init).prompt_cache_key).toBe(request.prompt_cache_key);
   });
 
