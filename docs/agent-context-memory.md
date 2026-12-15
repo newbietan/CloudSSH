@@ -21,6 +21,8 @@ CloudSSH 的 Agent 用于帮助用户部署、配置和维护自己的服务器�
 
 ## 服务商预设
 
+Worker 获取模型列表（`GET /models`）和调用模型（`POST /responses`）时，默认发送 `User-Agent: CloudSSH/<版本号>`，以兼容要求提供客户端标识的网关。只有匹配 OpenCode Go 预设的 Responses 请求才会携带 `x-opencode-session`。
+
 所有模型请求仍由同一个 Responses 客户端发送，普通服务商无需选择预设。内置规则集中在 `src/worker/agent/responses-provider-presets.ts`，按规范化后的 HTTPS 来源及限定路径匹配；不根据模型名猜测，不替换配置地址，也不向重定向目标传递头或凭据。添加新规则前须核对官方协议并验证实际请求差异，不另建 Agent 或协议客户端。
 
 ### OpenCode Go

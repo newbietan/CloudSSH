@@ -53,7 +53,7 @@ src/
 │   ├── rdp-routes.ts / rdp-store.ts / rdp-relay.ts / rdp-direct-dns.ts / rdp-transport.ts
 │   ├── rdp-devices.ts / rdp-peer-rooms.ts / rdp-connect-crypto.ts / rdp-connector-{archive,download}.ts
 │   ├── rdp-client/           # 随包 FreeRDP WASM 与隔离运行帧脚本（.rdp-text / .rdp-bin）
-│   ├── agent/                # core / responses-client / responses-provider-presets / responses-errors /
+│   ├── agent/                # core / ai-request-headers / responses-client / responses-provider-presets / responses-errors /
 │   │                         # context / context-limits / checkpoint / memory / memory-provider /
 │   │                         # tools / tool-executor / prompt / safety / ssrf / terminal-context / exec-channel
 │   └── html.ts               # 自动生成，禁止手工修改

@@ -1,5 +1,6 @@
 import { normalizeAIBaseUrl } from '../ai-endpoint';
 import { readProviderModelLimits } from '../ai-model-policy';
+import { getAIRequestHeaders } from './agent/ai-request-headers';
 import { type LegacyRsaRetry, parseLegacyRsaRetry } from '../known-hosts-schema';
 import {
   normalizeMobileShortcutsPayload,
@@ -1280,6 +1281,7 @@ async function handleAIModelsProxy(
     const res = await fetch(modelsUrl, {
       redirect: 'manual', // Cloudflare Workers only supports 'follow' or 'manual'
       headers: {
+        ...getAIRequestHeaders(),
         Authorization: `Bearer ${effectiveApiKey}`,
       },
       signal: AbortSignal.timeout(10000),
