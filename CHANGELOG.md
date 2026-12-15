@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.16.0] - 2026-12-15
+
+### Added
+
+- **服务器到期与自动续期管理（全覆盖 Linux SSH 与 Windows Server RDP）**。添加或编辑已保存服务器时可选设置到期日，并支持通过横向切换开关开启「是否自动续期」及选择按月 / 按季 / 按年周期；前后端共享日历与顺延引擎按账单锚定日自动顺延并正确处理月末日期截断，兼容已有 `UserDBDO` 数据的无损按需列迁移。
+- **站内到期高亮、汇总提示栏与到期排序**。当服务器剩余 1 天内到期/自动续费或已过期时，对应卡片以主题自适应高亮边框和状态徽章标注，服务器列表顶部展示汇总提示栏并支持一键「查看」/「查看全部」筛选切换；列表排序新增「按到期时间」选项。
+- **Telegram Bot 与飞书/Lark 到期汇总推送**。在用户空间顶栏新增账户级提醒设置弹窗，自动匹配浏览器 IANA 时区，在目标日当地 09:00 由 `UserDBDO` Alarm 合并推送临近到期与自动续费汇总（支持按日去重与自动顺延重排）；支持 Telegram Bot（Bot Token + Chat ID）与飞书/Lark 官方自定义机器人（限定 `open.feishu.cn` / `open.larksuite.com` 并支持可选 HMAC-SHA256 签名密钥）及限流测试推送；凭据以 AES-256-GCM 加密保存，推送正文仅含服务器名称与到期日，不含 IP、用户名与密码。
+
+### Fixed
+
+- **AI 模型列表与 Responses 请求补充默认 User-Agent**。为 `GET /models` 与全部 `POST /responses`（含主对话、上下文摘要、后台记忆与重试）统一发送 `User-Agent: CloudSSH/<版本号>`，兼容在鉴权前校验客户端标识的前置网关（如 CloudFront + CLIProxyAPI），避免因缺少 UA 触发 HTTP 403 并被误报为密钥无效；同时保留服务商预设覆盖能力，并将 `x-opencode-session` 维持在 OpenCode Go 预设范围内（[#243](https://github.com/newbietan/CloudSSH/pull/243)）。
+- **移动端前台恢复并发列表刷新竞态**。修复后台快速多次切回前台且服务器列表正在拉取时，第二次恢复复核被跳过的问题，改为排队在当前请求结束后补查，保持账号与列表状态一致。
+- **PWA 离线重启 E2E 测试稳定性**。为 `tests/e2e/pwa.spec.ts` 本地回环测试服务显式返回 `Connection: close` 并对称校验分享链接离线 503 页面渲染，避免 Linux WebKit CI 在 keep-alive 连接超期边界触发偶发 `flaky`。
+
 ## [2.15.2] - 2026-12-15
 
 ### Changed

@@ -1,5 +1,6 @@
 import { normalizeAIBaseUrl } from '../ai-endpoint';
 import { readProviderModelLimits } from '../ai-model-policy';
+import { getAIRequestHeaders } from './agent/ai-request-headers';
 import { type LegacyRsaRetry, parseLegacyRsaRetry } from '../known-hosts-schema';
 import {
   normalizeMobileShortcutsPayload,
@@ -286,6 +287,15 @@ export default {
 
       if (url.pathname === '/api/user/mobile-shortcuts') {
         return await handleMobileShortcutsRoute(request, env);
+      }
+
+      // ==================== 服务器到期提醒配置 Routes (需认证) ====================
+
+      if (
+        url.pathname === '/api/user/expiry-reminders' ||
+        url.pathname === '/api/user/expiry-reminders/test'
+      ) {
+        return await handleExpiryRemindersRoute(request, url, env);
       }
 
       // ==================== known_hosts Routes (需认证) ====================
@@ -1137,6 +1147,74 @@ async function handleCredentialsRoute(request: Request, url: URL, env: Env): Pro
   return Response.json({ error: 'Not Found' }, { status: 404 });
 }
 
+// ==================== Expiry reminder routes ====================
+
+async function handleExpiryRemindersRoute(request: Request, url: URL, env: Env): Promise<Response> {
+  const user = await getAuthenticatedUser(request, env);
+  if (!user) {
+    return Response.json({ error: 'Authentication required' }, { status: 401 });
+  }
+
+  if (request.method !== 'GET') {
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== url.origin) {
+      return Response.json({ error: 'Forbidden' }, { status: 403 });
+    }
+  }
+
+  const stub = getUserDBStub(env, await userDbRouteKey(user));
+
+  if (url.pathname === '/api/user/expiry-reminders' && request.method === 'GET') {
+    return stub.fetch(
+      new Request(`http://internal/internal/expiry-reminders?user_id=${user.id}`, {
+        method: 'GET',
+      })
+    );
+  }
+
+  if (url.pathname === '/api/user/expiry-reminders' && request.method === 'PUT') {
+    let body: Record<string, unknown>;
+    try {
+      const parsed: unknown = await request.json();
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    return stub.fetch(
+      new Request('http://internal/internal/expiry-reminders', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...body, user_id: user.id }),
+      })
+    );
+  }
+
+  if (url.pathname === '/api/user/expiry-reminders/test' && request.method === 'POST') {
+    let body: Record<string, unknown>;
+    try {
+      const parsed: unknown = await request.json();
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    return stub.fetch(
+      new Request('http://internal/internal/expiry-reminders/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...body, user_id: user.id }),
+      })
+    );
+  }
+
+  return Response.json({ error: 'Method not allowed' }, { status: 405 });
+}
+
 // ==================== AI config routes ====================
 
 function isSameBaseUrl(urlA: string, urlB: string): boolean {
@@ -1280,6 +1358,7 @@ async function handleAIModelsProxy(
     const res = await fetch(modelsUrl, {
       redirect: 'manual', // Cloudflare Workers only supports 'follow' or 'manual'
       headers: {
+        ...getAIRequestHeaders(),
         Authorization: `Bearer ${effectiveApiKey}`,
       },
       signal: AbortSignal.timeout(10000),

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { normalizeAIBaseUrl } from '../../../src/ai-endpoint';
+import { APP_VERSION } from '../../../src/version';
+import { getAIRequestHeaders } from '../../../src/worker/agent/ai-request-headers';
 import { ResponsesClient } from '../../../src/worker/agent/responses-client';
 import { AGENT_TOOLS, parseToolArguments } from '../../../src/worker/agent/tools';
 import { aiConfig, functionCall, responseObject, sse } from './responses-fixtures';
@@ -10,6 +12,24 @@ const request = { input: [{ role: 'user' as const, content: 'Inspect' }], instru
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('Responses protocol and execution boundary', () => {
+  it('returns fresh default AI request headers with the current app version', () => {
+    const first = getAIRequestHeaders();
+    const second = getAIRequestHeaders();
+    expect(first).toEqual({ 'User-Agent': `CloudSSH/${APP_VERSION}` });
+    expect(second).toEqual(first);
+    expect(second).not.toBe(first);
+  });
+
+  it.each(['checkpoint', 'memory'] as const)('identifies CloudSSH on %s requests', async purpose => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(responseObject('ok')));
+    await new ResponsesClient(aiConfig).create(
+      { ...request, purpose, stream: false, tools: undefined }, new AbortController().signal,
+    );
+    const headers = new Headers(fetch.mock.calls[0][1]?.headers);
+    expect(headers.get('User-Agent')).toBe(`CloudSSH/${APP_VERSION}`);
+    expect(headers.has('x-opencode-session')).toBe(false);
+  });
+
   it('preserves safe incomplete metadata even when a checkpoint rejects the response before text parsing', async () => {
     const body = { ...responseObject('limited', 'SECRET_PARTIAL'), status: 'incomplete',
       incomplete_details: { reason: 'max_output_tokens', secret: 'SECRET_REASON' },
@@ -283,7 +303,11 @@ describe('Responses protocol and execution boundary', () => {
     const pending = new ResponsesClient(aiConfig).create(request, new AbortController().signal);
     await vi.advanceTimersByTimeAsync(3000);
     expect((await pending).id).toBe('resp_1');
-    const keys = mock.mock.calls.map(([, init]) => ((init?.headers ?? {}) as Record<string, string>)['Idempotency-Key']);
+    const keys = mock.mock.calls.map(([, init]) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('User-Agent')).toBe(`CloudSSH/${APP_VERSION}`);
+      return headers.get('Idempotency-Key');
+    });
     expect(keys).toHaveLength(3); expect(new Set(keys).size).toBe(1);
   });
 

@@ -7,6 +7,7 @@ import { RdpPeerRooms } from './rdp-peer-rooms';
 import { RdpDevices } from './rdp-devices';
 import { deviceLabel, isDeviceKey, isDeviceSignature } from './rdp-device-auth';
 import { importRdpConnectKey, sealRdpLogin, type RdpLoginEnvelope } from './rdp-connect-crypto';
+import { ExpiryStore } from './expiry-store';
 
 const portColumn = `port INTEGER NOT NULL DEFAULT ${RDP_DEFAULT_PORT} CHECK(typeof(port)='integer' AND port BETWEEN 1 AND 65535)`;
 const connectorPortColumn = `connector_port INTEGER NOT NULL DEFAULT ${RDP_DEFAULT_PORT} CHECK(typeof(connector_port)='integer' AND connector_port BETWEEN 1 AND 65535)`;
@@ -63,6 +64,8 @@ export async function rdpDigest(text: string): Promise<string> {
 
 /** Internal to the account UserDB. All row operations are scoped to the verified user. */
 export class RdpStore {
+  private readonly expiry: ExpiryStore;
+
   constructor(
     private readonly sql: SqlStorage,
     private readonly transaction: <T>(callback: () => T) => T,
@@ -71,7 +74,9 @@ export class RdpStore {
     private readonly state?: DurableObjectState,
     private readonly authorizeAdminTicket?: (route: string, revision: string) => Promise<boolean>,
     private readonly verifyBrowserSession?: (token: string, userId: number) => boolean,
+    expiryStore?: ExpiryStore,
   ) {
+    this.expiry = expiryStore ?? new ExpiryStore(sql, transaction, encrypt, decrypt);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS rdp_profiles (
       id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, revision INTEGER NOT NULL, name TEXT NOT NULL,
       route TEXT NOT NULL, host TEXT NOT NULL, fingerprint TEXT NOT NULL, access TEXT
@@ -170,10 +175,13 @@ export class RdpStore {
       } catch { /* Unreadable identity is unknown, not Administrator. Never log credential data. */ }
     }
     // An edit or deletion during decryption must not publish an old identity.
+    const expiryMap = this.expiry.getMapForUser(userId, 'rdp');
     const profiles: RdpCard[] = rows().map(row => {
       const name = names.get(row.id);
+      const expiry = expiryMap.get(row.id);
       return { ...profile(row), username: name?.revision === row.revision ? name.username : null,
         last_connected_at: row.last_connected_at, created_at: row.created_at, updated_at: row.updated_at,
+        ...(expiry ? { expiry } : {}),
         ...(origin ? { connector: this.devices.status(userId, row.id, origin) } : {}) };
     });
     return rdpJson({ profiles });
@@ -242,18 +250,27 @@ export class RdpStore {
     if (kind === 'profiles' && isRdpId(id) && route === `profiles/${id}`) {
       const row = this.row(userId, id);
       if (!row) return error(404, 'not_found');
-      if (request.method === 'GET') return rdpJson({ ...profile(row), ...(origin ? { connector: this.devices.status(userId, id, origin) } : {}) });
+      if (request.method === 'GET') {
+        const expiry = this.expiry.getOne(userId, 'rdp', id);
+        return rdpJson({
+          ...profile(row),
+          ...(expiry ? { expiry } : {}),
+          ...(origin ? { connector: this.devices.status(userId, id, origin) } : {}),
+        });
+      }
       if (request.method === 'PUT') return this.save(userId, row, await readRdpJson(request));
       if (request.method === 'DELETE') {
         this.transaction(() => {
           this.peers.invalidate(userId, id);
           this.devices.unlink(userId, id);
+          this.expiry.delete(userId, 'rdp', id);
           this.sql.exec('DELETE FROM rdp_card_metadata WHERE user_id=? AND profile=?', userId, id);
           this.sql.exec('DELETE FROM rdp_profile_options WHERE user_id=? AND profile=?', userId, id);
           this.sql.exec('DELETE FROM rdp_profiles WHERE user_id = ? AND id = ?', userId, id);
           this.sql.exec('DELETE FROM rdp_tickets WHERE user_id = ? AND profile = ?', userId, id);
           this.sql.exec('DELETE FROM rdp_leases WHERE user_id = ? AND profile = ?', userId, id);
         });
+        await this.expiry.notifyScheduleChanged();
         return rdpJson({ success: true });
       }
     }
@@ -362,6 +379,35 @@ export class RdpStore {
     const sameDesktopTarget = sameTarget && connectorPortFor(existing.route, existing.port, existing.connector_port) ===
       connectorPortFor(input.route, port, connectorPortOverride);
     if (!input.login && !(sameTarget && existing.login && input.login === undefined)) return error(400, 'login_required');
+
+    // Pure metadata update (expiry-only) preserves revision, active desktop leases, and certificate pin.
+    const nextTags = JSON.stringify(input.tags ?? parseStoredServerTags(existing?.tags));
+    const prevTags = JSON.stringify(parseStoredServerTags(existing?.tags));
+    const expiryOnly =
+      existing !== null &&
+      input.expiry !== undefined &&
+      input.name === existing.name &&
+      sameDesktopTarget &&
+      !input.login &&
+      input.accessId === undefined &&
+      nextTags === prevTags;
+    if (expiryOnly) {
+      const response = this.transaction(() => {
+        const latest = this.row(userId, existing.id);
+        if (!latest || latest.revision !== existing.revision) return error(409, 'profile_changed');
+        this.expiry.upsert(userId, 'rdp', existing.id, input.expiry ?? null);
+        this.sql.exec(
+          `INSERT INTO rdp_card_metadata(user_id,profile,updated_at) VALUES (?,?,?)
+           ON CONFLICT(user_id,profile) DO UPDATE SET updated_at=excluded.updated_at`,
+          userId, existing.id, Date.now()
+        );
+        const savedExpiry = this.expiry.getOne(userId, 'rdp', existing.id);
+        return rdpJson({ ...profile(latest), ...(savedExpiry ? { expiry: savedExpiry } : {}) }, 200);
+      });
+      if (response.ok) await this.expiry.notifyScheduleChanged();
+      return response;
+    }
+
     let access = sameTarget && input.route === 'tunnel' ? existing.access : null;
     if (input.accessId !== undefined) {
       access = input.accessId ? await this.encrypt(JSON.stringify([input.accessId, input.accessSecret]), userId) : null;
@@ -369,7 +415,7 @@ export class RdpStore {
     const login = input.login ? await this.encrypt(JSON.stringify(input.login), userId) : existing!.login;
     const usernameEnc = input.login ? await this.encrypt(input.login.username, userId)
       : existing && existing.identity_revision === existing.revision ? existing.username_enc : null;
-    return this.transaction(() => {
+    const response = this.transaction(() => {
       const id = existing?.id ?? crypto.randomUUID();
       const revision = (existing?.revision ?? 0) + 1;
       // Preserve first-use acceptance during encryption/body parsing. A concurrent rotation changes revision.
@@ -387,17 +433,22 @@ export class RdpStore {
         if (this.count('rdp_profiles', userId) >= RDP_MAX_PROFILES) return error(409, 'profile_limit');
         this.sql.exec('INSERT INTO rdp_profiles VALUES (?, ?, ?, ?, ?, ?, ?, ?)', id, userId, revision, input.name, input.route, input.host, fingerprint, access);
       }
-      const tags = JSON.stringify(input.tags ?? parseStoredServerTags(existing?.tags));
       this.sql.exec(`INSERT INTO rdp_profile_options(user_id,profile,tags,login,port,connector_port) VALUES (?,?,?,?,?,?)
-        ON CONFLICT(user_id,profile) DO UPDATE SET tags=excluded.tags,login=excluded.login,port=excluded.port,connector_port=excluded.connector_port`, userId, id, tags, login, port, connectorPortOverride);
+        ON CONFLICT(user_id,profile) DO UPDATE SET tags=excluded.tags,login=excluded.login,port=excluded.port,connector_port=excluded.connector_port`, userId, id, nextTags, login, port, connectorPortOverride);
       const now = Date.now();
       this.sql.exec(`INSERT INTO rdp_card_metadata(user_id,profile,username_enc,identity_revision,created_at,updated_at)
         VALUES (?,?,?,?,?,?) ON CONFLICT(user_id,profile) DO UPDATE SET username_enc=excluded.username_enc,
         identity_revision=excluded.identity_revision, updated_at=excluded.updated_at,
         last_connected_at=CASE WHEN ? THEN last_connected_at ELSE NULL END`,
       userId, id, usernameEnc, revision, existing ? null : now, now, sameDesktopTarget ? 1 : 0);
-      return rdpJson(profile(this.row(userId, id)!), existing ? 200 : 201);
+      if (input.expiry !== undefined) {
+        this.expiry.upsert(userId, 'rdp', id, input.expiry);
+      }
+      const savedExpiry = this.expiry.getOne(userId, 'rdp', id);
+      return rdpJson({ ...profile(this.row(userId, id)!), ...(savedExpiry ? { expiry: savedExpiry } : {}) }, existing ? 200 : 201);
     });
+    if (response.ok && input.expiry !== undefined) await this.expiry.notifyScheduleChanged();
+    return response;
   }
 
   private async readLogin(userId: number, id: string, revision: number) {

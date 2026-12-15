@@ -4,6 +4,7 @@ import {
 import { normalizeAIBaseUrl } from '../../ai-endpoint';
 import { resolveAIModelBudgets, type AIModelBudgets } from '../../ai-model-policy';
 import { normalizeResponseDiagnostics, type ResponseDiagnostics } from '../../agent-response-diagnostics';
+import { getAIRequestHeaders } from './ai-request-headers';
 import { providerError, retryAfterMs } from './responses-errors';
 import { resolveResponsesProviderHeaders } from './responses-provider-presets';
 import { bytes, estimateTokensFromBytes, MAX_CONTEXT_BYTES } from './context-limits';
@@ -407,8 +408,14 @@ export class ResponsesClient {
         }
         const response = await fetch(`${this.baseUrl}/responses`, {
           method: 'POST', redirect: 'manual', signal,
-          headers: { ...providerHeaders, 'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.config.api_key}`, 'Idempotency-Key': requestId }, body,
+          headers: {
+            ...getAIRequestHeaders(),
+            ...providerHeaders,
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.config.api_key}`,
+            'Idempotency-Key': requestId,
+          },
+          body,
         });
         if (response.status >= 300 && response.status < 400) {
           void response.body?.cancel();

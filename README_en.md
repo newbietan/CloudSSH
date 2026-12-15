@@ -62,6 +62,7 @@
   - [Connecting via Cloudflare Tunnel](#connecting-via-cloudflare-tunnel)
   - [Using SSH Jump Hosts](#using-ssh-jump-hosts)
   - [Using One-Time SSH Sharing](#using-one-time-ssh-sharing)
+  - [Configure Server Expiry & Auto-Renewal Reminders](#expiry-reminders)
   - [Configure a Target Server for Cloudflare SSH CA](#configure-a-target-server-for-cloudflare-ssh-ca)
   - [Configure AI Operations Assistant (Responses API)](#configure-ai-operations-assistant-responses-api)
 - [Development](#development)
@@ -124,6 +125,7 @@
 - **Theme V4 & Liquid Glass Controls**: Built-in Standard Dark, Standard Light, Cyberpunk, and Liquid Glass themes, liquid segmented drawer switches with spring-driven sliders, `prefers-reduced-motion` support, and unified `:focus-visible` focus rings.
 - **Custom Theme Library & Editor**: Store up to 20 custom themes (cloud-synced for signed-in users, local for anonymous users) alongside the companion [GitHub Pages theme editor](https://newbietan.github.io/CloudSSH/theme-editor/) with live previews and JSON export.
 - **Self-Hosted Fonts, i18n & Responsive Forms**: Bundles Material Symbols Outlined and JetBrains Mono locally without Google Fonts ([docs/local-fonts.md](docs/local-fonts.md)); supports Simplified Chinese, Traditional Chinese, and English; unifies saved SSH and Windows cards under tag filtering, search, sorting, and responsive pagination (6 on desktop/tablet, 3 on mobile), plus optional AES-256-GCM local history for the last 5 anonymous connections.
+- **Server Expiry & Auto-Renewal Reminders**: Covers both saved Linux (SSH) and Windows Server (RDP) hosts with optional expiry dates and monthly/quarterly/yearly auto-renewal rollover (preserving billing anchor days with month-end clamping). Highlights servers expiring/renewing within 1 day or already expired on cards and a top alert banner with quick filtering and expiry sorting; optionally sends grouped 09:00 local-time digest notifications via `UserDBDO` Alarms to **Telegram Bot** or **Feishu/Lark official custom bots** (credentials encrypted with AES-256-GCM; messages contain only server names and dates).
 
 ### Windows Remote Desktop (Built-In)
 
@@ -158,7 +160,7 @@ flowchart TB
     subgraph "Cloudflare Edge Network"
         Worker["Worker<br/>Routing + API"]
         SSH_DO["SSHSessionDO<br/>SSH Session Management"]
-        User_DO["UserDBDO<br/>Users / Snippets / Memory / Devices"]
+        User_DO["UserDBDO<br/>Users / Snippets / Memory / Devices / Expiry"]
         Share_DO["SSHShareDO<br/>Share Capability + Audit"]
         MCP_DO["MCPExecutionDO<br/>Headless SSH/SFTP"]
         RdpAuth_DO["RdpAuthorityDO<br/>RDP Device Signing Root"]
@@ -342,6 +344,15 @@ Signed-in users can chain saved servers across any login provider:
 > [!WARNING]
 > Treat share links like temporary passwords: holders receive full Shell and SFTP access using the owner's saved credentials. Shares stop on host-key changes or `keyboard-interactive`/MFA prompts. Audit logs capture server PTY output (not raw keystrokes) up to 5 MiB or 5,000 events—do not treat them as host-level OS auditing.
 
+<a id="expiry-reminders"></a>
+
+### Configure Server Expiry & Auto-Renewal Reminders
+
+Signed-in users can track expiry dates and renewal schedules uniformly for saved **Linux (SSH)** and **Windows Server (RDP)** hosts:
+
+1. **Set expiry date & auto-renewal**: When adding or editing a server, optionally choose an expiry date and toggle **Auto-renewal** with a **Monthly / Quarterly / Yearly** cycle (automatically rolls forward by billing anchor day with month-end clamping). Hosts expiring/renewing within 1 day or already expired are highlighted on cards and summarized in a top banner with one-click filtering and expiry sorting.
+2. **Optional push notifications**: Open the reminder settings icon in the user space header to enable **Telegram Bot** (Bot Token + Chat ID) or **Feishu/Lark official custom bot** (`open.feishu.cn` / `open.larksuite.com` only, with optional HMAC-SHA256 signing secret) and send a test alert. CloudSSH automatically matches your browser timezone and dispatches grouped digests at **09:00 local time** via `UserDBDO` Alarms; push credentials are stored encrypted with AES-256-GCM, and messages include only server names and expiry dates—never IPs, usernames, or passwords.
+
 ### Configure a Target Server for Cloudflare SSH CA
 
 Available under **Cloudflare Access** login only: the browser generates an ephemeral ECDSA P-256 keypair in memory and requests a short-lived certificate from the Access application protecting CloudSSH (unsupported for jump hosts or shares). On Linux OpenSSH (replace `<UNIX_USER>` and `<EMAIL_PREFIX>`):
@@ -460,6 +471,7 @@ Thank you to the following contributors for improving CloudSSH's code, compatibi
 | [Leon Xu (@xuthuslei)](https://github.com/xuthuslei) | Provided fixes for coalesced `SSH_MSG_NEWKEYS` packet parsing ([PR #88](https://github.com/newbietan/CloudSSH/pull/88)) and jump-host authentication timing ([PR #109](https://github.com/newbietan/CloudSSH/pull/109)) |
 | [DAVID TB (@tbdavid2019)](https://github.com/tbdavid2019) | Contributed Traditional Chinese (zh-TW) interface and localized dictionary, expanding frontend language switching and theme editor support (#147) |
 | [Zhao Hailong (@GrothKeiran)](https://github.com/GrothKeiran) | Self-hosted fonts and icons for the app and theme editor, icon subsetting scripts and manifest, licenses, and single-HTML build integration ([#188](https://github.com/newbietan/CloudSSH/pull/188)) |
+| [vtrois white (@vtroisWhite)](https://github.com/vtroisWhite) | Added default `User-Agent` headers to AI model-list and Responses requests to fix HTTP 403 rejections from gateways requiring a client UA ([PR #243](https://github.com/newbietan/CloudSSH/pull/243)) |
 
 The list above records users who contributed through Pull Requests, with summaries based on their PRs and the changes actually adopted. One contributor may appear under multiple historical Git author names or email addresses. See [GitHub Contributors](https://github.com/newbietan/CloudSSH/graphs/contributors) for the complete commit record. Issues and Pull Requests are welcome.
 

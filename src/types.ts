@@ -1,3 +1,5 @@
+import type { ServerExpiry } from './server-expiry-schema';
+
 export interface SSHPacket {
   length: number;
   paddingLength: number;
@@ -266,9 +268,25 @@ export interface ServerConfig {
   cf_ssh_ca_team?: string | null;
   /** 最近连接成功的 Unix 毫秒时间戳 */
   last_connected_at?: number | null;
+  /** 可选服务器到期与自动续期配置 */
+  expiry?: ServerExpiry | null;
   created_at: string;
   updated_at: string;
 }
+
+export type {
+  ExpiryLocale,
+  ExpiryNotifyChannel,
+  ExpiryReminderSettingsSummary,
+  ExpiryReminderTestPayload,
+  ExpiryReminderUpdatePayload,
+  ExpiryTargetKind,
+  ExpiryUrgency,
+  RemindDaysBefore,
+  RenewCycle,
+  ServerExpiry,
+  ServerExpiryInput,
+} from './server-expiry-schema';
 
 export type {
   ServerWorkLog,

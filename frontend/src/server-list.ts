@@ -4,6 +4,14 @@ import {
   formatKeyTypeLabel,
   shortKeyFingerprint,
 } from '../../src/credential-schema';
+import {
+  type RemindDaysBefore,
+  type ServerExpiry,
+  type ServerExpiryInput,
+  evaluateExpiryStatus,
+  isValidRemindDaysBefore,
+} from '../../src/server-expiry-schema';
+import { ExpiryFieldsControl, cycleLabelKey, localTodayIso } from './expiry-fields';
 import { readApiJson } from './api-errors';
 import { CredentialManager } from './credential-manager';
 import { notifyServerRemoved, serverOwnerKey } from './server-removal';
@@ -59,6 +67,8 @@ export interface ServerConfig {
   cf_ssh_ca_team?: string | null;
   /** 最近连接成功的 Unix 毫秒时间戳 */
   last_connected_at?: number | null;
+  /** 可选到期与自动续期配置 */
+  expiry?: ServerExpiry | null;
   created_at: string;
   updated_at: string;
 }
@@ -79,6 +89,7 @@ interface ServerSavePayload {
   cf_access_client_id?: string;
   cf_access_client_secret?: string;
   cf_ssh_ca_team?: string | null;
+  expiry?: ServerExpiryInput | null;
 }
 
 interface ServerSaveResponse {
@@ -90,7 +101,7 @@ export const SERVER_PAGE_SIZE = 6;
 export const TABLET_SERVER_PAGE_SIZE = 6;
 export const MOBILE_SERVER_PAGE_SIZE = 3;
 
-export type ServerSortMode = 'recent' | 'updated' | 'created' | 'name';
+export type ServerSortMode = 'recent' | 'updated' | 'created' | 'expiry' | 'name';
 export const SERVER_SORT_STORAGE_KEY = 'cloudssh_server_sort';
 
 export function resolveServerPageSize(viewportWidth: number, coarsePointer: boolean): number {
@@ -159,6 +170,7 @@ type SortableServer = {
   last_connected_at?: number | null;
   updated_at?: string | number | null;
   created_at?: string | number | null;
+  expiry?: ServerExpiry | null;
 };
 
 function sortTimestamp(value: SortableServer['updated_at']): number {
@@ -169,9 +181,25 @@ function sortTimestamp(value: SortableServer['updated_at']): number {
   return Date.parse(normalizedDate) || 0;
 }
 
-export function sortServers<T extends SortableServer>(servers: readonly T[], sortMode: ServerSortMode = 'recent'): T[] {
+export function sortServers<T extends SortableServer>(
+  servers: readonly T[],
+  sortMode: ServerSortMode = 'recent',
+  todayIso?: string
+): T[] {
+  const effectiveToday = sortMode === 'expiry' ? (todayIso ?? localTodayIso()) : '';
   return [...servers].sort((a, b) => {
     if (sortMode === 'name') return a.name.localeCompare(b.name);
+    if (sortMode === 'expiry') {
+      const evalA = evaluateExpiryStatus(a.expiry, effectiveToday);
+      const evalB = evaluateExpiryStatus(b.expiry, effectiveToday);
+      if (evalA && evalB) {
+        const diff = evalA.daysLeft - evalB.daysLeft;
+        return diff !== 0 ? diff : a.name.localeCompare(b.name);
+      }
+      if (evalA) return -1;
+      if (evalB) return 1;
+      return a.name.localeCompare(b.name);
+    }
     if (sortMode === 'recent') {
       const byConnection = (b.last_connected_at ?? 0) - (a.last_connected_at ?? 0);
       if (byConnection) return byConnection;
@@ -217,6 +245,10 @@ export class ServerList {
   private readonly credentialManager: CredentialManager;
   /** 入口隐藏时保留已存团队标识，避免普通编辑把 cf_ssh_ca_team 清成 null。 */
   private editingOriginalCfTeam: string | null = null;
+  private editingOriginalExpiry: ServerExpiry | null = null;
+  private sshExpiryControl?: ExpiryFieldsControl;
+  private remindDaysBefore: RemindDaysBefore = 1;
+  private expiryFilterOnly = false;
   private modalAuthMode: 'password' | 'key' | 'none' | 'cf_ca' = 'password';
   private modalTransportMode: 'direct' | 'cf_tunnel' = 'direct';
   private modalGeneration = 0;
@@ -255,9 +287,13 @@ export class ServerList {
       this.rdp = new RdpManager(fields, () => this.syncModalSubmit(), !!this.rdpConnector,
         row => { if (!this.disposed) this.rdpConnector?.open(row, false); });
     }
+    const sshExpiryContainer = document.getElementById('server-ssh-expiry-section');
+    if (sshExpiryContainer) {
+      this.sshExpiryControl = new ExpiryFieldsControl(sshExpiryContainer, 'ssh', () => this.syncModalSubmit());
+    }
     try {
       const savedSort = localStorage.getItem(SERVER_SORT_STORAGE_KEY) as ServerSortMode | null;
-      if (savedSort && ['recent', 'updated', 'created', 'name'].includes(savedSort)) {
+      if (savedSort && ['recent', 'updated', 'created', 'expiry', 'name'].includes(savedSort)) {
         this.sortMode = savedSort;
       }
     } catch {
@@ -278,6 +314,8 @@ export class ServerList {
     grid?.classList.remove('invisible');
     grid?.replaceChildren();
     document.getElementById('server-list-notice')?.classList.add('hidden');
+    document.getElementById('server-expiry-banner')?.classList.add('hidden');
+    this.expiryFilterOnly = false;
     this.setAccountControlsDisabled(false);
     this.credentialManager.dispose();
     this.shareManager.dispose();
@@ -292,11 +330,37 @@ export class ServerList {
     this.bindEvents();
     this.applyCfSshCaAvailability();
     this.renderSkeletonGrid();
+    void this.fetchReminderLeadDays();
     await this.fetchServers();
 
     // 设置用户空间的版权年份
     const yearSpan = document.getElementById('user-copyright-year');
     if (yearSpan) yearSpan.textContent = new Date().getFullYear().toString();
+  }
+
+  setRemindDaysBefore(days: RemindDaysBefore): void {
+    if (this.disposed || this.remindDaysBefore === days) return;
+    this.remindDaysBefore = days;
+    this.renderServerGrid();
+  }
+
+  private async fetchReminderLeadDays(): Promise<void> {
+    try {
+      const res = await fetch('/api/user/expiry-reminders', {
+        cache: 'no-store',
+        signal: AbortSignal.any([this.modalEvents.signal, AbortSignal.timeout(5000)]),
+      });
+      if (!res.ok || this.disposed) return;
+      const data = (await res.json()) as { remind_days_before?: unknown };
+      if (!this.disposed && isValidRemindDaysBefore(data?.remind_days_before)) {
+        if (this.remindDaysBefore !== data.remind_days_before) {
+          this.remindDaysBefore = data.remind_days_before;
+          this.renderServerGrid();
+        }
+      }
+    } catch {
+      /* 默认提前 1 天，读取失败不阻塞服务器列表 */
+    }
   }
 
   refreshPageSize(): void {
@@ -420,7 +484,7 @@ export class ServerList {
       sortSelect.value = this.sortMode;
       sortSelect.addEventListener('change', () => {
         const mode = sortSelect.value as ServerSortMode;
-        if (['recent', 'updated', 'created', 'name'].includes(mode)) {
+        if (['recent', 'updated', 'created', 'expiry', 'name'].includes(mode)) {
           this.sortMode = mode;
           try {
             localStorage.setItem(SERVER_SORT_STORAGE_KEY, mode);
@@ -432,6 +496,11 @@ export class ServerList {
         }
       }, events);
     }
+    document.getElementById('server-expiry-banner-filter')?.addEventListener('click', () => {
+      this.expiryFilterOnly = !this.expiryFilterOnly;
+      this.currentPage = 1;
+      this.renderServerGrid();
+    }, events);
     document.getElementById('server-page-prev')?.addEventListener('click', () => {
       this.currentPage--;
       this.renderServerGrid();
@@ -565,7 +634,7 @@ export class ServerList {
   private setAccountControlsDisabled(disabled: boolean): void {
     const selectors = [
       '#add-server-btn', '#empty-add-btn', '#credentials-btn',
-      '#ai-config-btn', '[data-mcp-open]', '#mobile-shortcuts-config-btn', '#admin-github-binding-btn',
+      '#ai-config-btn', '#expiry-reminder-btn', '[data-mcp-open]', '#mobile-shortcuts-config-btn', '#admin-github-binding-btn',
     ];
     for (const selector of selectors) {
       const button = document.querySelector<HTMLButtonElement>(selector);
@@ -584,7 +653,10 @@ export class ServerList {
     if (source === 'visibility' && !this.resumeArmed) return;
     // BFCache restores may fire visibilitychange and pageshow back-to-back for one resume.
     if (source === 'pageshow' && !this.resumeArmed && now - this.lastResumeEventAt < 500) return;
-    if (ssh.pending || rdp.pending) return;
+    if (ssh.pending || rdp.pending) {
+      if (source !== 'retry' && this.resumeArmed) this.pendingResumeCheck = true;
+      return;
+    }
     const edit = this.modalGeneration;
     const onList = () => !this.disposed && !this.listAccessDenied && document.visibilityState === 'visible' &&
       edit === this.modalGeneration && !this.sshSaving && !this.rdpSaving &&
@@ -625,6 +697,10 @@ export class ServerList {
       return;
     }
     await this.fetchServers(onList);
+    if (this.pendingResumeCheck && document.visibilityState === 'visible') {
+      this.pendingResumeCheck = false;
+      void this.refreshOnResume('visibility');
+    }
   }
 
   private clearLists(accessDenied: boolean): void {
@@ -731,6 +807,8 @@ export class ServerList {
     if (this.servers.length === 0 && this.rdpProfiles.length === 0) {
       grid.innerHTML = '';
       searchWrapper.classList.add('hidden');
+      document.getElementById('server-expiry-banner')?.classList.add('hidden');
+      this.expiryFilterOnly = false;
       pagination?.classList.add('hidden');
       pagination?.classList.remove('flex');
       searchEmptyState.classList.add('hidden');
@@ -765,13 +843,22 @@ export class ServerList {
       sortSelect.value = this.sortMode;
     }
 
+    const todayIso = localTodayIso();
+    const attentionCount = [...this.servers, ...this.rdpProfiles].filter(
+      (item) => evaluateExpiryStatus(item.expiry, todayIso, this.remindDaysBefore)?.needsAttention
+    ).length;
+    this.renderExpiryBanner(attentionCount);
+
     const filteredServers = filterServers(this.servers, this.searchQuery, this.selectedTag);
     const query = this.searchQuery.trim().toLocaleLowerCase();
     const windows = this.rdpProfiles.filter((row) =>
       (!this.selectedTag || (row.tags ?? []).includes(this.selectedTag)) &&
       (!query || [row.name, row.host, row.username ?? '', 'Windows Server', 'RDP', ...(row.tags ?? [])].some((value) => value.toLocaleLowerCase().includes(query)))
     );
-    const entries = sortServers<ServerConfig | RdpCard>([...filteredServers, ...windows], this.sortMode)
+    const combined = [...filteredServers, ...windows].filter(
+      (row) => !this.expiryFilterOnly || evaluateExpiryStatus(row.expiry, todayIso, this.remindDaysBefore)?.needsAttention
+    );
+    const entries = sortServers<ServerConfig | RdpCard>(combined, this.sortMode, todayIso)
       .map(row => 'route' in row ? { kind: 'rdp' as const, row } : { kind: 'ssh' as const, row });
     if (entries.length === 0) {
       grid.innerHTML = '';
@@ -788,8 +875,8 @@ export class ServerList {
     const page = paginateServers(entries, this.currentPage, this.pageSize);
     this.currentPage = page.currentPage;
     grid.innerHTML = page.items.map((entry, index) => entry.kind === 'ssh'
-      ? this.renderServerCard(entry.row, index, this.searchQuery === '')
-      : this.renderRdpCard(entry.row)).join('');
+      ? this.renderServerCard(entry.row, index, this.searchQuery === '', todayIso)
+      : this.renderRdpCard(entry.row, todayIso)).join('');
 
     // Keep RDP out of all SSH-only card actions, sharing, and jump choices.
     for (const entry of page.items) {
@@ -910,7 +997,95 @@ export class ServerList {
     this.openRdp?.(row.id);
   }
 
-  private renderRdpCard(row: RdpCard): string {
+  private renderExpiryBanner(attentionCount: number): void {
+    const banner = document.getElementById('server-expiry-banner');
+    if (!banner) return;
+    if (attentionCount === 0) {
+      this.expiryFilterOnly = false;
+      banner.classList.add('hidden');
+      return;
+    }
+    const text = document.getElementById('server-expiry-banner-text');
+    const filterBtn = document.getElementById('server-expiry-banner-filter');
+    if (text) text.textContent = t('expiry.bannerSummary', { count: attentionCount });
+    if (filterBtn) {
+      filterBtn.textContent = t(this.expiryFilterOnly ? 'expiry.bannerShowAll' : 'expiry.bannerFilter');
+      filterBtn.setAttribute('aria-pressed', String(this.expiryFilterOnly));
+      filterBtn.classList.toggle('server-expiry-filter-active', this.expiryFilterOnly);
+    }
+    banner.classList.remove('hidden');
+  }
+
+  private expiryCardModifier(expiry: ServerExpiry | null | undefined, todayIso: string): string {
+    const evaluated = evaluateExpiryStatus(expiry, todayIso, this.remindDaysBefore);
+    if (!evaluated || !evaluated.needsAttention) return '';
+    if (evaluated.urgency === 'expired') return ' server-card--expiry-expired';
+    if (evaluated.urgency === 'due_soon') return ' server-card--expiry-soon';
+    if (evaluated.urgency === 'auto_renew_soon') return ' server-card--expiry-auto';
+    return '';
+  }
+
+  private renderExpiryMetaRow(expiry: ServerExpiry | null | undefined, todayIso: string): string {
+    const evaluated = evaluateExpiryStatus(expiry, todayIso, this.remindDaysBefore);
+    if (!evaluated) return '';
+    const { effective, daysLeft, urgency } = evaluated;
+    const cycleSuffix =
+      effective.auto_renew && effective.renew_cycle ? ` · ${t(cycleLabelKey(effective.renew_cycle))}` : '';
+
+    if (urgency === 'expired') {
+      const label = t('expiry.statusExpired', { days: Math.abs(daysLeft) });
+      return `<div class="server-card-meta-row server-card-expiry-row flex items-center gap-2 min-w-0">
+        <span class="text-dim">${t('expiry.cardLabel')}</span>
+        <span class="server-expiry-badge server-expiry-badge--expired" title="${this.escapeAttr(effective.expires_at)}">
+          <span class="material-symbols-outlined" style="font-size: 12px" aria-hidden="true">error_outline</span>
+          <span>${this.escapeHtml(label)}</span>
+        </span>
+        <span class="text-[10px] text-dim font-mono shrink-0">${this.escapeHtml(effective.expires_at)}</span>
+      </div>`;
+    }
+
+    if (urgency === 'due_soon') {
+      const label =
+        daysLeft === 0
+          ? t('expiry.statusDueToday')
+          : daysLeft === 1
+            ? t('expiry.statusDueTomorrow')
+            : t('expiry.statusDueInDays', { days: daysLeft });
+      return `<div class="server-card-meta-row server-card-expiry-row flex items-center gap-2 min-w-0">
+        <span class="text-dim">${t('expiry.cardLabel')}</span>
+        <span class="server-expiry-badge server-expiry-badge--soon" title="${this.escapeAttr(effective.expires_at)}">
+          <span class="material-symbols-outlined" style="font-size: 12px" aria-hidden="true">warning</span>
+          <span>${this.escapeHtml(label)}</span>
+        </span>
+        <span class="text-[10px] text-dim font-mono shrink-0">${this.escapeHtml(effective.expires_at)}</span>
+      </div>`;
+    }
+
+    if (urgency === 'auto_renew_soon') {
+      const label =
+        daysLeft === 0
+          ? t('expiry.statusAutoToday')
+          : daysLeft === 1
+            ? t('expiry.statusAutoTomorrow')
+            : t('expiry.statusAutoInDays', { days: daysLeft });
+      return `<div class="server-card-meta-row server-card-expiry-row flex items-center gap-2 min-w-0">
+        <span class="text-dim">${t('expiry.cardLabel')}</span>
+        <span class="server-expiry-badge server-expiry-badge--auto" title="${this.escapeAttr(effective.expires_at + cycleSuffix)}">
+          <span class="material-symbols-outlined" style="font-size: 12px" aria-hidden="true">sync</span>
+          <span>${this.escapeHtml(label)}</span>
+        </span>
+        <span class="text-[10px] text-dim font-mono shrink-0">${this.escapeHtml(effective.expires_at)}</span>
+      </div>`;
+    }
+
+    return `<div class="server-card-meta-row server-card-expiry-row flex items-center gap-2 min-w-0">
+      <span class="text-dim">${t('expiry.cardLabel')}</span>
+      <span class="text-on-surface font-mono text-[11px] shrink-0">${this.escapeHtml(effective.expires_at)}</span>
+      ${effective.auto_renew ? `<span class="server-expiry-auto-pill" title="${this.escapeAttr(t('expiry.autoRenewTag') + cycleSuffix)}"><span class="material-symbols-outlined" style="font-size: 11px" aria-hidden="true">sync</span>${this.escapeHtml(effective.renew_cycle ? t(cycleLabelKey(effective.renew_cycle)) : t('expiry.autoRenewTag'))}</span>` : ''}
+    </div>`;
+  }
+
+  private renderRdpCard(row: RdpCard, todayIso = localTodayIso()): string {
     if (!isRdpId(row.id)) return '';
     const now = Date.now();
     const locale = getLocale();
@@ -920,7 +1095,9 @@ export class ServerList {
     const connectedTitle = row.last_connected_at
       ? formatTimestampWithRelative(row.last_connected_at, now, locale)
       : connected;
-    return `<div class="server-card p-5 relative group" id="rdp-card-${row.id}">
+    const expiryMod = this.expiryCardModifier(row.expiry, todayIso);
+    const expiryMarkup = this.renderExpiryMetaRow(row.expiry, todayIso);
+    return `<div class="server-card p-5 relative group${expiryMod}" id="rdp-card-${row.id}">
       <div class="flex items-center gap-2 mb-3 min-w-0">
         ${this.renderOSIconMarkup('windows')}
         <h3 class="server-card-title text-sm font-bold text-primary truncate min-w-0 flex-1" title="${this.escapeAttr(row.name)}">${this.escapeHtml(row.name)}</h3>
@@ -931,6 +1108,7 @@ export class ServerList {
         <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.userLabel')}</span><span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(row.username ?? '—')}">${this.escapeHtml(row.username ?? '—')}</span></div>
         <div>${t(row.route === 'connector' ? 'rdp.connectorRoute' : row.route === 'tunnel' ? 'rdp.tunnel' : 'rdp.direct')}</div>
         <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.lastConnected')}</span><span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(connectedTitle)}">${this.escapeHtml(connected)}</span></div>
+        ${expiryMarkup}
         ${(row.tags ?? []).length ? `<div class="flex flex-wrap gap-1 mt-3">${row.tags.map(tag => `<span class="text-[9px] text-primary border border-[var(--border-strong)] px-1.5 py-0.5">#${this.escapeHtml(tag)}</span>`).join('')}</div>` : ''}
       </div>
       <div class="server-card-actions flex gap-2 pt-3 border-t border-[var(--border)]">
@@ -945,7 +1123,7 @@ export class ServerList {
     </div>`;
   }
 
-  private renderServerCard(server: ServerConfig, index = 0, animate = false): string {
+  private renderServerCard(server: ServerConfig, index = 0, animate = false, todayIso = localTodayIso()): string {
     const isCfCa = this.cfSshCaEnabled && Boolean(server.cf_ssh_ca_team);
     const authIcon = isCfCa
       ? 'verified_user'
@@ -1033,8 +1211,11 @@ export class ServerList {
       ? '<span class="material-symbols-outlined text-[var(--accent)]" style="font-size: 11px;" aria-hidden="true">link</span>'
       : '';
 
+    const expiryMod = this.expiryCardModifier(server.expiry, todayIso);
+    const expiryMarkup = this.renderExpiryMetaRow(server.expiry, todayIso);
+
     return `
-      <div class="server-card p-5 relative group${animate ? ' server-card--enter' : ''}" id="card-${server.id}"${animate ? ` style="--stagger-index: ${index}"` : ''}>
+      <div class="server-card p-5 relative group${animate ? ' server-card--enter' : ''}${expiryMod}" id="card-${server.id}"${animate ? ` style="--stagger-index: ${index}"` : ''}>
         <div class="absolute top-0 left-0 w-full h-[2px] bg-gradient-to-r from-transparent via-[var(--border-strong)] to-transparent group-hover:via-[var(--accent)] transition-all duration-300"></div>
 
         <div class="flex items-start justify-between gap-2 mb-3">
@@ -1071,6 +1252,7 @@ export class ServerList {
             <span class="text-dim">${t('server.lastConnected')}</span>
             <span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(lastConnectedTitle)}">${this.escapeHtml(lastConnectedText)}</span>
           </div>
+          ${expiryMarkup}
           ${tagMarkup}
         </div>
 
@@ -1283,6 +1465,7 @@ export class ServerList {
           : mode === 'password' &&
             (value('server-password') !== '' ||
               document.querySelector<HTMLInputElement>('#server-empty-password')?.checked === true)),
+      expiry: this.sshExpiryControl?.snapshot() ?? 'null',
     });
   }
 
@@ -1343,6 +1526,9 @@ export class ServerList {
       (mode === 'edit' || mode === 'clone') && server ? (server.credential_name ?? null) : null;
     this.editingOriginalCfTeam =
       mode === 'edit' && server?.cf_ssh_ca_team ? server.cf_ssh_ca_team : null;
+    this.editingOriginalExpiry =
+      mode === 'edit' && server?.expiry ? server.expiry : null;
+    this.sshExpiryControl?.setValue(this.editingOriginalExpiry);
 
     const modal = document.getElementById('server-modal');
     const title = document.getElementById('modal-title');
@@ -1504,6 +1690,8 @@ export class ServerList {
     this.editingServerId = null;
     this.editingOriginalAuthMethod = null;
     this.editingOriginalCredentialId = null;
+    this.editingOriginalExpiry = null;
+    this.sshExpiryControl?.setValue(null);
     this.modalSelectedCredentialId = null;
     this.modalFallbackCredentialName = null;
   }
@@ -2045,6 +2233,17 @@ export class ServerList {
       const regionSelect = document.getElementById('server-region') as HTMLSelectElement | null;
       if (regionSelect && (isTunnel || jumpServerId === null)) {
         body.region = regionSelect.value || '';
+      }
+
+      if (this.sshExpiryControl) {
+        const expiryPayload = this.sshExpiryControl.getPayload();
+        if (editingServerId) {
+          if (!this.sshExpiryControl.isEqualTo(this.editingOriginalExpiry)) {
+            body.expiry = expiryPayload;
+          }
+        } else if (expiryPayload !== null) {
+          body.expiry = expiryPayload;
+        }
       }
 
       // 保存请求（后端在保存时会同步推断 locationHint，故时间可能略长）

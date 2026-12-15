@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal, SFTP file manager, built-in Windows Remote Desktop (RDP), AI Agent assistant, and external MCP server built on Cloudflare Workers and SQLite Durable Objects.
 
-当前版本：`2.15.2`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.16.0`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 专题设计、用户说明与真机验收清单已拆分至独立文档，勿在本文件重复展开：
 - [docs/ssh-compatibility.md](docs/ssh-compatibility.md)：SSH 主机密钥/证书 TOFU、MFA、浏览器私钥解锁与互操作边界
@@ -48,12 +48,13 @@ src/
 │   ├── ssh-interactive-auth.ts / ssh-detached-buffer.ts / terminal-output-guard.ts / idle-timeout.ts
 │   ├── auth.ts / admin-binding.ts / admin-binding-state.ts / cf-ssh-ca.ts / dns-check.ts / ip-geo.ts
 │   ├── os-detect.ts / server-memory-store.ts / server-tags.ts / share-audit-writer.ts
+│   ├── expiry-store.ts / expiry-notify.ts    # 服务器到期/自动续期存储与 Telegram/飞书 Alarm 提醒
 │   ├── pwa.ts / html-cache.ts / version-check.ts
 │   ├── mcp.ts / mcp-auth.ts / mcp-tools.ts / mcp-store.ts / mcp-sftp.ts  # 无状态 MCP 与加密配置存储
 │   ├── rdp-routes.ts / rdp-store.ts / rdp-relay.ts / rdp-direct-dns.ts / rdp-transport.ts
 │   ├── rdp-devices.ts / rdp-peer-rooms.ts / rdp-connect-crypto.ts / rdp-connector-{archive,download}.ts
 │   ├── rdp-client/           # 随包 FreeRDP WASM 与隔离运行帧脚本（.rdp-text / .rdp-bin）
-│   ├── agent/                # core / responses-client / responses-provider-presets / responses-errors /
+│   ├── agent/                # core / ai-request-headers / responses-client / responses-provider-presets / responses-errors /
 │   │                         # context / context-limits / checkpoint / memory / memory-provider /
 │   │                         # tools / tool-executor / prompt / safety / ssrf / terminal-context / exec-channel
 │   └── html.ts               # 自动生成，禁止手工修改
@@ -62,7 +63,7 @@ src/
 └── *.ts                      # 前后端共享 Schema 与策略（types, version, ai-endpoint, ai-model-policy,
                               # agent-{cache-usage,response-diagnostics,session-state}, credential-schema,
                               # known-hosts-schema, mcp-schema, mobile-shortcuts-schema, rdp-schema,
-                              # server-memory-schema, server-tags, sftp-{download,drop,upload}-policy,
+                              # server-expiry-schema, server-memory-schema, server-tags, sftp-{download,drop,upload}-policy,
                               # share-resume-schema, snippet-schema, tcp-port-policy, terminal-output-policy, theme-schema）
 
 frontend/
@@ -76,7 +77,7 @@ frontend/
     ├── rdp-{workspace,manager,connector-setup,fullscreen,latency,clipboard,files,shortcuts}.ts
     ├── auth-form.ts / auth-challenge-dialog.ts / admin-github-binding.ts / admin-hash-generator.ts / password-stretch.ts
     ├── private-key-{import,unlock}.ts / cf-ssh-ca.ts / known-hosts.ts / device-identity.ts
-    ├── server-list.ts / credential-manager.ts / share-{manager,session}.ts / snippet-{manager,store,variables}.ts
+    ├── server-list.ts / credential-manager.ts / expiry-{fields,reminders}.ts / share-{manager,session}.ts / snippet-{manager,store,variables}.ts
     ├── mcp-{manager,client-config,config-draft,permission-editor,activity,activity-view}.ts / server-removal.ts
     ├── agent/                # agent-panel / code-actions / response-errors / session-draft / terminal-selection-context
     ├── ai-config.ts / theme.ts / theme-segmented.ts / drawer-segmented.ts / drawer-swipe.ts / spring.ts
@@ -126,7 +127,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 5 个活跃 SQLite Durable Objects（`wrangler.toml` 声明绑定与只追加 migration）：
 
 1. **SSHSessionDO** (`src/worker/durable-object.ts`)：管理浏览器 WebSocket ↔ 出站 TCP/Tunnel/跳板链与 SSH 会话；虽通过 Hibernation API 接收 WS，但活跃出站 TCP 期间不会休眠。
-2. **UserDBDO** (`src/worker/user-db.ts`)：按账户路由键分片的 SQLite 存储（用户、SSH 服务器、凭据库、已知主机、命令片段、自定义主题、移动快捷键、AI 配置、服务器记忆与 Alarm 后台提炼、MCP 单例配置与近期活动、RDP 设备与待机连接器）。仅受信任的账号/建库入口可初始化新分片，未建库分片收到会话/票据查询只读返回 404；会话过期按 SQLite 日期值比较。
+2. **UserDBDO** (`src/worker/user-db.ts`)：按账户路由键分片的 SQLite 存储（用户、SSH 服务器、凭据库、已知主机、命令片段、自定义主题、移动快捷键、AI 配置、服务器记忆与 Alarm 后台提炼、到期提醒配置与 Alarm 推送调度、MCP 单例配置与近期活动、RDP 设备与待机连接器）。仅受信任的账号/建库入口可初始化新分片，未建库分片收到会话/票据查询只读返回 404；会话过期按 SQLite 日期值比较。
 3. **SSHShareDO** (`src/worker/share-do.ts`)：单个随机分享能力的单次领取、短时票据、设备绑定断线恢复、到期/撤销与只追加审计日志。
 4. **MCPExecutionDO** (`src/worker/mcp-execution.ts`)：每个个人 MCP 密钥对应的无头 SSH 连接池（最多 2 台服务器、每台一次操作、约 60s Alarm 空闲释放，`v3`）。
 5. **RdpAuthorityDO** (`src/worker/rdp-device-auth.ts`)：部署级 RDP 设备封装签名根（按需生成、不导出、无需 Secret，`v4`）。
@@ -166,6 +167,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 | `/api/known-hosts` | GET/POST/PUT/DELETE | Yes | 路由作用域主机指纹与可空 `key_type` 管理 |
 | `/api/snippets` / `/api/snippets/:id` | GET/POST / PUT/DELETE | Yes | 账户隔离命令片段（每用户 ≤100 条） |
 | `/api/user/theme` / `/api/user/mobile-shortcuts` | GET/PUT/DELETE | Yes | 多套自定义主题库（≤20 套）与移动端快捷键配置 |
+| `/api/user/expiry-reminders[/test]` | GET/PUT / POST | Yes | 服务器到期提醒设置（Telegram / 飞书）与限流测试推送 |
 | `/api/ai/config` / `/api/ai/models` | GET/PUT / POST | Yes | AI Responses 配置与同 `base_url` 绑定免密拉取模型列表 |
 | `/api/servers/:id/shares` | GET/POST | Yes | 列出或签发一次性 SSH 分享 |
 | `/api/shares/:id` / `/api/shares/:id/audit` | DELETE / GET,DELETE | Yes | 撤销分享；读取或终态清空分享审计 |

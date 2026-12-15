@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../src/types';
+import { APP_VERSION } from '../../src/version';
 
 // =====================================================================
 // security.test.ts
@@ -826,7 +827,10 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
     expect(res.status).toBe(403);
     expect(fetchMock).toHaveBeenCalledWith(
       'https://api.example.com/v1/models',
-      expect.objectContaining({ redirect: 'manual' })
+      expect.objectContaining({
+        redirect: 'manual',
+        headers: { Authorization: 'Bearer test-key', 'User-Agent': `CloudSSH/${APP_VERSION}` },
+      })
     );
   });
 
@@ -901,6 +905,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
       expect.objectContaining({
         headers: {
           Authorization: 'Bearer saved-secret-key',
+          'User-Agent': `CloudSSH/${APP_VERSION}`,
         },
       })
     );

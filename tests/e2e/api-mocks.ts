@@ -20,6 +20,22 @@ export const DEFAULT_GET_RESPONSES: Record<string, { status: number; json: unkno
   '/api/user/mobile-shortcuts': { status: 200, json: { shortcuts: null } },
   '/api/user/theme': { status: 200, json: { themes: [], activeId: null, theme: null } },
   '/api/credentials': { status: 200, json: [] },
+  '/api/user/expiry-reminders': {
+    status: 200,
+    json: {
+      channel: 'none',
+      remind_days_before: 1,
+      timezone: 'UTC',
+      locale: 'zh-CN',
+      telegram_bot_token_last4: null,
+      telegram_chat_id: null,
+      feishu_webhook_hint: null,
+      feishu_has_secret: false,
+      last_sent_at: null,
+      last_error: null,
+      updated_at: null,
+    },
+  },
 };
 
 export interface ApiMockGuard {

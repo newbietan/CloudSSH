@@ -104,8 +104,13 @@ const offlineTest = test.extend<{ site: { url: string; offline: boolean } }>({
       const path = url.pathname;
       if (isApiUrl(url)) {
         const mock = req.method === 'GET' && DEFAULT_GET_RESPONSES[path];
-        if (!mock) return res.writeHead(501, { [E2E_UNMOCKED_API_HEADER]: 'true' }).end();
-        return res.writeHead(mock.status, { 'Content-Type': 'application/json' }).end(JSON.stringify(mock.json));
+        if (!mock) {
+          return res.writeHead(501, { [E2E_UNMOCKED_API_HEADER]: 'true', Connection: 'close' }).end();
+        }
+        return res.writeHead(mock.status, {
+          'Content-Type': 'application/json',
+          Connection: 'close',
+        }).end(JSON.stringify(mock.json));
       }
       if (path === '/') {
         if (site.offline) return res.destroy();
@@ -113,11 +118,15 @@ const offlineTest = test.extend<{ site: { url: string; offline: boolean } }>({
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Security-Policy': "script-src 'self' 'unsafe-inline'",
           'Cache-Control': 'no-store',
+          Connection: 'close',
         }).end(HTML);
       }
-      if (!Object.hasOwn(PWA_ASSETS, path)) return res.writeHead(404).end();
+      if (!Object.hasOwn(PWA_ASSETS, path)) return res.writeHead(404, { Connection: 'close' }).end();
       const { type, data } = PWA_ASSETS[path];
-      res.writeHead(200, { 'Content-Type': type }).end(data, type === 'image/png' ? 'base64' : 'utf8');
+      res.writeHead(200, { 'Content-Type': type, Connection: 'close' }).end(
+        data,
+        type === 'image/png' ? 'base64' : 'utf8',
+      );
     });
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
     try {
@@ -154,7 +163,9 @@ offlineTest.describe('offline launch', () => {
     await page.goto('about:blank');
     site.offline = true;
     const token = 'a'.repeat(43);
-    await page.goto(site.url + '#/share/' + token);
+    const offlineShare = await page.goto(site.url + '#/share/' + token, { waitUntil: 'domcontentloaded' });
+    expect(offlineShare?.status()).toBe(503);
+    await expect(page.getByText(/CloudSSH is unreachable/)).toBeVisible();
     expect(await page.content()).not.toContain(token);
     site.offline = false;
     await page.getByRole('button', { name: 'Retry' }).click();

@@ -62,6 +62,7 @@
   - [通过 Cloudflare 隧道连接内网服务器](#通过-cloudflare-隧道连接内网服务器)
   - [使用 SSH 跳板服务器](#使用-ssh-跳板服务器)
   - [使用一次性 SSH 分享](#使用一次性-ssh-分享)
+  - [配置服务器到期与自动续期提醒](#expiry-reminders)
   - [配置目标服务器使用 Cloudflare SSH CA](#配置目标服务器使用-cloudflare-ssh-ca)
   - [配置 AI 运维助手（Responses API）](#配置-ai-运维助手responses-api)
 - [开发说明](#development)
@@ -124,6 +125,7 @@
 - **Theme V4 与液态玻璃交互**：内置 Standard Dark、Standard Light、Cyberpunk 与 Liquid Glass 四款主题，终端抽屉采用悬浮液态分段切换器与物理弹簧滑块；支持渐进动画降级（`prefers-reduced-motion`）与无障碍焦点环。
 - **多套自定义主题与编辑器**：支持在前端管理最多 20 套自定义主题（已登录用户跨设备云同步，匿名用户保存于浏览器本地），配套 [GitHub Pages 可视化主题编辑器](https://newbietan.github.io/CloudSSH/theme-editor/) 实时预览与导出 JSON。
 - **自托管字体、多语言与响应式**：随包分发 Material Symbols Outlined 与 JetBrains Mono 字体/图标，不再依赖 Google Fonts（详见 [字体本地化说明](docs/local-fonts.md)）；内置简体中文、繁體中文与英文切换；已保存 SSH 与 Windows 卡片统一标签筛选、搜索、排序与分页（桌面/平板每页 6 张、手机 3 张），匿名连接支持 AES-256-GCM 本地加密保存最近 5 条记录。
+- **服务器到期与自动续期提醒**：同时覆盖已保存的 Linux（SSH）与 Windows Server（RDP）服务器，支持设置到期日及按月/按季/按年自动续期（按账单锚定日顺延并处理月末日期）；临近 1 天到期/自动续费或已过期时在卡片与顶部汇总栏高亮提醒，支持一键筛选与按到期时间排序；可选配置账户级 **Telegram Bot** 或 **飞书/Lark 官方自定义机器人**，由 `UserDBDO` Alarm 按当地时区 09:00 主动推送汇总通知（凭据经 AES-256-GCM 加密保存，消息仅含服务器名称与到期日）。
 
 ### Windows 远程桌面（内置）
 
@@ -158,7 +160,7 @@ flowchart TB
     subgraph "Cloudflare Edge Network"
         Worker["Worker<br/>路由 + API"]
         SSH_DO["SSHSessionDO<br/>SSH 会话管理"]
-        User_DO["UserDBDO<br/>用户数据 / 片段 / 长期记忆 / 设备"]
+        User_DO["UserDBDO<br/>用户数据 / 片段 / 长期记忆 / 设备 / 到期提醒"]
         Share_DO["SSHShareDO<br/>分享凭证 + 会话审计"]
         MCP_DO["MCPExecutionDO<br/>无头 SSH/SFTP"]
         RdpAuth_DO["RdpAuthorityDO<br/>RDP 设备签名权威"]
@@ -344,6 +346,15 @@ Fork 仓库可使用内置的 `Sync upstream` 工作流同步官方 `main` 分�
 > [!WARNING]
 > 分享链接持有者可使用所有者保存的凭据操作 Shell 与 SFTP，请按临时密码妥善传递。遇到指纹变动或 `keyboard-interactive`/MFA 挑战时会中止；审计保存服务端返回的 PTY 输出（不含原始击键，不可视为目标机强审计），单次审计上限为 5 MiB 或 5,000 条事件，写满或写入失败时将关闭会话。
 
+<a id="expiry-reminders"></a>
+
+### 配置服务器到期与自动续期提醒
+
+已登录用户可为保存的 **Linux（SSH）** 与 **Windows Server（RDP）** 服务器统一管理到期日期与续费提醒：
+
+1. **设置到期日与自动续期**：在添加或编辑服务器表单底部可选填写到期日，并可开启「**是否自动续期**」选择 **按月 / 按季 / 按年** 周期（到期后按账单锚定日自动顺延并兼容月末日期）。剩余 ≤1 天到期/自动续费或已过期时，服务器卡片与列表顶部横幅自动高亮提示，支持点击「查看」快速筛选以及按到期时间排序。
+2. **可选配置外部推送**：点击用户空间右上角提醒图标，按需启用 **Telegram Bot**（Bot Token + Chat ID）或 **飞书/Lark 官方自定义机器人**（仅支持 `open.feishu.cn` / `open.larksuite.com` 域名，支持可选 HMAC-SHA256 签名密钥）并可发送测试推送。系统自动匹配当前浏览器时区，于目标日当地 **09:00** 由 `UserDBDO` Alarm 合并推送汇总消息；所有推送凭据以 AES-256-GCM 加密保存，推送正文仅包含服务器名称与到期日，不含 IP、用户名与密码。
+
 ### 配置目标服务器使用 Cloudflare SSH CA
 
 仅在使用 **Cloudflare Access** 登录 CloudSSH 时可见：浏览器在内存生成临时 ECDSA P-256 密钥，由保护本站的 Access 应用签发短期证书，实现免静态私钥登录（不支持作为跳板机凭据或创建分享）。以 Linux OpenSSH 为例（先替换 `<UNIX_USER>` 和 `<EMAIL_PREFIX>`）：
@@ -462,6 +473,7 @@ CloudSSH/
 | [Leon Xu (@xuthuslei)](https://github.com/xuthuslei)      | 提供 `SSH_MSG_NEWKEYS` 同批报文解析修复（[PR #88](https://github.com/newbietan/CloudSSH/pull/88)）与跳板认证时序修复（[PR #109](https://github.com/newbietan/CloudSSH/pull/109)） |
 | [DAVID TB (@tbdavid2019)](https://github.com/tbdavid2019) | 贡献繁体中文（台灣）界面与本地化词典，扩展前端语言切换与主题编辑器繁中支持（#147）                                       |
 | [Zhao Hailong (@GrothKeiran)](https://github.com/GrothKeiran) | 主站与主题编辑器的字体/图标本地化、图标子集裁剪脚本与清单、许可证及单 HTML 构建适配（[#188](https://github.com/newbietan/CloudSSH/pull/188)） |
+| [vtrois white (@vtroisWhite)](https://github.com/vtroisWhite) | 为 AI 模型列表与 Responses 请求补充默认 `User-Agent`，修复前置网关因缺少 UA 拦截返回 403 的兼容性问题（[PR #243](https://github.com/newbietan/CloudSSH/pull/243)） |
 
 以上名单记录通过 Pull Request 贡献的用户，贡献说明依据 PR 与实际采纳的改动整理。同一贡献者在历史中可能使用过不同的 Git 作者名称或邮箱。完整提交记录请参阅 [GitHub Contributors](https://github.com/newbietan/CloudSSH/graphs/contributors)。欢迎通过 Issue 和 Pull Request 参与项目建设。
 

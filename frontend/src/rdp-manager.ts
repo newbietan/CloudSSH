@@ -1,5 +1,6 @@
 import { RDP_CLIENT_REVISION, RDP_DEFAULT_PORT, isRdpId, isRdpPort, isRdpTunnelHost, parseRdpDirectHost, parseRdpProfile, type RdpCard, type RdpProfile } from '../../src/rdp-schema';
 import { normalizeServerTags } from '../../src/server-tags';
+import { ExpiryFieldsControl } from './expiry-fields';
 import { localizedElement, t, type TranslationKey } from './i18n';
 import { parsePort } from './port';
 
@@ -30,6 +31,8 @@ export class RdpManager {
   private readonly username: HTMLInputElement;
   private readonly domain: HTMLInputElement;
   private readonly password: HTMLInputElement;
+  private readonly expiryContainer = document.createElement('div');
+  private readonly expiryControl: ExpiryFieldsControl;
   private editing?: RdpProfile;
 
   private readonly editNotice = localizedElement('p', 'rdp.editEndsSession');
@@ -112,7 +115,8 @@ export class RdpManager {
     this.setupConnector.type = 'button';
     this.setupConnector.className = 'rdp-connector-action cyber-button text-primary';
     this.setupConnector.onclick = () => { if (this.editing && this.sameTarget(this.editing)) onConnectorSetup?.(this.editing); };
-    parent.replaceChildren(identity, columns, this.access, this.editNotice);
+    this.expiryControl = new ExpiryFieldsControl(this.expiryContainer, 'rdp', () => this.syncEdit());
+    parent.replaceChildren(identity, columns, this.access, this.expiryContainer, this.editNotice);
     for (const event of ['input', 'change']) parent.addEventListener(event, () => this.syncEdit(), { signal: this.requests.signal });
     this.reset();
   }
@@ -171,6 +175,7 @@ export class RdpManager {
     if (row?.hasLogin) void this.loadIdentity(row, generation);
     this.clear.checked = false;
     this.clearLabel.hidden = !row?.hasAccessToken;
+    this.expiryControl.setValue(row?.expiry ?? null);
     this.updateTransport();
     this.syncEdit();
   }
@@ -198,10 +203,7 @@ export class RdpManager {
     }
   }
 
-  get canSubmit(): boolean {
-    if (this.loadingIdentity) return false;
-    const row = this.editing;
-    if (!row) return true;
+  private hasStructuralChanges(row: RdpProfile): boolean {
     return this.name.value.trim() !== row.name || !this.sameTarget(row) ||
       JSON.stringify(normalizeServerTags(this.tags.value)) !== JSON.stringify(row.tags ?? []) ||
       this.username.value.trim() !== (this.identity?.username ?? 'Administrator') ||
@@ -209,12 +211,19 @@ export class RdpManager {
       (this.transport.value === 'tunnel' && (this.clear.checked || !!this.id.value || !!this.secret.value));
   }
 
+  get canSubmit(): boolean {
+    if (this.loadingIdentity) return false;
+    const row = this.editing;
+    if (!row) return true;
+    return this.hasStructuralChanges(row) || !this.expiryControl.isEqualTo(row.expiry ?? null);
+  }
+
   private syncEdit(): void {
     // Enrollment uses the saved destination, not a different, unsaved address or route visible in this form.
     const changedTarget = !!this.editing && !this.sameTarget(this.editing);
     this.setupConnector.disabled = changedTarget;
     this.setupConnector.title = changedTarget ? t('rdp.connectorSaveTargetFirst') : '';
-    this.editNotice.hidden = !this.editing || !this.canSubmit;
+    this.editNotice.hidden = !this.editing || !this.hasStructuralChanges(this.editing);
     this.onChange();
   }
 
@@ -305,6 +314,14 @@ export class RdpManager {
     if (this.loadingIdentity) throw new Error(t('rdp.loadingIdentity'));
     if (!this.canKeepPassword() || this.password.value) {
       input.login = { username: this.username.value.trim(), domain: this.domain.value.trim(), password: this.password.value };
+    }
+    const expiryPayload = this.expiryControl.getPayload();
+    if (editing) {
+      if (!this.expiryControl.isEqualTo(editing.expiry ?? null)) {
+        input.expiry = expiryPayload;
+      }
+    } else if (expiryPayload !== null) {
+      input.expiry = expiryPayload;
     }
     const data = parseRdpProfile(input);
     if (!data) throw new Error(t('rdp.invalid'));

@@ -1,5 +1,6 @@
 import type { LegacyRsaRetry } from '../../src/known-hosts-schema';
 import { AIConfigPanel } from './ai-config';
+import { ExpiryReminderPanel } from './expiry-reminders';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
 import { ConnectionForm } from './auth-form';
@@ -289,6 +290,7 @@ function deactivateTerminalView(): void {
 
 function showAuthSection(): boolean {
   closeAdminGitHubBinding();
+  expiryReminderPanel.close();
   const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement | null;
   if (bindingButton) {
     bindingButton.hidden = true;
@@ -684,9 +686,16 @@ document.getElementById('mobile-snippets-btn')?.addEventListener('click', toggle
 // ==================== AI Agent 面板设置 ====================
 
 const aiConfigPanel = new AIConfigPanel();
+const expiryReminderPanel = new ExpiryReminderPanel((summary) => {
+  serverList?.setRemindDaysBefore(summary.remind_days_before);
+});
 
 document.getElementById('ai-config-btn')?.addEventListener('click', () => {
   aiConfigPanel.show();
+});
+
+document.getElementById('expiry-reminder-btn')?.addEventListener('click', () => {
+  expiryReminderPanel.open();
 });
 
 document.getElementById('mobile-shortcuts-config-btn')?.addEventListener('click', () => {

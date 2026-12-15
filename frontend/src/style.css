@@ -6262,3 +6262,270 @@ html[data-rdp-entry] #app-loading { display: none; }
   font-size: 12px;
   line-height: 1.6;
 }
+
+/* ==================== 服务器到期与续费提醒 ==================== */
+.server-expiry-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-radius: var(--card-radius);
+  border: 1px solid color-mix(in srgb, var(--warning, #f59e0b) 55%, var(--border));
+  background: color-mix(in srgb, var(--warning, #f59e0b) 10%, var(--bg-surface));
+  color: var(--on-surface);
+}
+.server-expiry-banner.hidden {
+  display: none;
+}
+.server-expiry-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.server-expiry-banner-icon {
+  font-size: 18px;
+  color: var(--warning, #f59e0b);
+  flex-shrink: 0;
+}
+.server-expiry-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.server-expiry-filter-active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+/* 卡片差异化高亮：手动到期/已过期 vs 自动续期扣费提醒 */
+.server-card--expiry-expired,
+html[data-component-card] .server-card.server-card--expiry-expired {
+  border-color: color-mix(in srgb, var(--error) 75%, var(--border));
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px color-mix(in srgb, var(--error) 30%, transparent);
+}
+.server-card--expiry-soon,
+html[data-component-card] .server-card.server-card--expiry-soon {
+  border-color: color-mix(in srgb, var(--warning, #f59e0b) 75%, var(--border));
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px color-mix(in srgb, var(--warning, #f59e0b) 28%, transparent);
+}
+.server-card--expiry-auto,
+html[data-component-card] .server-card.server-card--expiry-auto {
+  border-color: color-mix(in srgb, var(--accent-secondary, var(--accent)) 70%, var(--border));
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px color-mix(in srgb, var(--accent-secondary, var(--accent)) 24%, transparent);
+}
+
+.server-expiry-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--control-radius);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.server-expiry-badge--expired {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+}
+.server-expiry-badge--soon {
+  color: var(--warning, #d97706);
+  background: color-mix(in srgb, var(--warning, #f59e0b) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning, #f59e0b) 48%, transparent);
+}
+.server-expiry-badge--auto {
+  color: var(--accent-secondary, var(--accent));
+  background: color-mix(in srgb, var(--accent-secondary, var(--accent)) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-secondary, var(--accent)) 45%, transparent);
+}
+.server-expiry-auto-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border-radius: var(--control-radius);
+  font-size: 9px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+/* 添加/编辑服务器弹窗内的到期字段区（Linux & Windows 共享） */
+.server-expiry-section {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.server-expiry-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+.server-expiry-date-row {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.server-expiry-date-input {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  padding: 4px 8px;
+}
+.server-expiry-auto-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.server-expiry-auto-row.hidden {
+  display: none;
+}
+.server-expiry-switch-label {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--on-surface);
+  cursor: pointer;
+  user-select: none;
+}
+.server-expiry-switch-text {
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.server-expiry-switch-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  margin: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+.server-expiry-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--on-surface) 12%, var(--bg-elevated));
+  transition:
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease;
+  flex-shrink: 0;
+}
+.server-expiry-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  transform: translateX(0);
+  transition:
+    transform var(--motion-fast) ease,
+    background-color var(--motion-fast) ease;
+}
+.server-expiry-switch-input:checked + .server-expiry-switch-track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.server-expiry-switch-input:checked + .server-expiry-switch-track .server-expiry-switch-thumb {
+  background: var(--on-accent);
+  transform: translateX(16px);
+}
+.server-expiry-switch-input:focus-visible + .server-expiry-switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .server-expiry-switch-track,
+  .server-expiry-switch-thumb {
+    transition: none;
+  }
+}
+.server-expiry-cycle-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.server-expiry-cycle-group.hidden {
+  display: none;
+}
+
+/* 账户级到期提醒设置弹窗 */
+.expiry-reminder-top-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+@media (min-width: 520px) {
+  .expiry-reminder-top-grid {
+    grid-template-columns: 1.5fr 1fr;
+  }
+}
+.expiry-reminder-select {
+  border: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  padding: 6px 8px;
+}
+.expiry-reminder-channel-box {
+  padding: 12px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elevated) 70%, transparent);
+}
+.expiry-reminder-channel-box.hidden {
+  display: none;
+}
+.expiry-reminder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 4px;
+}
+.expiry-reminder-actions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+@media (max-width: 520px) {
+  .expiry-reminder-actions {
+    flex-direction: column-reverse;
+  }
+  .expiry-reminder-actions button {
+    width: 100%;
+    min-height: 44px;
+  }
+}

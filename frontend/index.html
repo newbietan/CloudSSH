@@ -255,6 +255,25 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
               >
             </button>
             <button
+              id="expiry-reminder-btn"
+              type="button"
+              class="user-space-menu-action hover:opacity-80 transition-opacity cursor-pointer p-1 flex items-center justify-center"
+              data-i18n-title="expiryReminder.title"
+              data-i18n-aria-label="expiryReminder.title"
+              aria-label="到期提醒设置"
+              title="到期提醒设置"
+            >
+              <span
+                class="material-symbols-outlined"
+                style="font-variation-settings: 'FILL' 0"
+                aria-hidden="true"
+                >notifications</span
+              >
+              <span class="user-space-action-label" data-i18n="expiryReminder.title"
+                >到期提醒设置</span
+              >
+            </button>
+            <button
               id="mobile-shortcuts-config-btn"
               type="button"
               class="user-space-menu-action mobile-only hover:opacity-80 transition-opacity cursor-pointer p-1 flex items-center justify-center"
@@ -456,6 +475,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                     <option value="recent" data-i18n="server.sortRecent">最近连接</option>
                     <option value="updated" data-i18n="server.sortUpdated">最近修改</option>
                     <option value="created" data-i18n="server.sortCreated">添加时间</option>
+                    <option value="expiry" data-i18n="server.sortExpiry">到期时间</option>
                     <option value="name" data-i18n="server.sortName">名称 (A-Z)</option>
                   </select>
                 </div>
@@ -464,6 +484,25 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             <div id="server-list-notice" class="hidden mb-3 text-sm text-muted">
               <span id="server-list-status" role="status"></span>
               <button type="button" id="server-list-retry" class="cyber-button text-primary" data-i18n="app.retry">重试</button>
+            </div>
+            <!-- 服务器到期/自动续费汇总提示栏（仅在存在提醒项时显示） -->
+            <div
+              id="server-expiry-banner"
+              class="server-expiry-banner hidden mb-4"
+              role="status"
+              aria-live="polite"
+            >
+              <div class="server-expiry-banner-main">
+                <span class="material-symbols-outlined server-expiry-banner-icon" aria-hidden="true">warning</span>
+                <span id="server-expiry-banner-text" class="text-xs font-bold"></span>
+              </div>
+              <div class="server-expiry-banner-actions">
+                <button
+                  type="button"
+                  id="server-expiry-banner-filter"
+                  class="cyber-button px-2.5 py-1 text-[11px] font-bold"
+                ></button>
+              </div>
             </div>
             <!-- 服务器卡片网格 -->
             <div
@@ -1011,6 +1050,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             </div>
             </section>
             </div>
+            <div id="server-ssh-expiry-section"></div>
             </fieldset>
             <fieldset id="server-rdp-fields" class="server-kind-fields hidden" disabled></fieldset>
             </div>
