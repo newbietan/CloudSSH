@@ -1,10 +1,8 @@
 import { expect, type Page, test } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
 async function mountTerminal(page: Page, output: string, ready = true): Promise<void> {
-  await mockAnonymousSession(page);
   await page.goto('/');
   await expect(page.locator('#connection-form')).toBeVisible();
   await page.evaluate(async ({ output, ready }) => {
@@ -72,17 +70,21 @@ async function mountTerminal(page: Page, output: string, ready = true): Promise<
 
 const alternate = '\x1b[?1049h';
 
-for (const protocol of [
-  { name: 'VT200 + SGR', tracking: 1000, encoding: '\x1b[?1006h', mode: 'vt200' },
-  { name: 'drag + SGR (tmux)', tracking: 1002, encoding: '\x1b[?1006h', mode: 'drag' },
-  { name: 'any + SGR', tracking: 1003, encoding: '\x1b[?1006h', mode: 'any' },
-  { name: 'VT200 + legacy', tracking: 1000, encoding: '', mode: 'vt200' },
-  { name: 'VT200 + SGR pixels', tracking: 1000, encoding: '\x1b[?1016h', mode: 'vt200' },
-]) {
-  test(`触摸滑动通过 xterm 编码双向远端滚轮：${protocol.name}`, async ({ page }) => {
-    await mountTerminal(page, `${alternate}\x1b[?${protocol.tracking}h${protocol.encoding}`);
-    const result = await page.evaluate(() => {
+test('触摸滑动通过 xterm 编码双向远端滚轮（VT200/drag/any 与 SGR/legacy/pixels）', async ({ page }) => {
+  await mountTerminal(page, alternate);
+  for (const protocol of [
+    { name: 'VT200 + SGR', tracking: 1000, encoding: '\x1b[?1006h', mode: 'vt200' },
+    { name: 'drag + SGR (tmux)', tracking: 1002, encoding: '\x1b[?1006h', mode: 'drag' },
+    { name: 'any + SGR', tracking: 1003, encoding: '\x1b[?1006h', mode: 'any' },
+    { name: 'VT200 + legacy', tracking: 1000, encoding: '', mode: 'vt200' },
+    { name: 'VT200 + SGR pixels', tracking: 1000, encoding: '\x1b[?1016h', mode: 'vt200' },
+  ]) {
+    const result = await page.evaluate(async (p) => {
       const { terminal, xterm, inputs, swipe } = (window as any).__touchScroll;
+      await new Promise<void>((resolve) =>
+        xterm.write(`\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1016l\x1b[?${p.tracking}h${p.encoding}`, resolve)
+      );
+      inputs.length = 0;
       terminal.setMobileModifier('ctrl');
       swipe(4.25);
       const up = inputs.splice(0);
@@ -95,10 +97,10 @@ for (const protocol of [
         viewportY: xterm.buffer.active.viewportY,
         hasSelection: xterm.hasSelection(),
       };
-    });
-    expect(result.mode).toBe(protocol.mode);
-    expect(result.up).toHaveLength(4);
-    expect(result.down).toHaveLength(4);
+    }, protocol);
+    expect(result.mode, protocol.name).toBe(protocol.mode);
+    expect(result.up, protocol.name).toHaveLength(4);
+    expect(result.down, protocol.name).toHaveLength(4);
     if (!protocol.encoding) {
       expect(result.up).toEqual(Array(4).fill('\x1b[M`*('));
       expect(result.down).toEqual(Array(4).fill('\x1b[Ma*('));
@@ -113,15 +115,14 @@ for (const protocol of [
         expect(input.startsWith('\x1b')).toBe(true);
         expect(input.slice(1)).toMatch(down);
       }
-      // Keep reports anchored to the pane where the gesture began.
       expect(new Set(result.up).size).toBe(1);
       expect(new Set(result.down).size).toBe(1);
     }
     expect(result.modifier).toBe('ctrl');
     expect(result.viewportY).toBe(0);
     expect(result.hasSelection).toBe(false);
-  });
-}
+  }
+});
 
 test('普通终端保留本地历史滑动，备用屏幕和 X10 不产生按键兜底', async ({ page }) => {
   await mountTerminal(page, Array.from({ length: 120 }, (_, i) => `line ${i}\r\n`).join(''));

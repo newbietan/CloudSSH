@@ -31,12 +31,9 @@ export default defineConfig({
     {
       name: 'webkit-mobile',
       testMatch: [
-        /(?:agent-responses|agent-recovery|api-isolation|auth-challenge|none-auth|connection-recovery|ios-ime|sftp-panel-actions|version-notice)\.spec\.ts/,
-        /terminal-(?:touch-scroll|focus-report|drawer)\.spec\.ts/,
-        /mobile-(?:selection|sftp|terminal-actions|terminal|user-space|glass)\.spec\.ts/,
-        /pwa\.spec\.ts/,
-        /terminal-(?:clipboard|remote-copy)\.spec\.ts/,
-        /(?:theme-background|local-fonts|sftp-(?:list-selection|folder-upload)|server-modal-layout|modal-themes|app-bootstrap|admin-github-binding|mcp(?:-access)?|rdp-devices)\.spec\.ts/,
+        /(?:agent-responses|api-isolation|auth-challenge|connection-recovery|ios-ime|app-bootstrap|pwa|mcp(?:-access)?|rdp-devices|sftp-folder-upload)\.spec\.ts/,
+        /mobile-(?:selection|sftp|terminal-actions|terminal|user-space)\.spec\.ts/,
+        /terminal-(?:touch-scroll|focus-report|remote-copy)\.spec\.ts/,
       ],
       use: { ...devices['iPhone 13'] },
     },

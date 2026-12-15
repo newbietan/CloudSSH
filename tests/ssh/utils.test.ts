@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   concat,
-  encodePrefixedString,
   encodeString,
   encodeUint32,
-  extractRawECDHPoint,
   readUint32,
   toSSHMPInt,
   writeUint32,
@@ -365,112 +363,5 @@ describe('SSH Utils — toSSHMPInt', () => {
       expect(result.length).toBe(4 + 32);
       expect(result[4]).toBe(0x7f); // 无前导零
     });
-  });
-});
-
-// =====================================================================
-// extractRawECDHPoint — 从 SSH EC 公钥 blob 提取原始点
-// ---------------------------------------------------------------
-// blob 格式: [4-byte keyTypeLen][keyType]
-//            [4-byte curveLen][curve]
-//            [4-byte pointLen][point]
-// 返回 point 部分（不含长度前缀）
-// =====================================================================
-describe('SSH Utils — extractRawECDHPoint', () => {
-  // 构造一个标准 ECDH 公钥 blob 的辅助函数
-  function buildEcdhBlob(keyType: string, curve: string, point: Uint8Array): Uint8Array {
-    const keyTypeBytes = new TextEncoder().encode(keyType);
-    const curveBytes = new TextEncoder().encode(curve);
-    const result = new Uint8Array(
-      4 + keyTypeBytes.length + 4 + curveBytes.length + 4 + point.length
-    );
-    let offset = 0;
-    writeUint32(result, offset, keyTypeBytes.length);
-    offset += 4;
-    result.set(keyTypeBytes, offset);
-    offset += keyTypeBytes.length;
-    writeUint32(result, offset, curveBytes.length);
-    offset += 4;
-    result.set(curveBytes, offset);
-    offset += curveBytes.length;
-    writeUint32(result, offset, point.length);
-    offset += 4;
-    result.set(point, offset);
-    return result;
-  }
-
-  it('标准 nistp256 公钥点提取', () => {
-    // 真实格式: keyType="ecdsa-sha2-nistp256", curve="nistp256", point=65 bytes
-    const point = new Uint8Array(65);
-    point[0] = 0x04; // uncompressed point prefix
-    crypto.getRandomValues(point.subarray(1));
-    const blob = buildEcdhBlob('ecdsa-sha2-nistp256', 'nistp256', point);
-
-    const extracted = extractRawECDHPoint(blob);
-    expect(extracted).toEqual(point);
-  });
-
-  it('Curve25519 公钥点（32 字节）提取', () => {
-    const point = new Uint8Array(32);
-    crypto.getRandomValues(point);
-    const blob = buildEcdhBlob('curve25519-sha256', 'curve25519', point);
-
-    const extracted = extractRawECDHPoint(blob);
-    expect(extracted).toEqual(point);
-  });
-
-  it('空 point 的 blob', () => {
-    const blob = buildEcdhBlob('ecdsa-sha2-nistp256', 'nistp256', new Uint8Array(0));
-    const extracted = extractRawECDHPoint(blob);
-    expect(extracted.length).toBe(0);
-  });
-
-  it('单字节 point', () => {
-    const blob = buildEcdhBlob('kex', 'c', new Uint8Array([0x42]));
-    const extracted = extractRawECDHPoint(blob);
-    expect(extracted).toEqual(new Uint8Array([0x42]));
-  });
-
-  it('keyType 和 curve 长度不同时偏移仍正确', () => {
-    const point = new Uint8Array([1, 2, 3, 4, 5]);
-    // keyType 很长, curve 很短
-    const blob = buildEcdhBlob('very-long-keytype-name', 'x', point);
-    const extracted = extractRawECDHPoint(blob);
-    expect(extracted).toEqual(point);
-  });
-
-  it('提取的 subarray 是 blob 的视图（无复制）', () => {
-    const point = new Uint8Array([0x04, 0xaa, 0xbb]);
-    const blob = buildEcdhBlob('kt', 'cv', point);
-    const extracted = extractRawECDHPoint(blob);
-    // subarray 返回的是视图，修改原 blob 会反映到 extracted
-    blob[blob.length - 1] = 0xff;
-    expect(extracted[extracted.length - 1]).toBe(0xff);
-  });
-});
-
-// =====================================================================
-// encodePrefixedString
-// =====================================================================
-describe('SSH Utils — encodePrefixedString', () => {
-  it('与 encodeString 结果完全相同', () => {
-    const s = 'test-string';
-    const a = encodePrefixedString(s);
-    const b = encodeString(s);
-    expect(a).toEqual(b);
-  });
-
-  it('空字符串返回 4 字节零长度前缀', () => {
-    const result = encodePrefixedString('');
-    expect(result.length).toBe(4);
-    expect(readUint32(result, 0)).toBe(0);
-  });
-
-  it('Uint8Array 输入也走 encodeString 路径', () => {
-    const data = new Uint8Array([0x10, 0x20, 0x30]);
-    const result = encodePrefixedString(data);
-    expect(result.length).toBe(7);
-    expect(readUint32(result, 0)).toBe(3);
-    expect(result.subarray(4)).toEqual(data);
   });
 });

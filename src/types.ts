@@ -187,7 +187,7 @@ export interface Env {
   USER_DB: DurableObjectNamespace;
   SSH_SHARE: DurableObjectNamespace;
   IDLE_TIMEOUT?: string;
-  /** Optional 32-byte lowercase hex secret; enables the opt-in WebRTC RDP A/B prototype. */
+  /** Deployment-local RDP device-envelope signing root Durable Object. */
   RDP_AUTHORITY?: DurableObjectNamespace;
   TURNSTILE_SECRET?: string;
   TURNSTILE_SITEKEY?: string;

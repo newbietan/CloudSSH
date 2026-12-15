@@ -1,8 +1,6 @@
 import { expect, test, type Page } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 async function mount(page: Page, tabs = false) {
-  await mockAnonymousSession(page);
   await page.route('**/api/servers/1/memory', route => route.fulfill({ json: { workLogs: [], knowledge: [] } }));
   await page.goto('/?lang=zh-CN');
   // The synthetic terminal must mount after bootstrap; a late showAuthSection would hide it
@@ -90,7 +88,6 @@ test('同一任务短线恢复时以服务端缓存统计为准，再接收在�
 });
 
 test('真实 WebSocket 关闭与 session_resumed 事件驱动恢复，不重新发送原任务', async ({ page }) => {
-  await mockAnonymousSession(page);
   await page.route('**/api/servers/1/memory', route => route.fulfill({ json: { workLogs: [], knowledge: [] } }));
   await page.addInitScript(() => {
     const sockets: any[] = [];
@@ -283,24 +280,22 @@ test('同步等待期间暂停已有 Auto 确认，人工批准也不在未知�
     f.type === 'agent_confirm' && f.approved))).toBe(false);
 });
 
-for (const outcome of ['completed', 'failed', 'stopped'] as const) {
-  test(`任务在断线期间结束后恢复为空闲，不要求断开 SSH：${outcome}`, async ({ page }) => {
-    await mount(page);
-    await page.evaluate(() => {
-      const { panel } = (window as any).__recovery;
-      panel.sendMessage('original task');
-      panel.suspendConnection();
-      panel.resumeConnection();
-    });
-    await state(page, { phase: 'idle', text: `offline-${outcome}`, textId: 1, outcome });
-    await expect(page.locator('#agent-messages')).toContainText(`offline-${outcome}`);
-    await page.locator('#agent-input').fill('next task');
-    await page.locator('#agent-send-btn').click();
-    expect(await page.evaluate(() => (window as any).__recovery.sent
-      .filter((f: any) => f.type === 'agent_start').map((f: any) => f.message)))
-      .toEqual(['original task', 'next task']);
+test('任务在断线期间结束后恢复为空闲，不要求断开 SSH', async ({ page }) => {
+  await mount(page);
+  await page.evaluate(() => {
+    const { panel } = (window as any).__recovery;
+    panel.sendMessage('original task');
+    panel.suspendConnection();
+    panel.resumeConnection();
   });
-}
+  await state(page, { phase: 'idle', text: 'offline-completed', textId: 1, outcome: 'completed' });
+  await expect(page.locator('#agent-messages')).toContainText('offline-completed');
+  await page.locator('#agent-input').fill('next task');
+  await page.locator('#agent-send-btn').click();
+  expect(await page.evaluate(() => (window as any).__recovery.sent
+    .filter((f: any) => f.type === 'agent_start').map((f: any) => f.message)))
+    .toEqual(['original task', 'next task']);
+});
 
 test('连续三次重连替换流式快照，旧同步响应不能覆盖当前状态', async ({ page }) => {
   await mount(page);

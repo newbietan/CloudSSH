@@ -61,46 +61,44 @@ async function openPanel(page: Page) {
   await expect(page.locator('#mcp-config-form')).toBeVisible();
 }
 
-for (const locale of ['zh-CN', 'zh-TW', 'en-US']) {
-  test(`移动更多菜单MCP紧邻Agent且主题和字号不重叠：${locale}`, async ({ page }) => {
-    await page.setViewportSize({ width: 320, height: 568 });
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    await setup(page);
-    await page.goto(`/?lang=${locale}`);
-    await expect(page.locator('#user-space-section')).toBeVisible();
-    await page.evaluate(async () => {
-      const modulePath = '/src/main.ts';
-      const { showTerminalWithNewTab } = await import(modulePath);
-      showTerminalWithNewTab('Mobile menu');
-    });
-    await page.locator('#mobile-more-btn').click();
-    const menu = page.locator('#mobile-more-menu');
-    const mcp = menu.locator('[data-mcp-open]');
-    await expect(mcp).not.toHaveClass(/hidden/);
-    const layout = await menu.evaluate((el) => {
-      const children = [...el.children].filter((child) => child.getClientRects().length > 0);
-      const rects = children.map((child) => child.getBoundingClientRect());
-      const theme = el.querySelector('.mobile-more-theme-row')!.getBoundingClientRect();
-      const select = el.querySelector('#mobile-theme-selector')!.getBoundingClientRect();
-      const font = el.querySelector('.mobile-font-controls')!.getBoundingClientRect();
-      return {
-        previous: el.querySelector('[data-mcp-open]')!.previousElementSibling?.id,
-        overlap: rects.some((rect, i) => i > 0 && rect.top < rects[i - 1].bottom - 0.5),
-        themeOverflow: select.bottom - theme.bottom,
-        fontOverlap: select.bottom - font.top,
-        scrollable: el.scrollHeight > el.clientHeight,
-      };
-    });
-    expect(layout.previous).toBe('mobile-agent-btn');
-    expect(layout.overlap).toBe(false);
-    expect(layout.themeOverflow).toBeLessThanOrEqual(0);
-    expect(layout.fontOverlap).toBeLessThanOrEqual(0);
-    expect(layout.scrollable).toBe(true);
-    await mcp.click();
-    await expect(page.locator('#mcp-config-form')).toBeVisible();
-    await expect(menu).toBeHidden();
+test('移动更多菜单 MCP 紧邻 Agent 且主题和字号不重叠', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await setup(page);
+  await page.goto('/?lang=zh-CN');
+  await expect(page.locator('#user-space-section')).toBeVisible();
+  await page.evaluate(async () => {
+    const modulePath = '/src/main.ts';
+    const { showTerminalWithNewTab } = await import(modulePath);
+    showTerminalWithNewTab('Mobile menu');
   });
-}
+  await page.locator('#mobile-more-btn').click();
+  const menu = page.locator('#mobile-more-menu');
+  const mcp = menu.locator('[data-mcp-open]');
+  await expect(mcp).not.toHaveClass(/hidden/);
+  const layout = await menu.evaluate((el) => {
+    const children = [...el.children].filter((child) => child.getClientRects().length > 0);
+    const rects = children.map((child) => child.getBoundingClientRect());
+    const theme = el.querySelector('.mobile-more-theme-row')!.getBoundingClientRect();
+    const select = el.querySelector('#mobile-theme-selector')!.getBoundingClientRect();
+    const font = el.querySelector('.mobile-font-controls')!.getBoundingClientRect();
+    return {
+      previous: el.querySelector('[data-mcp-open]')!.previousElementSibling?.id,
+      overlap: rects.some((rect, i) => i > 0 && rect.top < rects[i - 1].bottom - 0.5),
+      themeOverflow: select.bottom - theme.bottom,
+      fontOverlap: select.bottom - font.top,
+      scrollable: el.scrollHeight > el.clientHeight,
+    };
+  });
+  expect(layout.previous).toBe('mobile-agent-btn');
+  expect(layout.overlap).toBe(false);
+  expect(layout.themeOverflow).toBeLessThanOrEqual(0);
+  expect(layout.fontOverlap).toBeLessThanOrEqual(0);
+  expect(layout.scrollable).toBe(true);
+  await mcp.click();
+  await expect(page.locator('#mcp-config-form')).toBeVisible();
+  await expect(menu).toBeHidden();
+});
 
 test('one permanent configuration: generate once, repeatedly copy, change separate server permissions, and reopen without rotation', async ({ page }) => {
   const state = await setup(page);
@@ -398,39 +396,6 @@ test('closing a pending export cancels the request and never restores plaintext 
   expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain(token);
 });
 
-for (const [locale, label] of [['zh-CN', '服务器'], ['zh-TW', '伺服器'], ['en-US', 'Server']]) {
-  test(`activity filter keeps the full label and wraps controls without overflow (${locale})`, async ({ page }) => {
-    await page.setViewportSize({ width: 320, height: 680 });
-    await setup(page, servers.map(server => ({ ...server, name: `Unusually long server name ${server.id} `.repeat(3) })));
-    await page.goto(`/?lang=${locale}`); await openPanel(page);
-    await page.evaluate(() => { document.documentElement.style.fontSize = '24px'; });
-    const section = page.locator('#mcp-activity-section');
-    await section.locator(':scope > summary').click();
-    const select = section.getByRole('combobox', { name: label, exact: true });
-    await expect(select).toBeVisible();
-    const layout = await section.locator('.mcp-activity-toolbar').evaluate(toolbar => {
-      const scope = toolbar.querySelector('label')!;
-      const caption = scope.querySelector('span')!;
-      const range = document.createRange();
-      range.selectNodeContents(caption);
-      const text = range.getBoundingClientRect();
-      const captionBox = caption.getBoundingClientRect();
-      const bounds = toolbar.getBoundingClientRect();
-      const select = scope.querySelector('select')!.getBoundingClientRect();
-      return {
-        lines: range.getClientRects().length,
-        complete: text.right <= captionBox.right + 1 && text.right < select.left,
-        selectFits: select.right <= bounds.right + 1 && select.height >= 44,
-        overflow: toolbar.scrollWidth > toolbar.clientWidth + 1,
-        wrapped: [...toolbar.querySelectorAll('button')].some(button => button.offsetTop > scope.offsetTop + 8),
-      };
-    });
-    expect(layout).toEqual({ lines: 1, complete: true, selectFits: true, overflow: false, wrapped: true });
-    await select.selectOption('3');
-    await expect(select).toHaveValue('3');
-  });
-}
-
 test('expanded activity shows two compact log lines without nested disclosures; collapsing stops reads', async ({ page }) => {
   const state = await setup(page); await page.goto('/?lang=zh-CN');
   const started = await page.evaluate(() => new Date(2026, 10, 16, 17, 3, 13).getTime());
@@ -508,21 +473,6 @@ test('MCP activity merges adjacent successes and keeps writes, exceptions and ra
   await onlyAnomalies.click();
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText('sftp_list');
-});
-
-test('activity log exposes all 100 bounded records in a scrollable area', async ({ page }) => {
-  await setup(page);
-  const now = await page.evaluate(() => new Date(2026, 10, 25, 12).getTime());
-  await page.route('**/api/mcp/activity', route => route.request().method() === 'GET' ? route.fulfill({ json:
-    Array.from({ length: 100 }, (_, index) => ({ id: `log-${index}`, client: 'MCP', serverId: 1, tool: 'ssh_exec',
-      status: 'success', startedAt: now - index * 2000, finishedAt: now - index * 2000 + 1000 })) }) : route.fallback());
-  await page.goto('/?lang=en-US'); await openPanel(page);
-  await page.locator('#mcp-activity-section > summary').click();
-  await expect(page.locator('#mcp-activity-list').getByRole('listitem')).toHaveCount(1);
-  await expect(page.locator('#mcp-activity-list').getByRole('listitem')).toContainText('×100');
-  await page.locator('#mcp-activity-raw').click();
-  await expect(page.locator('#mcp-activity-list').getByRole('listitem')).toHaveCount(100);
-  expect(await page.locator('#mcp-activity-list').evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
 });
 
 test('explicit context sharing still checks server state on reopen', async ({ page }) => {

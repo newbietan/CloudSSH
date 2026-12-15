@@ -239,11 +239,6 @@ export class LiquidSegmentedThemeControl {
     this.updateLensPosition(false);
   }
 
-  /** 移除自定义主题项（保留空实现以兼容历史接口，多主题模式下不再移除非活跃项） */
-  public removeCustomButton(): void {
-    // 保持 Custom 按钮默认常驻
-  }
-
   public destroy(): void {
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();

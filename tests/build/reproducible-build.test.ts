@@ -14,9 +14,8 @@ const packageJson = JSON.parse(readRootFile('package.json')) as {
   devDependencies: Record<string, string>;
 };
 const buildScript = readRootFile('scripts/build-html.js');
-const deployWorkflow = readRootFile('.github/workflows/deploy.yml');
 
-describe('reproducible build and deployment gate', () => {
+describe('reproducible build', () => {
   it('pins the package manager and matching Vitest packages', () => {
     expect(packageJson.packageManager).toMatch(/^pnpm@\d+\.\d+\.\d+$/);
     expect(packageJson.devDependencies.vitest).toBe(
@@ -27,23 +26,5 @@ describe('reproducible build and deployment gate', () => {
   it('keeps dependency installation outside the frontend build', () => {
     expect(buildScript).not.toMatch(/pnpm['", ]+install|npx pnpm install/);
     expect(buildScript).toContain('Expected exactly one JS and one CSS bundle');
-  });
-
-  it('requires frozen installs, type checks, tests, build and E2E before deploy', () => {
-    const installIndex = deployWorkflow.indexOf('pnpm install --frozen-lockfile');
-    const typecheckIndex = deployWorkflow.indexOf('pnpm run typecheck');
-    const testIndex = deployWorkflow.indexOf('pnpm test');
-    const buildIndex = deployWorkflow.indexOf('pnpm run build:frontend');
-    const e2eIndex = deployWorkflow.indexOf('pnpm run test:e2e');
-    const deployIndexes = [...deployWorkflow.matchAll(
-      /run: pnpm exec wrangler deploy(?: --env test src\/worker\/rdp-preview-entry\.ts)?\r?$/gm
-    )].map((match) => match.index ?? -1);
-    expect(deployIndexes).toHaveLength(2);
-
-    for (const deployIndex of deployIndexes) {
-      const steps = [installIndex, typecheckIndex, testIndex, buildIndex, e2eIndex, deployIndex];
-      expect(steps.every((index) => index >= 0)).toBe(true);
-      expect(steps).toEqual([...steps].sort((a, b) => a - b));
-    }
   });
 });

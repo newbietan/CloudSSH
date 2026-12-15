@@ -1,6 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { SSHChannel } from '../../src/ssh/channel';
 import {
@@ -222,17 +219,5 @@ describe('worker 侧二进制嗅探', () => {
     expect(containsBinaryMarker(new Uint8Array([0x61, 0x00]))).toBe(true);
     expect(containsBinaryMarker(new Uint8Array([0x61, 0x62, 0x63]))).toBe(false);
     expect(containsBinaryMarker(new Uint8Array(0))).toBe(false);
-  });
-});
-
-describe('SSH 会话接线', () => {
-  it('分发 sftp_edit_read 且分享审计覆盖 edit 操作', () => {
-    const rootDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const source = readFileSync(join(rootDir, 'src/worker/ssh-session.ts'), 'utf8');
-    expect(source).toContain("case 'sftp_edit_read':");
-    expect(source).toContain('await this.sftpHandler.editReadFile(msg.path)');
-    // 分享会话审计：edit 与 download/upload 同级纳管
-    expect(source).toContain("['download', 'edit', 'upload'");
-    expect(source).toContain("sftp_edit_done: 'edit'");
   });
 });

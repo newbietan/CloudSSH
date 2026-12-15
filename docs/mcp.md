@@ -36,8 +36,8 @@ Cloudflare 运行时的原生 `ctx.access`（含有效 `aud`）代表本次 Work
 
 ## 保存与权限修改
 
-- 个人令牌和 Access 凭据按账户使用既有 AES-GCM 机制加密保存在 UserDB SQLite；打开面板只读权限等元数据，明确点击复制时才通过已登录的 POST 接口解密返回。
-- 这是可回读加密，不再是旧版“只保存令牌摘要”和“Access 凭据不上传”的模式。根密钥仍在同一数据库的 `system_config.encryption_secret`，**不是独立 Secret/KMS，也不能抵御整库或运行时失陷**。
+- 个人令牌和 Access 凭据按账户使用既有 AES-GCM 机制加密保存在 UserDB SQLite（可回读）；打开面板只读权限等元数据，明确点击复制时才通过已登录的 POST 接口解密返回。根密钥仍在同一数据库的 `system_config.encryption_secret`，**不是独立 Secret/KMS，也不能抵御整库或运行时失陷**。
+- 首次生成配置是幂等的，即使并发点击也只产生一份配置；修改权限、凭据或重新打开窗口不会生成第二个令牌。
 - 不写入浏览器 localStorage/sessionStorage。关闭窗口、退出、换号或认证模式变化会销毁本地明文及中止请求；用户主动复制后的系统剪贴板由用户管理。
 - 「服务器权限」首次配置时展开，之后打开设置只显示已授权台数。展开可按名称或标签搜索；桌面按列对照四项权限，手机点服务器行查看或修改。筛选「已授权 / 未授权」以**上次保存**为准，不会在勾选第一项后突然移走正在编辑的服务器。
 - 勾选只更新草稿：搜索、切换筛选、收起列表或旋转屏幕都不会丢失修改。顶部预览保存后的授权台数，底部「保存修改」统计修改过的**服务器数**而不是勾选次数；只有显式保存才会一次提交完整草稿（包括当前看不见的服务器）。关闭整个设置窗口会放弃未保存的修改，令牌不变。未改动时按钮禁用，改动后启用，恢复原值或保存成功后重新禁用；首次生成不受此限制。服务端逐次检查当前授权，命令/SFTP 在握手后、真正执行前再次核对；权限保存后尽力关闭原执行池，在途操作已经发生的副作用不会回滚。
@@ -51,10 +51,6 @@ Cloudflare 运行时的原生 `ctx.access`（含有效 `aud`）代表本次 Work
 在已配置的 MCP 设置中点击「轮换 MCP 密钥」并确认。旧密钥在提交成功后立即失效，没有宽限期；请重新复制 MCP 配置并更新所有使用旧密钥的客户端。服务器权限、Cloudflare Access Service Token、请求限额和操作记录不会改变，不会替你保存未提交的修改。
 
 轮换后系统会尽力关闭旧密钥对应的 MCP 执行连接。已经发往远端的操作可能完成或中断，取消不保证回滚，也不会中断浏览器中的普通 SSH 终端。若没有收到轮换结果，先复制并核对当前配置，不要连续点击轮换。
-
-### 从旧版迁移
-
-旧版只有令牌摘要，无法恢复原始明文。升级后旧版多令牌不再通过新验证器；面板会提示首次生成新的唯一配置并更新客户端，生成后清理该账户旧令牌记录。此后生成请求是幂等的，即使并发点击也只有一份配置；修改权限、凭据或重新打开窗口不会生成第二个令牌。
 
 ## 工具与边界
 
@@ -111,7 +107,7 @@ Cloudflare 运行时的原生 `ctx.access`（含有效 `aud`）代表本次 Work
 
 沿用 `MCP_EXECUTION → MCPExecutionDO` 绑定和 `v3` migration，不删除 Worker，不改写旧 migration。账户设置新增 `mcp_configs` SQLite 表，`user_id` 主键确保单配置；应用 schema 幂等创建，不需要新的 DO migration。缺少绑定时 MCP 返回 503，原网页 SSH 行为不变。
 
-管理接口：`GET/POST/PUT /api/mcp/config` 读取元数据、首次幂等生成、修改授权；`POST /api/mcp/config/credentials` 明确导出加密保存的客户端凭据；`POST /api/mcp/config/rotate` 仅接受所有者的已登录同源请求，传入当前元数据 `id` 作为 `{ "expectedId": "…" }`，原子替换后仅返回新的 `{ "id": "…" }`，若版本冲突返回 409。不新增数据库迁移，不提供 DELETE。旧 `/api/mcp/tokens` 不再使用。终端上下文与近期活动接口保持不变。
+管理接口：`GET/POST/PUT /api/mcp/config` 读取元数据、首次幂等生成、修改授权；`POST /api/mcp/config/credentials` 明确导出加密保存的客户端凭据；`POST /api/mcp/config/rotate` 仅接受所有者的已登录同源请求，传入当前元数据 `id` 作为 `{ "expectedId": "…" }`，原子替换后仅返回新的 `{ "id": "…" }`，若版本冲突返回 409。不提供 DELETE；终端上下文与近期活动接口位于 `/api/mcp/context` 与 `/api/mcp/activity`。
 
 ## English summary
 
@@ -123,6 +119,4 @@ Access admission is separate from browser identity. The exact `/mcp` endpoint re
 
 The personal token and optional site Access Service Token are stored recoverably with the existing account AES-GCM mechanism. The root key remains in the same database, not an independent KMS. Opening settings fetches metadata only; an explicit copy POST decrypts credentials, with no plaintext preview. No browser storage is used, and closing or changing identity/auth mode discards local plaintext. Protect the personal key and your private client configuration. Cloudflare Service Token expiry is separate: update its credentials and copy again when necessary.
 
-Legacy digest-only tokens cannot be recovered and are no longer accepted. Generate the new singleton once and update the client; subsequent generation calls are idempotent. Tool discovery is a union, but authorization is enforced per server and rechecked before dispatch. Permission edits stop old pools best effort, never roll back remote effects.
-
-MCP settings and the built-in Agent share assistant-ui.css components for surfaces, headers, inputs, actions and footers, not only theme colors. Save stays disabled for unchanged saved permissions and becomes disabled again after restoration or a successful save. The theme-adaptive compact window keeps the activity section collapsed initially. Expanding it shows up to 100 compact monospace log lines with a time range, server, status and tool, without per-record disclosures. Reads/polling happen only while expanded and visible. Independent non-PTY exec/SFTP, explicit short-lived terminal output sharing, strict host trust, Access edge admission and bounded operation budgets remain unchanged.
+Initial configuration generation is idempotent. Tool discovery is a union, but authorization is enforced per server and rechecked before dispatch. Permission edits stop old pools best effort and never roll back remote effects. The compact settings modal keeps the activity log collapsed initially, showing up to 100 recent entries and polling only while expanded and visible. Independent non-PTY exec/SFTP, explicit short-lived terminal output sharing, strict host trust, Access edge admission, and bounded operation budgets apply across all calls.

@@ -1,8 +1,14 @@
 # 移动端交互说明
 
-## 安装到主屏幕
+## 安装到主屏幕（PWA）
 
-在 HTTPS 首页选择「安装 CloudSSH」。iOS 和 iPadOS 使用 Safari 共享菜单，Android 使用 Chrome 的安装选项。独立窗口沿用网页账号与功能，后台切回时会检查当前列表身份，断网启动时仅提供重试页。详见[安装步骤和原生预览版迁移说明](mobile-demo.md)。
+CloudSSH 通过浏览器提供移动端，无需独立原生客户端、签名或额外设备配对。设备主屏幕图标始终打开部署实例的 HTTPS 根路径，沿用网页账号与云端服务器。
+
+1. **安装入口**：在 iPhone、iPad 或 Android 打开实例 HTTPS 首页时，登录页和已登录用户的「更多」菜单提供「安装 CloudSSH」（电脑端和已安装独立窗口不显示该入口）。
+2. **iPhone / iPad**：在 Safari 点「共享」→「添加到主屏幕」，如提供「作为网页 App 打开」请开启后添加（详见 [Apple 指南](https://support.apple.com/zh-cn/guide/iphone/iphea86e5236/ios)）。
+3. **Android / 桌面**：在 Android Chrome 点「安装 CloudSSH」或浏览器菜单「添加到主屏幕 / 安装应用」；桌面端由浏览器地址栏安装图标提供。每个自托管域名独立安装与登录，首次以独立窗口启动可能需要重新登录。
+4. **联网与后台**：终端、SFTP 和远程桌面需要联网；移动系统可能挂起后台页面，长时间任务建议在服务器使用 `tmux`。从后台切回列表且无待决编辑时会复核当前身份并刷新服务器列表，正在编辑或使用终端时不会重载页面。离线启动首页仅展示内嵌重试页（保留 URL fragment），Service Worker 不缓存应用页面、API、凭据或终端输出。
+5. **维护者说明**：保持整个域名的 HTTPS 与既有 Cloudflare Access 策略，反向代理须原样转发 `/manifest.webmanifest`、`/sw.js`、`/pwa/*.png`（不要重写到首页或配置 Access Bypass）；更新图标 artwork 时运行 `node scripts/generate-pwa-icons.mjs` 后再 `pnpm run build:frontend`。旧版原生 iPhone 预览已移除（`wrangler.toml` 保留 `v5 → v6` 删除 `MobileAuthDO` 迁移，`/api/mobile/*` 返回 HTTP 410，网页快捷键 `/api/user/mobile-shortcuts` 独立保留）。
 
 ## 终端选择与字号
 
@@ -45,13 +51,13 @@
 自动回归：
 
 ```bash
-pnpm exec vitest run tests/terminal-font-preference.test.ts tests/frontend-ux.test.ts tests/i18n.test.ts
+pnpm exec vitest run tests/terminal-font-preference.test.ts tests/frontend-ux.test.ts tests/i18n.test.ts tests/worker/pwa.test.ts
 pnpm exec playwright test tests/e2e/mobile-selection.spec.ts tests/e2e/mobile-sftp.spec.ts tests/e2e/mobile-terminal-actions.spec.ts --workers=2
-pnpm exec playwright test tests/e2e/mobile-terminal.spec.ts tests/e2e/auth-challenge.spec.ts --workers=2
-pnpm exec playwright test tests/e2e/mobile-glass.spec.ts tests/e2e/mcp.spec.ts tests/e2e/agent-responses.spec.ts --workers=2
+pnpm exec playwright test tests/e2e/mobile-terminal.spec.ts tests/e2e/mobile-user-space.spec.ts tests/e2e/pwa.spec.ts tests/e2e/auth-challenge.spec.ts --workers=2
+pnpm exec playwright test tests/e2e/mcp.spec.ts tests/e2e/agent-responses.spec.ts --workers=2
 ```
 
-移动精细操作、玻璃表面及上述 Agent/MCP 回归均在 Chromium 和 WebKit 移动项目运行；既有移动终端、用户空间和剪贴板套件也加入 WebKit。桌面右键用例显式使用精细指针；文本自动缩放属性仅在引擎支持时检查，不能把桌面 WebKit 的设备模拟等同于 iOS 自动缩放实现。
+上述移动端交互、PWA 与 Agent/MCP 回归均在 Chromium 和 WebKit 移动项目运行；文本自动缩放属性仅在引擎支持时检查，不能把桌面 WebKit 的设备模拟等同于 iOS 原生实现。
 
 **发布前仍应在真实 iPhone Safari、Android Chrome 上检查以下项目，自动化通过不代表已经完成真机验收：**
 
@@ -67,4 +73,6 @@ pnpm exec playwright test tests/e2e/mobile-glass.spec.ts tests/e2e/mcp.spec.ts t
 
 ## English summary
 
-Use **Select** to create and adjust a terminal selection, **Copy/Cancel** to finish, and **More → Terminal font size** for a device-local size preference. SFTP provides explicit **Open** and checkbox selection. Leaving active transfers asks before cancelling them; forced cleanup remains immediate. **Current tab actions** reuses the existing tab menu. Clipboard-read failures offer a nonpersistent manual paste dialog, bound to the originating connection and limited to 65,536 characters. On mobile, generic Agent suggestions are hidden while interrupted-task recovery remains available. MCP settings follow Agent in the terminal menu; menu rows scroll rather than overlap. Built-in Liquid Glass uses more opaque reading surfaces on mobile without changing desktop or custom palettes. Real iOS/Android testing is still required for native menus, touch ergonomics and soft keyboards; desktop browser emulation cannot certify those behaviors.
+Install CloudSSH as a web app from your HTTPS home page via Safari's **Share → Add to Home Screen** (enable **Open as Web App** if offered) on iPhone/iPad, or **Install CloudSSH** / **Add to Home screen** in Android Chrome. Installed windows reuse your web account and start at `/`; the service worker only renders an offline retry page without caching app data. Keep existing Access policies and forward `/manifest.webmanifest`, `/sw.js`, and `/pwa/*.png` directly to the Worker (legacy `/api/mobile/*` routes return HTTP 410; `v6` removes the retired `MobileAuthDO`).
+
+Use **Select** to create and adjust a terminal selection, **Copy/Cancel** to finish, and **More → Terminal font size** for a device-local size preference. SFTP provides explicit **Open** and checkbox selection. Leaving active transfers asks before cancelling them; forced cleanup remains immediate. **Current tab actions** reuses the existing tab menu. Clipboard-read failures offer a nonpersistent manual paste dialog, bound to the originating connection and limited to 65,536 characters. On mobile, generic Agent suggestions are hidden while interrupted-task recovery remains available. MCP settings follow Agent in the terminal menu; menu rows scroll rather than overlap. Built-in Liquid Glass uses more opaque reading surfaces on mobile without changing desktop or custom palettes. Real iOS/Android testing is still required for native menus, touch ergonomics, soft keyboards, and PWA launch; desktop browser emulation cannot certify those behaviors.

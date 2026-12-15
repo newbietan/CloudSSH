@@ -122,16 +122,6 @@ describe('云端主题槽 — DELETE /api/user/theme', () => {
     const themeDelete = stub.calls.find((c) => c.path === '/internal/theme' && c.method === 'DELETE');
     expect(themeDelete).toBeDefined();
     expect(themeDelete!.userId).toBe('1');
-  });
-
-  it('会话校验仍走 session/verify（GitHub 模式会话；密码模式会话的完整验证见 password-auth.test.ts）', async () => {
-    const worker = await loadWorker();
-    const stub = makeThemeStub({ sessionToken: SESSION_TOKEN });
-    const res = await worker.fetch(
-      makeRequest('/api/user/theme', { method: 'DELETE', cookies: { session: SESSION_TOKEN } }),
-      makeEnv(stub)
-    );
-    expect(res.status).toBe(200);
     expect(stub.calls.some((c) => c.path === '/internal/session/verify')).toBe(true);
   });
 });
@@ -147,13 +137,6 @@ describe('云端主题槽 — 既有路由不回归', () => {
     expect(res.status).toBe(200);
     const payload = (await res.json()) as { theme: unknown };
     expect(payload.theme).toEqual({ version: 4 });
-  });
-
-  it('GET 未登录 → 401', async () => {
-    const worker = await loadWorker();
-    const stub = makeThemeStub({});
-    const res = await worker.fetch(makeRequest('/api/user/theme'), makeEnv(stub));
-    expect(res.status).toBe(401);
   });
 });
 

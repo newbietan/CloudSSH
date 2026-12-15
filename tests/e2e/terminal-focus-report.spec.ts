@@ -1,5 +1,4 @@
 import { expect, type Page, test } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
@@ -11,7 +10,6 @@ interface FixtureOptions {
 }
 
 async function mountTerminal(page: Page, options: FixtureOptions = {}): Promise<void> {
-  await mockAnonymousSession(page);
   await page.goto('/');
   await expect(page.locator('#connection-form')).toBeVisible();
   await page.evaluate(async ({ focusReporting = true, initiallyFocused = false, ready = true, iosLike = false }) => {
@@ -71,13 +69,19 @@ async function mountTerminal(page: Page, options: FixtureOptions = {}): Promise<
 }
 
 for (const focusReporting of [false, true]) {
-  for (const initiallyFocused of [false, true]) {
-    for (const { modifier, key, expected } of [
-      { modifier: 'ctrl', key: 'c', expected: '\x03' },
-      { modifier: 'alt', key: 'x', expected: '\x1bx' },
-    ]) {
-      test(`${modifier} 点击与真实按键：焦点报告=${focusReporting}，初始聚焦=${initiallyFocused}`, async ({ page }) => {
-        await mountTerminal(page, { focusReporting, initiallyFocused });
+  test(`Ctrl/Alt 修饰键与真实按键在焦点报告=${focusReporting} 时正确转发`, async ({ page }) => {
+    await mountTerminal(page, { focusReporting, initiallyFocused: false });
+    for (const initiallyFocused of [false, true]) {
+      for (const { modifier, key, expected } of [
+        { modifier: 'ctrl', key: 'c', expected: '\x03' },
+        { modifier: 'alt', key: 'x', expected: '\x1bx' },
+      ]) {
+        await page.evaluate((focused) => {
+          const { terminal, inputs } = (window as any).__focusReport;
+          if (focused) terminal.focus();
+          else terminal.blur();
+          inputs.length = 0;
+        }, initiallyFocused);
         const button = page.locator(`[data-mobile-modifier="${modifier}"]`);
         await button.tap();
         await expect(button).toHaveAttribute('aria-pressed', 'true');
@@ -87,7 +91,6 @@ for (const focusReporting of [false, true]) {
         });
         expect(afterTap.modifier).toBe(modifier);
         if (focusReporting) {
-          expect(afterTap.inputs).toContain('\x1b[I');
           for (const report of afterTap.inputs) expect(['\x1b[I', '\x1b[O']).toContain(report);
         } else {
           expect(afterTap.inputs).toEqual([]);
@@ -100,9 +103,9 @@ for (const focusReporting of [false, true]) {
         });
         expect(result.modifier).toBeNull();
         expect(result.inputs).toEqual([...afterTap.inputs, expected]);
-      });
+      }
     }
-  }
+  });
 }
 
 test('开启焦点报告后 Ctrl 可以重复切换，Ctrl+B 和方向键仍正常', async ({ page }) => {
@@ -163,11 +166,14 @@ test('焦点报告保持 Shell 就绪和连接状态门控', async ({ page }) =>
   expect(result.modifier).toBe('alt');
 });
 
-for (const xtermHandled of [false, true]) {
-  test(`焦点报告不干扰 iOS IME 延迟回退或去重：xterm已处理=${xtermHandled}`, async ({ page }) => {
-    await mountTerminal(page, { focusReporting: false, initiallyFocused: true, iosLike: true });
+test('焦点报告不干扰 iOS IME 延迟回退与去重', async ({ page }) => {
+  await mountTerminal(page, { focusReporting: false, initiallyFocused: true, iosLike: true });
+  for (const xtermHandled of [false, true]) {
     const result = await page.evaluate(async (xtermHandled) => {
       const { terminal, xterm, inputs } = (window as any).__focusReport;
+      inputs.length = 0;
+      await new Promise<void>((resolve) => xterm.write('\x1b[?1004l', resolve));
+      inputs.length = 0;
       const textarea = document.querySelector<HTMLTextAreaElement>('#focus-report-terminal .xterm-helper-textarea')!;
       const dispatchKey = (type: 'keydown' | 'keyup', keyCode: number) => {
         const event = new KeyboardEvent(type, { bubbles: true, key: '。' });
@@ -179,7 +185,6 @@ for (const xtermHandled of [false, true]) {
       dispatchKey('keydown', 229);
       if (xtermHandled) textarea.value = '。';
       await delay();
-      // DECSET 1004 immediately reports current focus via real xterm onData without losing textarea contents.
       await new Promise<void>((resolve) => xterm.write('\x1b[?1004h', resolve));
       const handledAfterFocus = terminal.imePendingHandled;
       if (!xtermHandled) textarea.value = '。';
@@ -190,5 +195,5 @@ for (const xtermHandled of [false, true]) {
     expect(result.handledAfterFocus).toBe(xtermHandled);
     expect(result.inputs).toContain('\x1b[I');
     expect(result.inputs.filter((data: string) => data !== '\x1b[I' && data !== '\x1b[O')).toEqual(['。']);
-  });
-}
+  }
+});

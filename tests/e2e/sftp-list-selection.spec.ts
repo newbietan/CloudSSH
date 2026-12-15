@@ -1,10 +1,8 @@
 import { expect, test, type Page } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
-async function mountList(page: Page, count = 6) {
-  await mockAnonymousSession(page);
+async function mountList(page: Page, count = 6, path = '/files') {
   await page.goto('/?lang=en-US');
-  await page.evaluate(async (count) => {
+  await page.evaluate(async ({ count, path }) => {
     const { SFTPPanel } = await (window as any).eval("import('/src/sftp-panel.ts')");
     const panel = new SFTPPanel(() => null);
     panel.bindEvents();
@@ -17,13 +15,15 @@ async function mountList(page: Page, count = 6) {
       permissionsRaw: 0o100644, modifiedTime: index, isDir: false, isLink: false,
     }));
     const opened: string[] = [];
+    const sentFrames: Array<Record<string, unknown>> = [];
     panel.openEntry = async (entry: { name: string }) => { opened.push(entry.name); };
-    panel.sendJSON = () => {};
-    panel.handleMessage({ type: 'sftp_list_result', path: '/files', entries });
+    panel.sendJSON = (frame: Record<string, unknown>) => { sentFrames.push(frame); };
+    panel.handleMessage({ type: 'sftp_list_result', path, entries });
     (window as any).__listPanel = panel;
     (window as any).__listEntries = entries;
     (window as any).__listOpened = opened;
-  }, count);
+    (window as any).__listSentFrames = sentFrames;
+  }, { count, path });
 }
 
 async function selectedNames(page: Page) {
@@ -137,8 +137,18 @@ test('select-all, empty refresh and disposal do not retain stale row state', asy
   })).toEqual([0, 0, 0]);
 });
 
-test('large-list work measurement (timings are evidence, not CI thresholds)', async ({ page }, testInfo) => {
-  await mockAnonymousSession(page);
+test('breadcrumbs navigate directly and new-file button opens creation dialog', async ({ page }) => {
+  await mountList(page, 2, '/var/log/nginx');
+  const breadcrumbs = page.locator('[data-sftp-breadcrumbs] .sftp-crumb-item');
+  await expect(breadcrumbs).toHaveCount(4);
+  await page.locator('[data-sftp-breadcrumbs] .sftp-crumb-item[data-path="/var"]').click();
+  const frames = await page.evaluate(() => (window as any).__listSentFrames);
+  expect(frames).toContainEqual(expect.objectContaining({ type: 'sftp_list', path: '/var' }));
+  await page.click('[data-sftp-new-file-btn]');
+  await expect(page.locator('dialog.app-dialog')).toBeVisible();
+});
+
+test('large-list event delegation registers fixed host listeners and updates ARIA deltas only', async ({ page }) => {
   await page.goto('/?lang=en-US');
   const metrics = await page.evaluate(async () => {
     const { SFTPPanel } = await (window as any).eval("import('/src/sftp-panel.ts')");
@@ -184,35 +194,24 @@ test('large-list work measurement (timings are evidence, not CI thresholds)', as
     click(1);
     const writesUnchangedClick = ariaWrites;
     Element.prototype.setAttribute = originalSet;
-    // Do not include instrumentation overhead in timing samples.
-    panel.clearSelection();
-    await document.fonts.ready;
-    const renderMs: number[] = [];
-    for (let index = 0; index < 12; index++) {
-      const start = performance.now();
-      refresh();
-      if (index >= 2) renderMs.push(performance.now() - start);
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    }
-    const start = performance.now();
-    for (let index = 0; index < 100; index++) click(index % 2);
-    const clickMs = (performance.now() - start) / 100;
-    const result = {
-      rows: list.children.length, registrationsPerRender, registrationsOnRefresh, hostRegistrations,
-      writesFirstClick, writesNextClick, writesUnchangedClick,
-      renderMedianMs: renderMs.sort((a, b) => a - b)[Math.floor(renderMs.length / 2)], clickMeanMs: clickMs,
-    };
     panel.dispose();
-    return result;
+    return {
+      rows: list.children.length,
+      registrationsPerRender,
+      registrationsOnRefresh,
+      hostRegistrations,
+      writesFirstClick,
+      writesNextClick,
+      writesUnchangedClick,
+    };
   });
-  await testInfo.attach('sftp-list-work', {
-    body: Buffer.from(JSON.stringify(metrics, null, 2)), contentType: 'application/json',
+  expect(metrics).toEqual({
+    rows: 2000,
+    registrationsPerRender: 0,
+    registrationsOnRefresh: 0,
+    hostRegistrations: 3,
+    writesFirstClick: 1,
+    writesNextClick: 2,
+    writesUnchangedClick: 0,
   });
-  expect(metrics.rows).toBe(2000);
-  expect(metrics.registrationsPerRender).toBe(0);
-  expect(metrics.registrationsOnRefresh).toBe(0);
-  expect(metrics.hostRegistrations).toBe(3);
-  expect(metrics.writesFirstClick).toBe(1);
-  expect(metrics.writesNextClick).toBe(2);
-  expect(metrics.writesUnchangedClick).toBe(0);
 });

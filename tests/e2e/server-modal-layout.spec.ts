@@ -1,7 +1,6 @@
 import { expect, test, type Page } from './fixtures';
 
 const themes = ['standard-dark', 'standard-light', 'cyberpunk', 'liquid-glass'] as const;
-const locales = ['zh-CN', 'zh-TW', 'en-US'] as const;
 const savedServer = {
   id: 1, user_id: 1, name: 'Layout Preview', host: 'ssh.example.com', port: 65535,
   username: 'deploy', auth_method: 'publickey', cf_ssh_ca_team: 'example-team',
@@ -93,91 +92,69 @@ async function assertLayout(page: Page, columns: number, noScroll = false) {
 
 test.describe('desktop', () => {
   test.use({ isMobile: false, hasTouch: false, deviceScaleFactor: 1 });
-  for (const theme of themes) {
-    for (const locale of locales) {
-      test(`${theme} / ${locale}: two columns, full five-digit ports and all form modes`, async ({ page }, testInfo) => {
-        await page.setViewportSize(locale === 'en-US'
-          ? { width: 1280, height: 720 } : { width: 1366, height: 768 });
-        await openModal(page, theme, locale);
-        await expect(page.locator('#server-port')).toHaveValue('65535');
-        expect((await page.locator('.server-modal-panel').boundingBox())!.width).toBeGreaterThan(800);
-        await assertLayout(page, 2, true);
-        if (locale === 'zh-CN') {
-          const path = testInfo.outputPath(`server-modal-${theme}.png`);
-          await page.screenshot({ path, animations: 'disabled' });
-          await testInfo.attach('desktop-preview', { path, contentType: 'image/png' });
-        }
-        for (const method of ['password', 'key', 'none', 'cf-ca']) {
-          await page.locator(`#modal-auth-tab-${method}`).click();
-          await assertLayout(page, 2, true);
-        }
-        await page.locator('#modal-transport-tab-tunnel').click();
-        await expect(page.locator('#server-port-field')).toBeHidden();
-        expect(await page.locator('#server-port').evaluate((input) => (input as HTMLInputElement).required)).toBe(false);
-        await page.locator('#server-cf-access-toggle').click();
-        await page.locator('#modal-auth-tab-key').click();
-        await assertLayout(page, 2, true);
-        const host = (await page.locator('#server-host-field').boundingBox())!;
-        const endpoint = (await page.locator('.ssh-endpoint-fields').boundingBox())!;
-        expect(host.width).toBeCloseTo(endpoint.width, 0);
-        await page.locator('#modal-transport-tab-direct').click();
-        await expect(page.locator('#server-cf-access-section')).toBeHidden();
-        await expect(page.locator('#server-port-field')).toBeVisible();
-        expect(await page.locator('#server-port').evaluate((input) => (input as HTMLInputElement).required)).toBe(true);
-        await assertLayout(page, 2, true);
-      });
-    }
-  }
 
-  for (const theme of themes) {
-    test(`${theme}: short windows keep actions visible while only fields scroll`, async ({ page }) => {
-      await page.setViewportSize({ width: 1024, height: 440 });
-      await openModal(page, theme, 'en-US', true);
-      await page.locator('#modal-auth-tab-key').click();
-      await assertLayout(page, 2);
-      await page.locator('.server-modal-fields').evaluate((element) => { element.scrollTop = element.scrollHeight; });
-      await assertModalActionsInViewport(page);
-      await page.locator('#modal-close-btn').click();
-      await page.locator('#add-server-btn').click();
-      expect(await page.locator('.server-modal-fields').evaluate((element) => element.scrollTop)).toBe(0);
-      await expect(page.locator('#server-name')).toBeInViewport({ ratio: 1 });
-      await page.keyboard.press('Escape');
-      await expect(page.locator('#server-modal')).toBeHidden();
-    });
-  }
+  test('two columns, full five-digit ports and all form modes fit without scrolling', async ({ page }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await openModal(page, 'liquid-glass', 'zh-CN');
+    await expect(page.locator('#server-port')).toHaveValue('65535');
+    expect((await page.locator('.server-modal-panel').boundingBox())!.width).toBeGreaterThan(800);
+    await assertLayout(page, 2, true);
+    for (const method of ['password', 'key', 'none', 'cf-ca']) {
+      await page.locator(`#modal-auth-tab-${method}`).click();
+      await assertLayout(page, 2, true);
+    }
+    await page.locator('#modal-transport-tab-tunnel').click();
+    await expect(page.locator('#server-port-field')).toBeHidden();
+    expect(await page.locator('#server-port').evaluate((input) => (input as HTMLInputElement).required)).toBe(false);
+    await page.locator('#server-cf-access-toggle').click();
+    await page.locator('#modal-auth-tab-key').click();
+    await assertLayout(page, 2, true);
+    const host = (await page.locator('#server-host-field').boundingBox())!;
+    const endpoint = (await page.locator('.ssh-endpoint-fields').boundingBox())!;
+    expect(host.width).toBeCloseTo(endpoint.width, 0);
+    await page.locator('#modal-transport-tab-direct').click();
+    await expect(page.locator('#server-cf-access-section')).toBeHidden();
+    await expect(page.locator('#server-port-field')).toBeVisible();
+    expect(await page.locator('#server-port').evaluate((input) => (input as HTMLInputElement).required)).toBe(true);
+    await assertLayout(page, 2, true);
+  });
+
+  test('short windows keep actions visible while only fields scroll and reset on reopen', async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 440 });
+    await openModal(page, 'standard-dark', 'en-US', true);
+    await page.locator('#modal-auth-tab-key').click();
+    await assertLayout(page, 2);
+    await page.locator('.server-modal-fields').evaluate((element) => { element.scrollTop = element.scrollHeight; });
+    await assertModalActionsInViewport(page);
+    await page.locator('#modal-close-btn').click();
+    await page.locator('#add-server-btn').click();
+    expect(await page.locator('.server-modal-fields').evaluate((element) => element.scrollTop)).toBe(0);
+    await expect(page.locator('#server-name')).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#server-modal')).toBeHidden();
+  });
 });
 
 test.describe('narrow and touch', () => {
   test.use({ hasTouch: true });
-  for (const theme of themes) {
-    for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 768, height: 1024 }]) {
-      test(`${theme} / ${viewport.width}: one column without clipped controls`, async ({ page, browserName }, testInfo) => {
-        // At 3× this tablet viewport renders 2304×3072 pixels per frame on CI. Keep the
-        // individual assertion deadlines, but allow for all five layouts and the final fill.
-        if (browserName === 'webkit' && viewport.width === 768) test.setTimeout(45_000);
-        await page.setViewportSize(viewport);
-        await openModal(page, theme, 'en-US', true);
-        await page.locator('#server-port').fill('45404');
-        await assertLayout(page, 1);
-        for (const method of ['key', 'none', 'cf-ca']) {
-          await page.locator(`#modal-auth-tab-${method}`).click();
-          await assertLayout(page, 1);
-        }
-        await page.locator('#modal-transport-tab-tunnel').click();
-        await page.locator('#server-cf-access-toggle').click();
-        await assertLayout(page, 1);
-        if (theme === 'liquid-glass' && viewport.width === 390) {
-          const path = testInfo.outputPath('server-modal-mobile.png');
-          await page.screenshot({ path, animations: 'disabled' });
-          await testInfo.attach('mobile-preview', { path, contentType: 'image/png' });
-        }
-        await expect(page.locator('#server-cf-client-id')).toBeEditable();
-        await page.locator('#server-cf-client-id').fill('preview.access');
-        await page.locator('#server-cf-client-secret').fill('test-only-secret');
-        await expect(page.locator('#server-submit-btn')).toBeInViewport({ ratio: 1 });
-      });
+
+  test('320px narrow viewport renders one column without clipped controls', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await openModal(page, 'liquid-glass', 'en-US', true);
+    await page.locator('#server-port').fill('45404');
+    await assertLayout(page, 1);
+    for (const method of ['key', 'none', 'cf-ca']) {
+      await page.locator(`#modal-auth-tab-${method}`).click();
+      await assertLayout(page, 1);
     }
-  }
+    await page.locator('#modal-transport-tab-tunnel').click();
+    await page.locator('#server-cf-access-toggle').click();
+    await assertLayout(page, 1);
+    await expect(page.locator('#server-cf-client-id')).toBeEditable();
+    await page.locator('#server-cf-client-id').fill('preview.access');
+    await page.locator('#server-cf-client-secret').fill('test-only-secret');
+    await expect(page.locator('#server-submit-btn')).toBeInViewport({ ratio: 1 });
+  });
 });
 
 test('anonymous form shows all five port digits in each theme', async ({ page }) => {

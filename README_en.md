@@ -56,7 +56,7 @@
   - [Deploy via GitHub Integration](#recommended-deploy-via-github-integration)
   - [Automatically Sync Upstream](#sync-upstream)
   - [Configurable Environment Variables](#configurable-environment-variables)
-  - [Authentication & Verification (Access / Admin Password / Turnstile / GitHub OAuth)](#optional-enable-cloudflare-zero-trust-access-login)
+  - [Authentication & Verification (Access / Admin Password / Turnstile / GitHub OAuth)](#authentication--verification-options)
 - [Usage Guide](#usage-guide)
   - [Windows Remote Desktop](#windows-rdp)
   - [Connecting via Cloudflare Tunnel](#connecting-via-cloudflare-tunnel)
@@ -104,7 +104,7 @@
 ### SSH Protocol & Connectivity
 
 - **Pure TypeScript SSH-2.0 Stack**: Zero external SSH libraries, built on Web Crypto APIs; handles coalesced `SSH_MSG_NEWKEYS` packets and lightweight servers such as Dropbear.
-- **Flexible Authentication**: Password (including explicit empty passwords), RFC 4252 §5.2 `none`, multi-round RFC 4256 `keyboard-interactive`, Ed25519 / ECDSA P-256/P-384/P-521 / RSA-SHA2 private keys, OpenSSH user certificates, and ephemeral Cloudflare SSH CA certificates under Access login.
+- **Flexible Authentication & Credential Library**: Password (including explicit empty passwords), RFC 4252 §5.2 `none`, multi-round RFC 4256 `keyboard-interactive`, Ed25519 / ECDSA P-256/P-384/P-521 / RSA-SHA2 private keys, OpenSSH user certificates, and ephemeral Cloudflare SSH CA certificates under Access login; includes an account-scoped **SSH Credential Library** for reusable passwords/keys with fingerprint verification, in-place rotation, reference counts, and delete protection.
 - **Multi-Hop Jump Chains**: Signed-in users can chain up to 3 saved servers over RFC 4254 `direct-tcpip` without remote `nc`/`socat`, with independent authentication and path-scoped TOFU fingerprints at each hop.
 - **Cloudflare Tunnel Intranet Access**: Connect directly to private hosts without public IPs or open ports over `cloudflared` WebSocket Carrier, with optional Zero Trust Service Tokens and seamless SSH/SFTP/Agent support.
 - **One-Time SSH Sharing**: Issue single-claim share links without exposing credentials, supporting terminal & SFTP access, ~60s device-bound drop recovery, instant revocation, and terminal-output/SFTP audit logs.
@@ -114,10 +114,10 @@
 
 - **Fast Terminal & Ergonomics**: xterm.js with WebGL acceleration and bounded output backpressure, `Ctrl/Cmd+Shift+F` search, `Cmd/Ctrl+Shift+K` clear, one-click `.txt` log export, foreground OSC 52 copy & mouse selection auto-copy, and masked IP display with one-click full-address copy.
 - **Single-Page Multi-Tab Sessions**: Run isolated SSH/SFTP sessions side by side with inline double-click tab renaming, right-click context menu (rename, duplicate, close others, close tab), and `Esc` or button return from the server list.
-- **SFTP Graphical File Manager & Online Editor**: Runs concurrently over SFTP v3 with breadcrumb path navigation, bidirectional sorting (directories pinned first), single / `Cmd` / `Shift` / select-all multi-select, batch downloads and recursive deletion, on-demand symlink resolution, new blank file creation, mixed drag-and-drop of files and folders (preserving hierarchy and empty folders), and upload resume. Includes a CodeMirror editor (≤2MB text, UTF-8 saveable / GB18030 read-only, BOM/EOL preservation, remote-change conflict check, and wrap toggle).
+- **SFTP Graphical File Manager & Online Editor**: Runs concurrently over SFTP v3 with breadcrumb path navigation, bidirectional sorting (directories pinned first), single / `Cmd` / `Shift` / select-all multi-select, batch downloads and **streaming ZIP archive downloads for folders & mixed selections**, recursive deletion, on-demand symlink resolution, new blank file creation, mixed drag-and-drop of files and folders (preserving hierarchy and empty folders), and upload resume. Includes a CodeMirror editor (≤2MB text, UTF-8 saveable / GB18030 read-only, BOM/EOL preservation, remote-change conflict check, and wrap toggle).
 - **Native `trzsz` Transfers**: Built-in `trz` / `tsz` command support and drag-and-drop uploads, compatible with `tmux`.
 - **Touch & Mobile Refinements**: On-screen keyboard and safe-area layout, shortcut modifier bar, dedicated touch selection handles with edge scrolling, per-device 12–18px / Auto font sizing, manual paste dialog (up to 65,536 chars), confirmation before interrupting active transfers, and foreground WebSocket heartbeat recovery; see [mobile interaction notes](docs/mobile-ux.md).
-- **Install CloudSSH as a web app (PWA)** using Safari’s **Share → Add to Home Screen** on iPhone and iPad or **Install CloudSSH** in Chrome on Android. Sign in with your existing web account. Remote sessions require a connection. Upgrading removes native preview device grants and retains cloud profiles. Read the [installation and migration notes](docs/mobile-demo.md#english) before upgrading.
+- **Install CloudSSH as a Web App (PWA)**: Use Safari's **Share → Add to Home Screen** on iPhone/iPad or **Install CloudSSH** in Android Chrome. Installed windows reuse your existing web account with no signing or pairing; remote sessions require a network connection. See [mobile installation & UX notes](docs/mobile-ux.md#english-summary).
 
 ### UI, Themes & Localization
 
@@ -129,12 +129,12 @@
 
 - **Built-In Multi-Route Access**: Available over HTTPS for all signed-in accounts with no feature toggle. Supports **Connector (direct WebRTC)**, **Public IPv4/IPv6/DDNS + Port (default 3389)**, and **Cloudflare Tunnel**, silently falling back to the configured relay if pre-sign-in direct setup fails.
 - **Protocol Compatibility & Trust**: Bundled FreeRDP 3.33.1 WASM enforces TLS + NLA and includes compatibility fixes for Windows Server 2025 (TLS 1.3 `psk_key_exchange_modes`) and MS-NLMP NTLMv2 responses; verifies leaf SHA-256 fingerprints on first launch and supports in-place **Update fingerprint and connect** without deleting devices or relinking connectors.
-- **Display & Diagnostics**: Toolbar latency breakdown (WebRTC link RTT / channel peak / browser read backlog / Windows RDP RTT), scaled full screen with optional dynamic resolution (DISP), and pre-first-frame diagnostics. See [RDP setup and limits](docs/rdp.md) and [Windows connector guide](docs/rdp-peer.md).
+- **Virtual Channels, Display & Diagnostics**: Both WebRTC and relay routes support FreeRDP native **bidirectional text/image clipboard** (with pause toggle and manual send/receive panel), **`\\tsclient\CloudSSH` shared-drive file transfers** (128 MiB per file / 256 MiB total buffer), **remote audio playback/mute**, and a system shortcuts menu (`Ctrl+Alt+Del`, `Win`, `Alt+Tab`, etc.), alongside toolbar latency breakdown (WebRTC link RTT / channel peak / browser read backlog / Windows RDP RTT), scaled full screen with optional dynamic resolution (DISP), and pre-first-frame diagnostics. See [RDP setup and limits](docs/rdp.md) and [Windows connector guide](docs/rdp-peer.md).
 
 ### Snippets, AI Assistant & External MCP
 
 - **Slide-Over Command Snippets**: Non-blocking drawer with category chips, fuzzy search, `{{var}}` placeholder prompts, and one-click copy/fill/run (per-user isolated up to 100 snippets; local fallback when anonymous).
-- **Built-In AI Operations Assistant**: BYOK standard stateless Responses API (`store:false`) with 10 tools (explicit confirmation for risky commands), terminal selection attachments, automatic context summaries/budgets, direct reuse of saved knowledge and credentials, and UserDBDO Alarm-backed background work-log distillation ([docs/agent-context-memory.md](docs/agent-context-memory.md)).
+- **Built-In AI Operations Assistant**: BYOK standard stateless Responses API (`store:false`, with built-in provider presets such as OpenCode Go), featuring **stable prompt-prefix caching & live cache hit-rate metrics**, 10 tools (explicit confirmation for risky commands), terminal selection attachments, automatic context summaries/budgets, direct reuse of saved knowledge and credentials, and UserDBDO Alarm-backed background work-log distillation ([docs/agent-context-memory.md](docs/agent-context-memory.md)).
 - **External AI Assistants (MCP)**: Generate one permanent per-account configuration with manual key rotation (old keys invalidate immediately), per-server `read` / `write` / `exec` / `context` grants, Cloudflare Access Service Token support, grouped activity logs, and bounded headless execution ([docs/mcp.md](docs/mcp.md)).
 
 </details>
@@ -261,7 +261,7 @@ Store sensitive credentials under **Settings → Variables and Secrets → Secre
 
 **Upgrading an existing deployment**:
 - `REQUIRE_GITHUB_AUTH` has been renamed to `REQUIRE_AUTH`. Set `REQUIRE_AUTH = "true"` before upgrading if your production instance requires login.
-- `ENABLE_RDP`, `MAX_CONNECTIONS`, `ENABLE_SSH_SHARING`, `STRICT_HOST_KEY_VERIFY`, and `CF_ACCESS_TEAM_NAME` have been removed. Old `false` values no longer disable sharing/RDP or bypass host-key checks; enter the SSH CA team name directly in the UI form (existing saved values stay intact).
+- `ENABLE_RDP`, `MAX_CONNECTIONS`, `ENABLE_SSH_SHARING`, `STRICT_HOST_KEY_VERIFY`, `CF_ACCESS_TEAM_NAME`, `MOBILE_API_ENABLED`, and `RDP_P2P_SECRET` have been removed. Old values no longer disable sharing/RDP, bypass host-key checks, or enable legacy native preview routes; enter the SSH CA team name directly in the UI form (existing saved values stay intact).
 
 </details>
 
@@ -317,7 +317,7 @@ Built in over HTTPS for all signed-in accounts, supporting **Windows Server 2025
 
 1. **Add device**: Choose **Add Server → Windows Server**. The default **Connector** route needs no public IP or inbound port; to add or use a relay route, enter a public IPv4/IPv6/hostname (including DDNS) + TCP port (default `3389`) or a Cloudflare Tunnel hostname, along with Windows username (default `Administrator`), password, and optional domain.
 2. **Link the connector (recommended)**: Click **Download and link this device**, extract the [device-specific ZIP](docs/rdp-peer.md) completely on the target Windows PC, and run the installer. The service links automatically with no binding code or Worker secret.
-3. **Open desktop & trust certificates**: Direct WebRTC runs first and silently falls back to the configured relay if pre-sign-in setup fails. Verify the Windows leaf certificate SHA-256 on first connect; for planned rotations, verify independently and click **Update fingerprint and connect** without deleting the device or relinking. **Back** disconnects without signing out of Windows; full screen supports scaled fit and dynamic resolution (DISP), with toolbar latency breakdown and pre-first-frame diagnostics. See [docs/rdp.md](docs/rdp.md) and [docs/rdp-peer.md](docs/rdp-peer.md).
+3. **Open desktop, virtual channels & trust certificates**: Direct WebRTC runs first and silently falls back to the configured relay if pre-sign-in setup fails. Verify the Windows leaf certificate SHA-256 on first connect; for planned rotations, verify independently and click **Update fingerprint and connect** without deleting the device or relinking. The toolbar includes **Back** (disconnects without signing out of Windows), bidirectional text/image clipboard, `\\tsclient\CloudSSH` shared-drive file transfer, remote audio mute, system shortcut menu, scaled full screen with dynamic resolution (DISP), and latency / pre-first-frame diagnostics. See [docs/rdp.md](docs/rdp.md) and [docs/rdp-peer.md](docs/rdp-peer.md).
 
 ### Connecting via Cloudflare Tunnel
 

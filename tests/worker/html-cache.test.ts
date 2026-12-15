@@ -26,13 +26,10 @@ describe('HTML ETag & 304 conditional caching', () => {
       expect(matchesEtag('', etag)).toBe(false);
     });
 
-    it('matches exact ETag', () => {
+    it('matches exact and weak ETag', () => {
       expect(matchesEtag('W/"2.8.3-abc-123"', etag)).toBe(true);
       expect(matchesEtag('"2.8.3-abc-123"', etag)).toBe(true);
-    });
-
-    it('matches weak ETag prefix (W/) in If-None-Match', () => {
-      expect(matchesEtag('W/"2.8.3-abc-123"', etag)).toBe(true);
+      expect(matchesEtag('W/"2.8.3-abc-123"', '"2.8.3-abc-123"')).toBe(true);
     });
 
     it('matches wildcard (*)', () => {

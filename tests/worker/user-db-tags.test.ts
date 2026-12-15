@@ -8,6 +8,12 @@ vi.mock('../../src/worker/ip-geo', () => ({
   inferLocationHint: inferLocationHintMock,
 }));
 
+import {
+  deserializeServerRow,
+  normalizeServerTags,
+  parseStoredServerTags,
+  serializeServerTags,
+} from '../../src/worker/server-tags';
 import { UserDBDO } from '../../src/worker/user-db';
 
 class FakeSql {
@@ -673,5 +679,22 @@ describe('UserDB server OS detection', () => {
       new Request('http://internal/internal/servers?user_id=7')
     );
     await expect(response.json()).resolves.toEqual([expect.objectContaining({ os: 'ubuntu' })]);
+  });
+});
+
+describe('server tags pure helpers', () => {
+  it('normalizes, deduplicates, limits, and round-trips SQLite JSON tags', () => {
+    expect(normalizeServerTags([' Production ', 'production', 'data   base', '', 42])).toEqual([
+      'Production',
+      'data base',
+    ]);
+    expect(normalizeServerTags(Array.from({ length: 12 }, (_, i) => `tag-${i}`))).toHaveLength(10);
+    const stored = serializeServerTags('production， database,production');
+    expect(parseStoredServerTags(stored)).toEqual(['production', 'database']);
+    expect(parseStoredServerTags('legacy, tag')).toEqual(['legacy', 'tag']);
+    expect(deserializeServerRow({ id: 1, tags: '["prod","apac"]' })).toEqual({
+      id: 1,
+      tags: ['prod', 'apac'],
+    });
   });
 });

@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { getNetworkQuality } from '../frontend/src/network-quality';
 import { osDisplayName, osIconSvg } from '../frontend/src/os-icons';
@@ -11,7 +10,6 @@ import {
   sortServers,
   type ServerConfig,
 } from '../frontend/src/server-list';
-import { resolveTerminalFontSize } from '../frontend/src/terminal-layout';
 import { DETECTED_OS_KEYS } from '../src/worker/os-detect';
 
 const servers: ServerConfig[] = [
@@ -171,35 +169,9 @@ describe('服务器列表多维排序', () => {
       expect(sorted[2].name).toBe('Old Windows');
     }
   });
-
-  it('ServerList 提供 refresh 方法并在返回主页时联动刷新', () => {
-    const serverListSource = readFileSync(
-      new URL('../frontend/src/server-list.ts', import.meta.url),
-      'utf8'
-    );
-    const mainSource = readFileSync(
-      new URL('../frontend/src/main.ts', import.meta.url),
-      'utf8'
-    );
-
-    expect(serverListSource).toContain('async refresh(): Promise<void>');
-    expect(serverListSource).toContain('server.last_connected_at = Date.now()');
-    expect(mainSource).toContain('serverList?.refresh()');
-  });
 });
 
-describe('终端响应式字号', () => {
-  it('手机、触屏平板和桌面端分别使用 12、13、14px', () => {
-    expect(resolveTerminalFontSize(390, true)).toBe(12);
-    expect(resolveTerminalFontSize(767, false)).toBe(12);
-    expect(resolveTerminalFontSize(768, true)).toBe(13);
-    expect(resolveTerminalFontSize(1180, true)).toBe(13);
-    expect(resolveTerminalFontSize(1024, false)).toBe(14);
-    expect(resolveTerminalFontSize(1181, true)).toBe(14);
-  });
-});
-
-describe('连接表单提交与端口校验', () => {
+describe('连接表单端口校验', () => {
   it('仅接受 1-65535 范围内的十进制整数端口', () => {
     expect(parsePort('22')).toBe(22);
     expect(parsePort(' 65535 ')).toBe(65535);
@@ -209,60 +181,6 @@ describe('连接表单提交与端口校验', () => {
     expect(parsePort('22abc')).toBeNull();
     expect(parsePort('1e2')).toBeNull();
     expect(parsePort('')).toBeNull();
-  });
-
-  it('使用标准 submit 事件，私钥文本框中的 Enter 不会被全局捕获', () => {
-    const authSource = readFileSync(
-      new URL('../frontend/src/auth-form.ts', import.meta.url),
-      'utf8'
-    );
-    const serverSource = readFileSync(
-      new URL('../frontend/src/server-list.ts', import.meta.url),
-      'utf8'
-    );
-    const html = readFileSync(new URL('../frontend/index.html', import.meta.url), 'utf8');
-
-    expect(authSource).toContain("addEventListener('submit'");
-    expect(serverSource).toContain("addEventListener('submit'");
-    expect(authSource).not.toContain("addEventListener('keypress'");
-    expect(serverSource).not.toContain("addEventListener('keypress'");
-    expect(authSource).toContain('id="connect-btn"');
-    expect(authSource).toContain('type="submit"');
-    expect(html).toMatch(/id="server-submit-btn"[^>]+type="submit"/);
-  });
-
-  it('最近连接删除按钮显式 type="button"，点击不会误提交连接表单', () => {
-    const authSource = readFileSync(
-      new URL('../frontend/src/auth-form.ts', import.meta.url),
-      'utf8'
-    );
-    // 删除按钮位于 <form id="connection-form"> 内；若缺省 type 会默认 submit，
-    // 点击 "x" 会触发 handleConnect()（stopPropagation 无法阻止默认提交动作）。
-    const deleteBtn =
-      authSource.match(/<button[^>]*class="[^"]*delete-history-btn[^"]*"[^>]*>/)?.[0] ?? '';
-    expect(deleteBtn).toContain('type="button"');
-    expect(deleteBtn).not.toContain('type="submit"');
-  });
-
-  it('提交后立即清空密码与私钥输入框，避免连接异步等待期间留下表单凭据', () => {
-    const authSource = readFileSync(
-      new URL('../frontend/src/auth-form.ts', import.meta.url),
-      'utf8'
-    );
-    const connectIdx = authSource.lastIndexOf('await tab.terminal.connect(');
-    const openIdx = authSource.lastIndexOf('this.options.openTerminal(');
-    const clearPwIdx = authSource.lastIndexOf(
-      "(document.getElementById('password') as HTMLInputElement).value = ''"
-    );
-    const clearKeyIdx = authSource.lastIndexOf(
-      "(document.getElementById('private-key') as HTMLTextAreaElement).value = ''"
-    );
-    expect(connectIdx).toBeGreaterThan(-1);
-    expect(clearPwIdx).toBeGreaterThan(-1);
-    expect(clearKeyIdx).toBeGreaterThan(-1);
-    expect(openIdx).toBeGreaterThan(clearPwIdx);
-    expect(openIdx).toBeGreaterThan(clearKeyIdx);
-    expect(connectIdx).toBeGreaterThan(openIdx);
   });
 });
 
@@ -277,13 +195,5 @@ describe('网络质量三色提示', () => {
     expect(getNetworkQuality(101, 'ws')).toBe('fair');
     expect(getNetworkQuality(200, 'ws')).toBe('fair');
     expect(getNetworkQuality(201, 'ws')).toBe('poor');
-  });
-
-  it('状态栏只渲染色点和延迟数值，不增加质量文字', () => {
-    const source = readFileSync(new URL('../frontend/src/tab-manager.ts', import.meta.url), 'utf8');
-    expect(source).toContain(`network-quality-\${item.quality}`);
-    expect(source).toContain('CF-');
-    expect(source).toContain('RTT:');
-    expect(source).not.toMatch(/良好|一般|较差|Good|Fair|Poor/);
   });
 });

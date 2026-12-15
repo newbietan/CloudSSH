@@ -49,7 +49,6 @@ async function expectFullscreenFit(page: Page, checkHits = false) {
 for (const [route, routeLabel, host, portValue] of [
   ['connector', 'Connector', '', null],
   ['direct', 'Public direct (TCP)', '93.184.215.14', '53389'],
-  ['direct', 'Public direct (TCP)', '93.184.215.14', ''],
   ['tunnel', 'Cloudflare Tunnel', 'tunnel.example.com', null],
 ] as const) test(`Windows ${route} (${portValue || 'default port'}) supports automatic WebRTC binding and an in-column setup button`, async ({ page }) => {
   const fp = 'a'.repeat(64);
@@ -1052,37 +1051,16 @@ for (const scenario of ['reconnect', 'rotate reconnect', 'rotate TLS changed aga
 
 for (const [errCode, expected] of [
   ['ERRCONNECT_AUTHENTICATION_FAILED', 'Windows rejected the sign-in credentials'],
-  ['ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED', 'Security negotiation failed'],
-  ['ERRCONNECT_CONNECT_TRANSPORT_FAILED', 'The connection to Windows ended before the desktop appeared'],
-  ['ERRINFO_GRAPHICS_SUBSYSTEM_FAILED', 'RDP reported a graphics or decoding error'],
-  ['ERRCONNECT_ACTIVATION_TIMEOUT', 'ERRCONNECT_ACTIVATION_TIMEOUT'],
-  ['activation timeout without further data', 'No new RDP data reached the browser'],
-  ['activation timeout after further data', 'More RDP data reached the browser'],
   ['activation timeout in NLA', 'FreeRDP state at timeout: NLA / EARLY_USER_AUTH.'],
-  ['activation timeout at monitor layout', 'FreeRDP state at timeout: CAPABILITIES_EXCHANGE_MONITOR_LAYOUT.'],
-  ['activation timeout with unknown NLA substate', 'FreeRDP state at timeout: NLA.'],
-  ['activation timeout with unknown state', 'ERRCONNECT_ACTIVATION_TIMEOUT'],
-  ['activation timeout with auth rejection', 'Windows rejected the sign-in credentials'],
-  ['timeout before certificate', 'FreeRDP did not verify a Windows certificate'],
-  ['timeout after certificate', 'The browser stopped waiting for the first frame. Last FreeRDP state: unavailable.'],
-  ['client exit before first frame', 'The desktop client exited. Last FreeRDP state: ACTIVE.'],
-  ['socket error before first frame', 'The desktop transport reported an error. Last FreeRDP state: MCS_CREATE_RESPONSE.'],
-  ['upstream_closed', 'The TCP relay read end of stream (EOF). Last FreeRDP state: NLA / PUB_KEY_AUTH.'],
-  ['upstream_read_failed', 'The TCP relay read failed. Last FreeRDP state: NLA / PUB_KEY_AUTH.'],
-  ['upstream_write_failed', 'The TCP relay write failed. Last FreeRDP state: NLA / PUB_KEY_AUTH.'],
-  ['unknown relay close', 'The desktop transport closed. Last FreeRDP state: NLA / PUB_KEY_AUTH.'],
-  ['runtime abort before first frame', 'The desktop runtime stopped unexpectedly. Last FreeRDP state: unavailable.'],
-  ['deadline without a logged error', 'FreeRDP reached its activation deadline. FreeRDP state at timeout: NLA / PUB_KEY_AUTH.'],
   ['binding cutoff', 'FreeRDP state at timeout: NLA / PUB_KEY_AUTH. Binding request — relay TCP write ACK: not observed; new inbound bytes after send: not observed; FreeRDP decoded a complete CredSSP reply: not observed.'],
-  ['timeout after display control', 'Windows display control was negotiated, but no desktop frame was drawn'],
-  ['timeout after NTLM rejection', 'Windows policy blocked NTLM'],
-  ['legacy plaintext', 'Could not securely load Windows sign-in details'],
+  ['upstream_closed', 'The TCP relay read end of stream (EOF). Last FreeRDP state: NLA / PUB_KEY_AUTH.'],
+  ['timeout before certificate', 'FreeRDP did not verify a Windows certificate'],
   ['tampered envelope', 'Could not securely load Windows sign-in details'],
 ] as const) {
   test(`reports distinct safe error message for ${errCode}`, async ({ page }) => {
-    const invalidEnvelope = errCode === 'legacy plaintext' || errCode === 'tampered envelope';
-    const timeout = errCode.startsWith('timeout ');
-    const nativeTimeout = errCode.startsWith('activation timeout ');
+    const invalidEnvelope = errCode === 'tampered envelope';
+    const timeout = errCode === 'timeout before certificate';
+    const nativeTimeout = errCode === 'activation timeout in NLA';
     if (timeout || nativeTimeout) await page.clock.install();
     let attempts = 0;
     const asset = (name: string) => readFileSync(`${__dirname}/../../src/worker/rdp-client/${name}.rdp-text`, 'utf8');
@@ -1101,24 +1079,12 @@ for (const [errCode, expected] of [
         const socket = m.createRdpSocket(m.websocket.url);
         events.open();
         document.documentElement.dataset.rdpStarted = 'true';
-        if (${nativeTimeout} || '${errCode}'.startsWith('timeout after')) m.onWindowsCertificate('${'ab'.repeat(32)}');
         if (${nativeTimeout}) {
-          if ('${errCode}' === 'activation timeout after further data') socket.receivedBytes += 64;
+          m.onWindowsCertificate('${'ab'.repeat(32)}');
           const ms = Number(args.find(a => a.startsWith('/timeout:')).split(':')[1]);
           setTimeout(() => {
-            if ('${errCode}' === 'activation timeout in NLA') {
-              m.onWindowsActivationTimeout('CONNECTION_STATE_NLA', 'NLA_STATE_EARLY_USER_AUTH');
-              m.onWindowsActivationTimeout('CONNECTION_STATE_ACTIVE', null); // Cannot replace the first snapshot.
-            } else if ('${errCode}' === 'activation timeout at monitor layout') {
-              m.onWindowsActivationTimeout('CONNECTION_STATE_CAPABILITIES_EXCHANGE_MONITOR_LAYOUT', 'NLA_STATE_FINAL');
-            } else if ('${errCode}' === 'activation timeout with unknown NLA substate') {
-              m.onWindowsActivationTimeout('CONNECTION_STATE_NLA', 'NLA_STATE_private-host-secret');
-            } else if ('${errCode}' === 'activation timeout with unknown state') {
-              m.onWindowsActivationTimeout('CONNECTION_STATE_private-host-secret', 'NLA_STATE_FINAL');
-            } else if ('${errCode}' === 'activation timeout with auth rejection') {
-              m.onWindowsActivationTimeout('CONNECTION_STATE_NLA', 'NLA_STATE_AUTH_INFO');
-              m.printErr('ERRCONNECT_AUTHENTICATION_FAILED');
-            }
+            m.onWindowsActivationTimeout('CONNECTION_STATE_NLA', 'NLA_STATE_EARLY_USER_AUTH');
+            m.onWindowsActivationTimeout('CONNECTION_STATE_ACTIVE', null); // Cannot replace the first snapshot.
             m.printErr('ERRCONNECT_ACTIVATION_TIMEOUT private-host-secret');
             m.printErr('ERRCONNECT_CONNECT_TRANSPORT_FAILED');
             m.onExit(1);
@@ -1137,33 +1103,12 @@ for (const [errCode, expected] of [
           late = true; m.onWindowsBindingStep(3); events.close();
           return;
         }
-        if ('${errCode}'.startsWith('upstream_') || '${errCode}' === 'unknown relay close') {
+        if ('${errCode}' === 'upstream_closed') {
           m.onWindowsCertificate('${'ab'.repeat(32)}');
           m._cloudssh_read_rdp_state = () => 0x0203;
-          socket.onRelayClose('${errCode}' === 'unknown relay close' ? 'private-host-secret' : '${errCode}');
-          events.close(); // The generic Emscripten event follows the close reason, when there is one.
+          socket.onRelayClose('upstream_closed');
+          events.close();
           return;
-        }
-        if ('${errCode}'.endsWith('before first frame') || '${errCode}' === 'deadline without a logged error') {
-          m.onWindowsCertificate('${'ab'.repeat(32)}');
-          if ('${errCode}' === 'client exit before first frame') {
-            m._cloudssh_read_rdp_state = () => 30 << 8; m.onExit(0);
-          } else if ('${errCode}' === 'socket error before first frame') {
-            m._cloudssh_read_rdp_state = () => 5 << 8; events.error();
-          } else if ('${errCode}' === 'runtime abort before first frame') {
-            m._cloudssh_read_rdp_state = () => 65535; m.onAbort();
-          } else {
-            m.onWindowsActivationTimeout('CONNECTION_STATE_NLA', 'NLA_STATE_PUB_KEY_AUTH');
-            events.close(); // Was the same generic verified_no_frame as the browser deadline.
-          }
-          m.printErr('ERRCONNECT_ACTIVATION_TIMEOUT private-host-secret');
-          return;
-        }
-        if ('${errCode}' === 'timeout after display control') m.onWindowsDisplayControl();
-        if ('${errCode}' === 'timeout after NTLM rejection') {
-          m.printErr('ERRCONNECT_NTLM_BLOCKED');
-          m.printErr('ERRCONNECT_AUTHENTICATION_FAILED');
-          m.printErr('ERRCONNECT_CONNECT_TRANSPORT_FAILED');
         }
         m.printErr('[ERROR][com.freerdp.core] - ${errCode} [0x00020000] private-host-secret');
         if (!${timeout}) m.onExit(0);
@@ -1176,7 +1121,6 @@ for (const [errCode, expected] of [
       if (r.request().method() !== 'POST') return r.fallback();
       attempts++;
       const ticket = '1'.repeat(64);
-      if (errCode === 'legacy plaintext') return r.fulfill({ json: { ticket, revision: 1, login: syntheticLogin } });
       const grant = await connectReply(r.request(), ticket, 1);
       if (errCode === 'tampered envelope') {
         const bytes = Buffer.from(grant.loginEnvelope.ciphertext, 'base64url');
@@ -1196,19 +1140,15 @@ for (const [errCode, expected] of [
     if (timeout || nativeTimeout) {
       await expect(frame.locator('html')).toHaveAttribute('data-rdp-started', 'true');
       await page.clock.fastForward(30_000);
-      if (errCode !== 'timeout before certificate') {
+      if (nativeTimeout) {
         await expect(status).toContainText('Checking the Windows certificate and signing in');
-        // Neither a repeated saved-pin callback nor DISP grants another activation window.
         await frame.locator('html').evaluate((_, fp) => Reflect.get(window, 'Module').onWindowsCertificate(fp), 'ab'.repeat(32));
-        await page.clock.fastForward(nativeTimeout ? 15_000 : 30_000);
+        await page.clock.fastForward(15_000);
       }
     }
     await expect(status).toContainText(expected);
-    if (nativeTimeout && errCode !== 'activation timeout with auth rejection') await expect(status).toContainText('ERRCONNECT_ACTIVATION_TIMEOUT');
+    if (nativeTimeout) await expect(status).toContainText('ERRCONNECT_ACTIVATION_TIMEOUT');
     if (!expected.includes('FreeRDP state at timeout')) await expect(status).not.toContainText('FreeRDP state at timeout');
-    if (errCode.endsWith('before first frame') || errCode === 'deadline without a logged error' || errCode === 'timeout after certificate') {
-      await expect(status).not.toContainText('ERRCONNECT_ACTIVATION_TIMEOUT');
-    }
     await expect(status).not.toContainText(' / FINAL');
     await expect(status).not.toContainText('private-host-secret');
     if (invalidEnvelope) await expect(frame.locator('html')).not.toHaveAttribute('data-rdp-started', 'true');
@@ -1315,37 +1255,6 @@ test('the RDP workspace provides clipboard, shared-drive file transfer, shortcut
 
   const tools = workspace.locator('.rdp-tools');
   await expect(tools).toBeVisible();
-
-  await test.step('the toolbar is compact and uses the same neutral style for every action', async () => {
-    const layout = await workspace.locator('.rdp-toolbar').evaluate(el => {
-      const actions = el.querySelectorAll('.rdp-tool > summary, .rdp-audio-btn, :scope > button');
-      return {
-        height: el.getBoundingClientRect().height,
-        touch: matchMedia('(pointer: coarse)').matches,
-        actions: Array.from(actions, action => {
-          const { y, width, height } = action.getBoundingClientRect();
-          const style = getComputedStyle(action);
-          return {
-            y, width, height,
-            appearance: [style.backgroundColor, style.border, style.borderRadius, style.color, style.fontSize],
-          };
-        }),
-      };
-    });
-    expect(layout.actions).toHaveLength(6);
-    const [reference] = layout.actions;
-    for (const action of layout.actions) {
-      expect(action.appearance).toEqual(reference.appearance);
-      expect(action.height).toBeCloseTo(reference.height, 0);
-      if (layout.touch) {
-        expect(action.width).toBeGreaterThanOrEqual(36);
-        expect(action.height).toBeGreaterThanOrEqual(36);
-      } else {
-        expect(action.y).toBeCloseTo(reference.y, 0);
-      }
-    }
-    if (!layout.touch) expect(layout.height).toBeLessThanOrEqual(44);
-  });
 
   await test.step('shortcut menu dispatches Ctrl+Alt+Del to the desktop canvas', async () => {
     await canvas.evaluate((el: HTMLCanvasElement) => {

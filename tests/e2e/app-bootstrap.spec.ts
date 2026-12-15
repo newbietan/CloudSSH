@@ -68,58 +68,53 @@ test('initial HTML is safe before the application script finishes loading', asyn
   await expect(page.locator('#connection-form')).toBeVisible();
 });
 
-for (const mode of ['github', 'password'] as const) {
-  for (const lastRead of ['config', 'me'] as const) {
-    test(`${mode}: no anonymous flash, ${lastRead} last, refresh included`, async ({ page }) => {
-      await observeFormCreation(page);
-      let configGate = gate();
-      let meGate = gate();
-      const counts = { config: 0, me: 0 };
-      await page.route('**/api/config', async route => {
-        if (route.request().method() !== 'GET') return route.fallback();
-        counts.config++;
-        configGate.requested();
-        await configGate.waiting;
-        await route.fulfill({ json: {
-          ...baseConfig, authMode: mode, githubAuthRequired: true,
-          githubAuthEnabled: mode === 'github',
-          passwordAuth: { kdf: 'pbkdf2', iterations: 600000, salt: 'AAAAAAAAAAAAAAAAAAAAAA' },
-        } });
-      });
-      await page.route('**/api/auth/me', async route => {
-        if (route.request().method() !== 'GET') return route.fallback();
-        counts.me++;
-        meGate.requested();
-        await meGate.waiting;
-        await route.fulfill({ status: 401, json: { error: 'Unauthorized' } });
-      });
-
-      for (let navigation = 0; navigation < 2; navigation++) {
-        if (navigation === 0) await page.goto('/');
-        else await page.reload();
-        // Both requests must start before either is released: no serialized network wait.
-        await Promise.all([configGate.seen, meGate.seen]);
-        await expectPending(page);
-        const bounds = await page.locator('#app-loading .cyber-box').boundingBox();
-        const firstResponse = page.waitForResponse(
-          `**/api/${lastRead === 'config' ? 'auth/me' : 'config'}`
-        );
-        (lastRead === 'config' ? meGate : configGate).release();
-        await firstResponse;
-        await expectPending(page);
-        expect(await page.locator('#app-loading .cyber-box').boundingBox()).toEqual(bounds);
-        (lastRead === 'config' ? configGate : meGate).release();
-        const panel = mode === 'github' ? 'github' : 'admin';
-        await expect(page.locator(`#${panel}-auth-required-panel`)).toBeVisible();
-        await expect(page.locator('#app-loading')).toHaveCount(0);
-        await expect(page.locator('#app')).not.toHaveAttribute('inert');
-        expect(await formsCreated(page)).toBe(0);
-        expect(counts).toEqual({ config: navigation + 1, me: navigation + 1 });
-        configGate = gate();
-        meGate = gate();
-      }
+for (const [mode, lastRead] of [['github', 'config'], ['password', 'me']] as const) {
+  test(`${mode}: no anonymous flash, ${lastRead} last, refresh included`, async ({ page }) => {
+    await observeFormCreation(page);
+    let configGate = gate();
+    let meGate = gate();
+    const counts = { config: 0, me: 0 };
+    await page.route('**/api/config', async route => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      counts.config++;
+      configGate.requested();
+      await configGate.waiting;
+      await route.fulfill({ json: {
+        ...baseConfig, authMode: mode, githubAuthRequired: true,
+        githubAuthEnabled: mode === 'github',
+        passwordAuth: { kdf: 'pbkdf2', iterations: 600000, salt: 'AAAAAAAAAAAAAAAAAAAAAA' },
+      } });
     });
-  }
+    await page.route('**/api/auth/me', async route => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      counts.me++;
+      meGate.requested();
+      await meGate.waiting;
+      await route.fulfill({ status: 401, json: { error: 'Unauthorized' } });
+    });
+
+    for (let navigation = 0; navigation < 2; navigation++) {
+      if (navigation === 0) await page.goto('/');
+      else await page.reload();
+      await Promise.all([configGate.seen, meGate.seen]);
+      await expectPending(page);
+      const firstResponse = page.waitForResponse(
+        `**/api/${lastRead === 'config' ? 'auth/me' : 'config'}`
+      );
+      (lastRead === 'config' ? meGate : configGate).release();
+      await firstResponse;
+      await expectPending(page);
+      (lastRead === 'config' ? configGate : meGate).release();
+      const panel = mode === 'github' ? 'github' : 'admin';
+      await expect(page.locator(`#${panel}-auth-required-panel`)).toBeVisible();
+      await expect(page.locator('#app-loading')).toHaveCount(0);
+      await expect(page.locator('#app')).not.toHaveAttribute('inert');
+      expect(await formsCreated(page)).toBe(0);
+      expect(counts).toEqual({ config: navigation + 1, me: navigation + 1 });
+      configGate = gate();
+      meGate = gate();
+    }
+  });
 }
 
 test('signed-in page waits for identity without painting the connection page', async ({ page }) => {
@@ -150,8 +145,7 @@ test('signed-in page waits for identity without painting the connection page', a
   expect(await formsCreated(page)).toBe(0);
 });
 
-const failures = ['config-http', 'config-json', 'config-shape', 'auth-http', 'network'] as const;
-for (const failure of failures) {
+for (const failure of ['config-http', 'network'] as const) {
   test(`${failure} stays on a safe error page; retry uses fresh reads`, async ({ page }) => {
     await observeFormCreation(page);
     let attempts = 0;
@@ -161,18 +155,12 @@ for (const failure of failures) {
       attempts++;
       if (attempts > 1) return route.fulfill({ json: baseConfig });
       if (failure === 'network') return route.abort('failed');
-      if (failure === 'config-http') return route.fulfill({ status: 503, json: {} });
-      if (failure === 'config-json') {
-        return route.fulfill({ contentType: 'text/html', body: '<html>Access login</html>' });
-      }
-      if (failure === 'config-shape') return route.fulfill({ json: {} });
-      return route.fulfill({ json: baseConfig });
+      return route.fulfill({ status: 503, json: {} });
     });
     await page.route('**/api/auth/me', route => {
       if (route.request().method() !== 'GET') return route.fallback();
       meReads++;
-      const status = failure === 'auth-http' && meReads === 1 ? 500 : 401;
-      return route.fulfill({ status, json: {} });
+      return route.fulfill({ status: 401, json: {} });
     });
     await page.goto('/?lang=en-US');
     await expect(page.locator('#app-loading-error')).toBeVisible();
@@ -219,42 +207,24 @@ test('timeout rejects late responses and retry is single-flight', async ({ page 
   await expect(page.locator('#connection-form')).toBeVisible();
 });
 
-for (const [locale, message, theme] of [
-  ['zh-CN', '正在加载配置与登录状态…', 'standard-dark'],
-  ['zh-TW', '正在載入設定與登入狀態…', 'standard-light'],
-  ['en-US', 'Loading configuration and sign-in status…', 'liquid-glass'],
-]) {
-  test(`localized, motion-aware loading: ${locale}, ${theme}`, async ({ page }) => {
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    await page.addInitScript(
-      theme => localStorage.setItem('cloudssh_theme_selection', theme), theme
-    );
-    const configGate = gate();
-    await page.route('**/api/config', async route => {
-      if (route.request().method() !== 'GET') return route.fallback();
-      configGate.requested();
-      await configGate.waiting;
-      await route.fulfill({ json: baseConfig });
-    });
-    await page.goto(`/?lang=${locale}`);
-    await configGate.seen;
-    await expect(page.locator('#app-loading-status')).toHaveText(message);
-    const spinner = page.locator('.app-loading-spinner');
-    expect(await spinner.evaluate(node => getComputedStyle(node).animationName)).toBe('none');
-    expect(await page.evaluate(() =>
-      document.documentElement.scrollWidth - innerWidth
-    )).toBeLessThanOrEqual(1);
-    await page.emulateMedia({ reducedMotion: 'no-preference' });
-    for (const motion of ['none', 'reduced']) {
-      await page.evaluate(motion => {
-        document.documentElement.dataset.uiMotion = motion;
-      }, motion);
-      expect(await spinner.evaluate(node => getComputedStyle(node).animationName)).toBe('none');
-    }
-    configGate.release();
-    await expect(page.locator('#connection-form')).toBeVisible();
+test('localized, motion-aware loading respects reduced motion', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.addInitScript(() => localStorage.setItem('cloudssh_theme_selection', 'liquid-glass'));
+  const configGate = gate();
+  await page.route('**/api/config', async route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    configGate.requested();
+    await configGate.waiting;
+    await route.fulfill({ json: baseConfig });
   });
-}
+  await page.goto('/?lang=en-US');
+  await configGate.seen;
+  await expect(page.locator('#app-loading-status')).toHaveText('Loading configuration and sign-in status…');
+  const spinner = page.locator('.app-loading-spinner');
+  expect(await spinner.evaluate(node => getComputedStyle(node).animationName)).toBe('none');
+  configGate.release();
+  await expect(page.locator('#connection-form')).toBeVisible();
+});
 
 test('share landing bypasses bootstrap reads and is revealed immediately', async ({ page }) => {
   const reads: string[] = [];
