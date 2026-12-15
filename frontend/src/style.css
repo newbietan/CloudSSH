@@ -6398,27 +6398,82 @@ html[data-component-card] .server-card.server-card--expiry-auto {
   border-bottom: 1px solid var(--border-strong);
   padding: 4px 8px;
 }
-.server-expiry-options {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.server-expiry-options.hidden {
-  display: none;
-}
 .server-expiry-auto-row {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 14px;
+  gap: 8px 12px;
+  min-width: 0;
 }
-.server-expiry-checkbox-label {
+.server-expiry-auto-row.hidden {
+  display: none;
+}
+.server-expiry-switch-label {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   font-size: 12px;
   color: var(--on-surface);
   cursor: pointer;
+  user-select: none;
+}
+.server-expiry-switch-text {
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.server-expiry-switch-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  margin: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+.server-expiry-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--on-surface) 12%, var(--bg-elevated));
+  transition:
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease;
+  flex-shrink: 0;
+}
+.server-expiry-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  transform: translateX(0);
+  transition:
+    transform var(--motion-fast) ease,
+    background-color var(--motion-fast) ease;
+}
+.server-expiry-switch-input:checked + .server-expiry-switch-track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.server-expiry-switch-input:checked + .server-expiry-switch-track .server-expiry-switch-thumb {
+  background: var(--on-accent);
+  transform: translateX(16px);
+}
+.server-expiry-switch-input:focus-visible + .server-expiry-switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .server-expiry-switch-track,
+  .server-expiry-switch-thumb {
+    transition: none;
+  }
 }
 .server-expiry-cycle-group {
   display: inline-flex;
@@ -6427,27 +6482,6 @@ html[data-component-card] .server-card.server-card--expiry-auto {
 }
 .server-expiry-cycle-group.hidden {
   display: none;
-}
-.server-expiry-extend-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-.server-expiry-extend-row.hidden {
-  display: none;
-}
-.server-expiry-extend-btn {
-  border-radius: var(--control-radius);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
-  color: var(--accent);
-  font-weight: 600;
-  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease;
-}
-.server-expiry-extend-btn:hover {
-  border-color: var(--accent);
-  background: var(--accent-bg);
 }
 
 /* 账户级到期提醒设置弹窗 */

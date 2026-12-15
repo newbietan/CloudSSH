@@ -9,7 +9,7 @@ function browserTodayIso(): string {
   }
 }
 
-test('Linux 与 Windows 服务器到期高亮、汇总筛选、按到期排序与快捷顺延', async ({ page }) => {
+test('Linux 与 Windows 服务器到期高亮、汇总筛选、按到期排序与开关自动续期配置', async ({ page }) => {
   const today = browserTodayIso();
   const tomorrow = addDaysIso(today, 1);
   const inThreeDays = addDaysIso(today, 3);
@@ -170,6 +170,8 @@ test('Linux 与 Windows 服务器到期高亮、汇总筛选、按到期排序�
   const banner = page.locator('#server-expiry-banner');
   await expect(banner).toBeVisible();
   await expect(banner).toContainText('3');
+  await expect(banner.locator('button')).toHaveCount(1);
+  await expect(banner.locator('#server-expiry-banner-filter')).toHaveText('查看');
 
   // Distinct highlight classes on Linux and Windows cards.
   await expect(page.locator('#card-1')).toHaveClass(/server-card--expiry-soon/);
@@ -193,15 +195,32 @@ test('Linux 与 Windows 服务器到期高亮、汇总筛选、按到期排序�
   const firstCardId = await page.locator('#server-grid > .server-card').first().getAttribute('id');
   expect(firstCardId).toBe('card-2');
 
-  // Edit Linux server expiry with quick-extend "+1 个月" button.
+  // Edit Linux server: switch on "是否自动续期" horizontally -> cycle selector appears immediately without manual +1 buttons.
   await page.locator('#edit-1').click();
   await expect(page.locator('#server-ssh-expiry-date')).toHaveValue(tomorrow);
-  await page.locator('#server-ssh-expiry-section').getByRole('button', { name: '+1 个月' }).click();
+  await expect(page.locator('#server-ssh-expiry-section')).not.toContainText('快捷顺延');
+  const sshSwitch = page.locator('#server-ssh-expiry-section').getByRole('switch', { name: '是否自动续期' });
+  await expect(sshSwitch).toBeVisible();
+  await expect(sshSwitch).not.toBeChecked();
+  await expect(page.locator('#server-ssh-expiry-cycle-quarterly')).toBeHidden();
+  // Horizontal layout on desktop: date input and auto-renew switch sit on the same row.
+  const [dateBox, switchBox] = await Promise.all([
+    page.locator('#server-ssh-expiry-date').boundingBox(),
+    sshSwitch.boundingBox(),
+  ]);
+  expect(Math.abs((dateBox?.y ?? 0) - (switchBox?.y ?? 0))).toBeLessThan(20);
+  await sshSwitch.click();
+  await expect(sshSwitch).toBeChecked();
+  await expect(page.locator('#server-ssh-expiry-cycle-quarterly')).toBeVisible();
+  await page.locator('#server-ssh-expiry-cycle-quarterly').click();
   await expect(page.locator('#server-submit-btn')).toBeEnabled();
   await page.locator('#server-submit-btn').click();
   await expect.poll(() => sshUpdates.length).toBe(1);
-  expect(sshUpdates[0].expiry).toMatchObject({ auto_renew: false, renew_cycle: null });
-  expect((sshUpdates[0].expiry as { expires_at: string }).expires_at > tomorrow).toBe(true);
+  expect(sshUpdates[0].expiry).toEqual({
+    expires_at: tomorrow,
+    auto_renew: true,
+    renew_cycle: 'quarterly',
+  });
 
   // Edit Windows Server expiry ONLY -> "ends active sessions" warning stays hidden and saves expiry cleanly.
   await page.locator(`#rdp-edit-${rdpId}`).click();
@@ -218,10 +237,16 @@ test('Linux 与 Windows 服务器到期高亮、汇总筛选、按到期排序�
     anchor_day: Number(tomorrow.slice(8)),
   });
 
-  // Open Reminder Settings modal, configure Telegram with 3-day lead, test send, and save.
+  // Open Reminder Settings modal, verify simplified copy, configure Telegram with 3-day lead, test send, and save.
   await page.locator('#expiry-reminder-btn').click();
   const modal = page.locator('#expiry-reminder-modal');
   await expect(modal).toBeVisible();
+  await expect(modal).not.toContainText('AES-256-GCM');
+  await expect(modal).not.toContainText('站内高亮默认开启');
+  await expect(modal.locator('#expiry-reminder-timezone')).not.toContainText('09:00');
+  await modal.locator('#expiry-reminder-channel').selectOption('feishu');
+  await expect(modal.locator('#expiry-reminder-feishu-fields')).toContainText('仅支持飞书/Lark 官方自定义机器人地址');
+  await expect(modal.locator('#expiry-reminder-feishu-fields')).not.toContainText('open.larksuite.com');
   await modal.locator('#expiry-reminder-channel').selectOption('telegram');
   await modal.locator('#expiry-reminder-lead-days').selectOption('3');
   await modal.locator('#expiry-tg-token').fill('123456789:AAH_valid-Token_1234567890');

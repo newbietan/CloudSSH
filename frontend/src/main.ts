@@ -390,7 +390,7 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
     (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => {
       showTerminalFromServer(wsUrl, serverName, hostInfo);
     },
-    config, id => { void rdpWorkspace?.open(id); }, () => expiryReminderPanel.open()
+    config, id => { void rdpWorkspace?.open(id); }
   );
 }
 

@@ -3,7 +3,6 @@ import {
   type RenewCycle,
   type ServerExpiry,
   type ServerExpiryInput,
-  addMonthsAnchored,
   isValidIsoDate,
   todayIsoInTimezone,
 } from '../../src/server-expiry-schema';
@@ -25,19 +24,17 @@ export function cycleLabelKey(cycle: RenewCycle): TranslationKey {
 }
 
 /**
- * Shared optional expiry + auto-renew fieldset mounted into both Linux (SSH)
+ * Shared optional expiry + auto-renew row mounted into both Linux (SSH)
  * and Windows Server (RDP) panels inside #server-modal.
  */
 export class ExpiryFieldsControl {
   private readonly root = document.createElement('div');
   private readonly dateInput = document.createElement('input');
   private readonly clearBtn = document.createElement('button');
-  private readonly optionsWrap = document.createElement('div');
+  private readonly autoGroup = document.createElement('div');
   private readonly autoRenewCheck = document.createElement('input');
   private readonly cycleWrap = document.createElement('div');
   private readonly cycleButtons = new Map<RenewCycle, HTMLButtonElement>();
-  private readonly autoHint = localizedElement('p', 'expiry.autoRenewHint');
-  private readonly quickExtendRow = document.createElement('div');
   private selectedCycle: RenewCycle = 'monthly';
 
   constructor(
@@ -47,8 +44,8 @@ export class ExpiryFieldsControl {
   ) {
     this.root.className = 'server-expiry-section';
 
-    const dateRow = document.createElement('div');
-    dateRow.className = 'server-expiry-date-row';
+    const row = document.createElement('div');
+    row.className = 'server-expiry-date-row';
 
     const dateLabel = document.createElement('label');
     dateLabel.htmlFor = `server-${prefix}-expiry-date`;
@@ -73,21 +70,29 @@ export class ExpiryFieldsControl {
     this.clearBtn.dataset.i18n = 'expiry.clearDate';
     this.clearBtn.textContent = t('expiry.clearDate');
 
-    dateRow.append(dateLabel, this.dateInput, this.clearBtn);
+    // Horizontal inline auto-renew toggle + cycle selector (shown once a date is chosen).
+    this.autoGroup.className = 'server-expiry-auto-row hidden';
 
-    // Progressive disclosure: auto-renew, cycle picker, and quick-extend appear only when a date is set.
-    this.optionsWrap.className = 'server-expiry-options hidden';
+    const switchLabel = document.createElement('label');
+    switchLabel.className = 'server-expiry-switch-label';
+    switchLabel.htmlFor = `server-${prefix}-expiry-auto`;
 
-    const autoRow = document.createElement('div');
-    autoRow.className = 'server-expiry-auto-row';
+    const switchText = localizedElement('span', 'expiry.autoRenew');
+    switchText.className = 'server-expiry-switch-text';
 
-    const autoLabel = document.createElement('label');
-    autoLabel.className = 'server-expiry-checkbox-label';
     this.autoRenewCheck.id = `server-${prefix}-expiry-auto`;
     this.autoRenewCheck.type = 'checkbox';
-    this.autoRenewCheck.className = 'accent-[var(--accent)] w-4 h-4';
-    const autoText = localizedElement('span', 'expiry.autoRenew');
-    autoLabel.append(this.autoRenewCheck, autoText);
+    this.autoRenewCheck.setAttribute('role', 'switch');
+    this.autoRenewCheck.className = 'server-expiry-switch-input';
+
+    const switchTrack = document.createElement('span');
+    switchTrack.className = 'server-expiry-switch-track';
+    switchTrack.setAttribute('aria-hidden', 'true');
+    const switchThumb = document.createElement('span');
+    switchThumb.className = 'server-expiry-switch-thumb';
+    switchTrack.append(switchThumb);
+
+    switchLabel.append(switchText, this.autoRenewCheck, switchTrack);
 
     this.cycleWrap.className = 'server-expiry-cycle-group hidden';
     this.cycleWrap.setAttribute('role', 'group');
@@ -110,29 +115,9 @@ export class ExpiryFieldsControl {
       this.cycleWrap.append(btn);
     }
 
-    autoRow.append(autoLabel, this.cycleWrap);
-
-    this.autoHint.className = 'text-[11px] text-muted hidden';
-
-    this.quickExtendRow.className = 'server-expiry-extend-row hidden';
-    const extendLabel = localizedElement('span', 'expiry.quickExtend');
-    extendLabel.className = 'text-[11px] text-dim shrink-0';
-    this.quickExtendRow.append(extendLabel);
-
-    for (const [months, key] of [
-      [1, 'expiry.extend1m'],
-      [3, 'expiry.extend3m'],
-      [12, 'expiry.extend1y'],
-    ] as const) {
-      const btn = localizedElement('button', key);
-      btn.type = 'button';
-      btn.className = 'server-expiry-extend-btn text-[11px] px-2 py-0.5 cursor-pointer';
-      btn.addEventListener('click', () => this.extendByMonths(months));
-      this.quickExtendRow.append(btn);
-    }
-
-    this.optionsWrap.append(autoRow, this.autoHint, this.quickExtendRow);
-    this.root.append(dateRow, this.optionsWrap);
+    this.autoGroup.append(switchLabel, this.cycleWrap);
+    row.append(dateLabel, this.dateInput, this.clearBtn, this.autoGroup);
+    this.root.append(row);
     container.replaceChildren(this.root);
 
     this.dateInput.addEventListener('input', () => {
@@ -155,23 +140,13 @@ export class ExpiryFieldsControl {
     this.syncVisibility();
   }
 
-  private extendByMonths(months: number): void {
-    const today = localTodayIso();
-    const current = this.dateInput.value.trim();
-    const base = isValidIsoDate(current) && current >= today ? current : today;
-    this.dateInput.value = addMonthsAnchored(base, months);
-    this.syncVisibility();
-    this.onChange();
-  }
-
   private syncVisibility(): void {
     const hasDate = isValidIsoDate(this.dateInput.value.trim());
     const autoRenew = hasDate && this.autoRenewCheck.checked;
     this.clearBtn.classList.toggle('hidden', !hasDate);
-    this.optionsWrap.classList.toggle('hidden', !hasDate);
+    this.autoGroup.classList.toggle('hidden', !hasDate);
     this.cycleWrap.classList.toggle('hidden', !autoRenew);
-    this.autoHint.classList.toggle('hidden', !autoRenew);
-    this.quickExtendRow.classList.toggle('hidden', !hasDate || autoRenew);
+    this.autoRenewCheck.setAttribute('aria-checked', String(autoRenew));
     for (const [cycle, btn] of this.cycleButtons) {
       const active = cycle === this.selectedCycle;
       btn.classList.toggle('auth-tab-active', active);
@@ -212,7 +187,11 @@ export class ExpiryFieldsControl {
   isEqualTo(expiry: ServerExpiry | null | undefined): boolean {
     const baseline =
       expiry && isValidIsoDate(expiry.expires_at)
-        ? JSON.stringify([expiry.expires_at, expiry.auto_renew === true, expiry.auto_renew ? (expiry.renew_cycle ?? 'monthly') : null])
+        ? JSON.stringify([
+            expiry.expires_at,
+            expiry.auto_renew === true,
+            expiry.auto_renew ? (expiry.renew_cycle ?? 'monthly') : null,
+          ])
         : 'null';
     return this.snapshot() === baseline;
   }

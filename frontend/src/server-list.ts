@@ -270,7 +270,6 @@ export class ServerList {
     onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void,
     config: AppConfig,
     private readonly openRdp?: (id: string) => void,
-    private readonly onOpenReminderSettings?: () => void,
   ) {
     this.user = user;
     this.onLogout = onLogout;
@@ -501,9 +500,6 @@ export class ServerList {
       this.expiryFilterOnly = !this.expiryFilterOnly;
       this.currentPage = 1;
       this.renderServerGrid();
-    }, events);
-    document.getElementById('server-expiry-banner-config')?.addEventListener('click', () => {
-      if (!this.listAccessDenied) this.onOpenReminderSettings?.();
     }, events);
     document.getElementById('server-page-prev')?.addEventListener('click', () => {
       this.currentPage--;

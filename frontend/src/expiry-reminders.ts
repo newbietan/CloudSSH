@@ -112,9 +112,6 @@ export class ExpiryReminderPanel {
     );
     header.classList.add('mb-4');
 
-    const subtitle = localizedElement('p', 'expiryReminder.subtitle');
-    subtitle.className = 'text-xs text-muted mb-4 leading-relaxed';
-
     const form = document.createElement('form');
     form.id = 'expiry-reminder-form';
     form.className = 'space-y-4';
@@ -254,9 +251,6 @@ export class ExpiryReminderPanel {
 
     this.feishuSection.append(fsWebhookGroup, fsSecretGroup);
 
-    const privacyNote = localizedElement('p', 'expiryReminder.privacyNote');
-    privacyNote.className = 'text-[11px] text-dim leading-relaxed';
-
     this.deliveryStatusEl = document.createElement('div');
     this.deliveryStatusEl.id = 'expiry-reminder-delivery-status';
     this.deliveryStatusEl.className = 'text-[11px] space-y-1 hidden';
@@ -288,13 +282,12 @@ export class ExpiryReminderPanel {
       this.timezoneHintEl,
       this.telegramSection,
       this.feishuSection,
-      privacyNote,
       this.deliveryStatusEl,
       this.feedbackEl,
       actions
     );
 
-    panel.append(header, subtitle, form);
+    panel.append(header, form);
     dialog.append(panel);
     document.body.append(dialog);
 
