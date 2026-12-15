@@ -1,9 +1,9 @@
 {
   "name": "cloudssh",
-  "version": "2.15.1",
+  "version": "2.15.2",
   "packageManager": "pnpm@11.8.0",
   "description": "纯 Cloudflare 架构 Web SSH 工具",
-  "main": "src/worker/index.ts",
+  "main": "src/worker/rdp-entry.ts",
   "scripts": {
     "dev": "node scripts/build-html.js && wrangler dev",
     "deploy": "node scripts/build-html.js && wrangler deploy",
@@ -20,12 +20,6 @@
     "test:e2e": "playwright test",
     "test:interop": "CLOUDSSH_SSHD_INTEROP=1 CLOUDSSH_GATEWAY_INTEROP=1 vitest run tests/interop",
     "verify": "pnpm run typecheck && pnpm test && pnpm run build:frontend && pnpm run test:e2e"
-  },
-  "knip": {
-    "ignoreDependencies": [
-      "cloudflare",
-      "cloudflare:sockets"
-    ]
   },
   "keywords": [
     "ssh",

@@ -61,22 +61,3 @@ export function toSSHMPInt(bytes: Uint8Array): Uint8Array {
 
   return result;
 }
-
-export function extractRawECDHPoint(blob: Uint8Array): Uint8Array {
-  let offset = 0;
-
-  const keyTypeLen = readUint32(blob, offset);
-  offset += 4 + keyTypeLen;
-
-  const curveLen = readUint32(blob, offset);
-  offset += 4 + curveLen;
-
-  const pointLen = readUint32(blob, offset);
-  offset += 4;
-
-  return blob.subarray(offset, offset + pointLen);
-}
-
-export function encodePrefixedString(str: string | Uint8Array): Uint8Array {
-  return encodeString(str);
-}

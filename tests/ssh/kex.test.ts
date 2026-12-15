@@ -295,20 +295,9 @@ describe('kex — parseKEXInit 边界与错误', () => {
     expect(msg.kexAlgorithms).toEqual(['']); // 空列表 → ['']
   });
 
-  it('对过短报文（cookie 未读完）会越界读取 —— 固化当前行为', () => {
-    // parseKEXInit 不做边界检查；固化"不做边界检查"这条不变性，
-    // 提醒未来若加边界检查需更新此用例。
+  it('对过短报文（cookie 未读完）抛出格式错误', () => {
     const short = new Uint8Array([SSH_MSG_KEXINIT, 1, 2, 3]);
-    // 当前实现会读 data[1..16] 但数组只有 4 字节，返回 undefined 而不抛
-    // —— 不强制断言具体行为，只确认不会静默返回合理值
-    let threw = false;
-    try {
-      parseKEXInit(short);
-    } catch {
-      threw = true;
-    }
-    // 接受两种行为：抛错 或 不抛错但返回畸形数据。重点是此用例提醒：边界检查缺失。
-    expect(typeof threw).toBe('boolean');
+    expect(() => parseKEXInit(short)).toThrow(/Malformed KEXINIT|truncated/i);
   });
 });
 
@@ -403,7 +392,7 @@ describe('kex — filterExtInfo (RFC 8301)', () => {
     expect(filterExtInfo(['ext-info-s', 'curve25519-sha256'])).toEqual(['curve25519-sha256']);
   });
 
-  it('不过滤同名前缀但不同后缀的算法（事实不存在但恶意构造）', () => {
+  it('按 ext-info- 前缀统一过滤伪算法标识', () => {
     expect(filterExtInfo(['ext-info-x', 'curve25519-sha256'])).toEqual(['curve25519-sha256']);
   });
 

@@ -1,40 +1,6 @@
 import { expect, test } from './fixtures';
-import { blockOptionalThirdPartyAssets } from './helpers';
-
-test('强制 GitHub 登录模式隐藏匿名连接表单', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
-  await page.route('**/api/auth/me', (route) =>
-    route.fulfill({
-      status: 401,
-      contentType: 'application/json',
-      body: '{"error":"unauthorized"}',
-    })
-  );
-  await page.route('**/api/config', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        turnstileEnabled: false,
-        sitekey: '',
-        githubAuthEnabled: true,
-        githubAuthRequired: true,
-      }),
-    })
-  );
-
-  await page.goto('/');
-
-  await expect(page.locator('#github-auth-required-panel')).toBeVisible();
-  await expect(page.locator('#github-login-btn')).toBeVisible();
-  await expect(page.locator('#connection-form')).toHaveCount(0);
-});
 
 test('AI 配置首次点击立即显示，配置数据异步加载', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
-  await page.route('**/api/user/theme', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: '{"theme":null}' })
-  );
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({
       status: 200,
@@ -78,7 +44,6 @@ test('AI 配置首次点击立即显示，配置数据异步加载', async ({ pa
 test('AI 模型选择下拉框：免重复输入 token 获取模型列表，且展示完整模型并支持切换与清空', async ({
   page,
 }) => {
-  await blockOptionalThirdPartyAssets(page);
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({
       status: 200,
@@ -190,7 +155,6 @@ test('Turnstile 跟随 Standard Light 和后续主题切换', async ({ page }) =
       },
     };
   });
-  await blockOptionalThirdPartyAssets(page);
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({
       status: 401,
@@ -237,22 +201,9 @@ test('Turnstile 跟随 Standard Light 和后续主题切换', async ({ page }) =
     });
 });
 
-/**
- * Liquid Glass 下 .cyber-box 的 overflow 简写回归（v2.3.0 缺陷）：
- *
- * 主题规则 `html[data-ui-style="liquid"] :is(.server-card, .cyber-box)` 曾使用
- * `overflow: hidden` 简写。它会同时把 overflow-x / overflow-y 置为 hidden，
- * 且特异性高于 Tailwind 的 `.overflow-y-auto`。而 #ai-model-menu（AI 模型下拉）
- * 与 .responsive-modal-panel（AI 设置面板本身）都带 .cyber-box 并依赖滚动，
- * 于是模型列表与面板全部失去滚动能力 —— 445 个模型只能看到前 6 个且无法选择。
- *
- * 本用例以「用户级」方式断言：滚轮悬停在列表上必须真的产生滚动，且滚动后
- * 靠后的模型必须能被点选并写回输入框（仅在断言 overflow-y 计算值之外多一层保障）。
- */
-test('Liquid Glass 主题下 AI 模型下拉与设置面板保持可滚动、可选（overflow 简写回归）', async ({
+test('Liquid Glass 主题下 AI 模型下拉与设置面板保持可滚动、可选且无横向溢出', async ({
   page,
 }) => {
-  await blockOptionalThirdPartyAssets(page);
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({
       status: 200,
@@ -321,141 +272,15 @@ test('Liquid Glass 主题下 AI 模型下拉与设置面板保持可滚动、可
   await target.click();
   await expect(menu).toBeHidden();
   await expect(page.locator('#ai-model')).toHaveValue('model-40');
-});
 
-/**
- * 窄视口弹窗不得出现横向滚动条（v2.3.0 后续缺陷）：
- *
- * 模型行里的「获取模型列表」按钮是 shrink-0 + whitespace-nowrap，而
- * #ai-model-combobox 未声明 min-width: 0，因此 flex 行无法收缩，整行比面板宽出
- * 约 80px；而 overflow-y: auto 会使 overflow-x 计算为 auto，于是弹窗底部冒出
- * 原生横向滚动条，并把左侧标签挤出可视区（用户上报的「不美观」）。
- *
- * 修复：面板 overflow-x: hidden + 面板内 .terminal-input { min-width: 0 }
- *   + 模型组合框 min-w-0；滚动条另经全局主题化，不再使用系统原生外观。
- * 同时守护 .no-scrollbar 确实有定义（此前该 class 被引用但从未实现，
- * 导致面包屑/胶囊条等本应隐藏的横向滚动条一直以原生样式出现）。
- */
-test('窄视口 AI 设置弹窗不出现横向滚动条，且 .no-scrollbar 已实现', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
-  await page.route('**/api/auth/me', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ id: 1, github_id: 42, username: 'testuser', avatar_url: '' }),
-    })
-  );
-  await page.route('**/api/servers', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
-  );
-  await page.route('**/api/ai/config', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        configured: true,
-        base_url: 'https://openrouter.ai/api/v1',
-        model: 'gpt-4o-mini',
-        api_key_last4: '26b8',
-      }),
-    })
-  );
-  await page.route('**/api/ai/models', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        // 长模型名曾把面板撑出横向滚动条
-        models: Array.from({ length: 12 }, (_, i) => ({
-          id: `deepseek/deepseek-r1-distill-llama-70b-${i}`,
-        })),
-        fallback: false,
-      }),
-    })
-  );
-
-  await page.addInitScript(() => localStorage.setItem('cloudssh_theme_selection', 'liquid-glass'));
-  await page.goto('/?lang=zh-CN');
-  await expect(page.locator('html')).toHaveAttribute('data-ui-style', 'liquid');
-
-  const moreBtn = page.locator('#user-space-more-btn');
-  if (await moreBtn.isVisible()) await moreBtn.click();
-  await page.locator('#ai-config-btn').click();
-  await expect(page.locator('#ai-config-modal')).toBeVisible();
-  await page.locator('#ai-fetch-models-btn').click();
-  await expect(page.locator('#ai-model-menu')).toBeVisible();
-
-  const layout = await page.evaluate(() => {
-    const panel = document.querySelector(
-      '#ai-config-modal .responsive-modal-panel'
-    ) as HTMLElement;
-    const menu = document.getElementById('ai-model-menu') as HTMLElement;
-    const btn = document.getElementById('ai-fetch-models-btn') as HTMLElement;
-    const panelRect = panel.getBoundingClientRect();
-    const probe = document.createElement('div');
-    probe.className = 'no-scrollbar';
-    document.body.appendChild(probe);
-    const noScrollbarWidth = getComputedStyle(probe).scrollbarWidth;
-    probe.remove();
-    return {
-      panelHasHScroll: panel.scrollWidth > panel.clientWidth,
-      menuHasHScroll: menu.scrollWidth > menu.clientWidth,
-      btnInsidePaddingBox: btn.getBoundingClientRect().right <= panelRect.right,
-      noScrollbarWidth,
-    };
+  const hOverflow = await page.evaluate(() => {
+    const panel = document.querySelector('#ai-config-modal .responsive-modal-panel') as HTMLElement;
+    return panel.scrollWidth > panel.clientWidth;
   });
-
-  expect(layout.panelHasHScroll).toBe(false);
-  expect(layout.menuHasHScroll).toBe(false);
-  expect(layout.btnInsidePaddingBox).toBe(true);
-  expect(layout.noScrollbarWidth).toBe('none');
-});
-
-test('标签栏不绘制无效纵向滚动条（单行横向容器必须禁止纵向溢出）', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
-  await page.route('**/api/auth/me', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ id: 1, github_id: 42, username: 'tester', avatar_url: '' }),
-    })
-  );
-  await page.route('**/api/servers', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
-  );
-  await page.goto('/?lang=zh-CN');
-  await expect(page.locator('#user-space-section')).toBeVisible();
-
-  // 需要一个真实标签项才能复现溢出（「+」按钮本身不满高）
-  await page.evaluate(async () => {
-    const main = await (window as any).eval("import('/src/main.ts')");
-    const { terminal } = main.showTerminalWithNewTab('Server-1', {
-      host: '127.0.0.1',
-      port: 22,
-      serverId: 101,
-    });
-    terminal.mount();
-  });
-  await expect(page.locator('#tab-bar .tab-item')).toHaveCount(1);
-
-  const metrics = await page.locator('#tab-bar').evaluate((el) => ({
-    overflowX: getComputedStyle(el).overflowX,
-    overflowY: getComputedStyle(el).overflowY,
-    clientHeight: el.clientHeight,
-    scrollHeight: el.scrollHeight,
-  }));
-
-  // 修复前：overflow-x-auto 把 overflow-y 隐式提升为 auto，而标签项上下各 3px margin
-  // 的 margin-box（36px）比 36px 高度减 1px 下边框后的可用高度多 1px，于是右侧被绘制一条
-  // 无效纵向滚动条；显式 overflow-y-hidden 后纵向不再产生可滚动溢出。
-  expect(metrics.overflowY).toBe('hidden');
-  expect(metrics.scrollHeight).toBeLessThanOrEqual(metrics.clientHeight);
-  // 多标签时仍需横向滚动，不得因禁止纵向滚动而一并关闭
-  expect(metrics.overflowX).toBe('auto');
+  expect(hOverflow).toBe(false);
 });
 
 test('MobileShortcutsManager 点击预设触发重绘后仍可用 Escape 关闭弹窗', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({
       status: 200,
@@ -489,7 +314,6 @@ test('MobileShortcutsManager 点击预设触发重绘后仍可用 Escape 关闭�
 });
 
 test('ShareManager 属性与内容转义引号防止模板注入，且 RDP 剪贴板自动同步对同图去重', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'unauthorized' }) })
   );

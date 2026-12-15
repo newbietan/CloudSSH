@@ -200,6 +200,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     const cert = await acceptCertificate(context);
     const message = messages(context).find((item) => item.type === 'host_key_verified');
     expect(message.host).toBe('route-scoped-identity');
+    expect(message.displayHost).toBe('ssh.example.com');
     expect(message.fingerprint).toBe(await fingerprintHostKey(cert.host.blob));
     expect(message.fingerprint).not.toBe(await fingerprintHostKey(cert.ca.blob));
   });
@@ -270,7 +271,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     await acceptCertificate(context);
     expect(context.ws.close).toHaveBeenCalledWith(1000);
     expect(messages(context)).toContainEqual(expect.objectContaining({
-      type: 'host_key_changed', expectedFingerprint: previous, host: 'exact-route', keyType: CERT,
+      type: 'host_key_changed', expectedFingerprint: previous, host: 'exact-route', displayHost: 'ssh.example.com', keyType: CERT,
     }));
     expect(messages(context).some((message) => message.type === 'host_key_verified')).toBe(false);
   });

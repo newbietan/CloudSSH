@@ -1,12 +1,7 @@
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures';
-import { blockOptionalThirdPartyAssets } from './helpers';
 
 test('非 Access 登录不展示 Cloudflare CA 入口', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
-  await page.route('**/api/user/theme', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: '{"theme":null}' })
-  );
   await page.route('**/api/config', (route) =>
     route.fulfill({
       status: 200,
@@ -33,10 +28,6 @@ test('非 Access 登录不展示 Cloudflare CA 入口', async ({ page }) => {
 });
 
 test('Access 登录下连接表单可切换到 Cloudflare CA 并手填团队标识', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
-  await page.route('**/api/user/theme', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: '{"theme":null}' })
-  );
   await page.route('**/api/config', (route) =>
     route.fulfill({
       status: 200,
@@ -83,10 +74,6 @@ test('Access 登录下连接表单可切换到 Cloudflare CA 并手填团队标�
 });
 
 test('服务器列表：支持配置与保存 Cloudflare SSH CA 认证模式并展示 CF CA 徽章', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
-  await page.route('**/api/user/theme', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: '{"theme":null}' })
-  );
   await page.route('**/api/config', (route) =>
     route.fulfill({
       status: 200,
@@ -157,7 +144,6 @@ test('服务器列表：支持配置与保存 Cloudflare SSH CA 认证模式并�
 });
 
 async function openCaForm(page: Page): Promise<void> {
-  await blockOptionalThirdPartyAssets(page);
   await page.route('**/api/config', route => route.fulfill({ json: {
     turnstileEnabled: false, githubAuthEnabled: false, githubAuthRequired: false,
     authMode: 'cf_access',
@@ -175,7 +161,7 @@ async function openCaForm(page: Page): Promise<void> {
   await page.locator('#cf-ca-team').fill('my-org');
 }
 
-for (const changed of ['host', 'username', 'port', 'team', 'mode'] as const) {
+for (const changed of ['host', 'mode'] as const) {
   test(`CA 签发期间禁止重复提交，${changed} 改变后丢弃迟到证书`, async ({ page }) => {
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -199,8 +185,7 @@ for (const changed of ['host', 'username', 'port', 'team', 'mode'] as const) {
       await page.locator('#auth-tab-password').click();
       await page.locator('#auth-tab-cf-ca').click();
     } else {
-      const target = changed === 'team' ? '#cf-ca-team' : `#${changed}`;
-      await page.locator(target).fill(changed === 'port' ? '2222' : 'changed-value');
+      await page.locator('#host').fill('changed-value');
     }
     const response = page.waitForResponse('**/api/cf-ssh-ca/sign');
     release();

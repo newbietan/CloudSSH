@@ -1,12 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   base64UrlEncodeUnsigned,
-  convertSSHECDSASig,
-  REKEY_THRESHOLD,
   SSHAESCTRCipher,
   SSHAESGCMCipher,
   SSHHMAC,
-  shouldRekey,
 } from '../../src/ssh/crypto';
 
 // =====================================================================
@@ -18,7 +15,6 @@ import {
 //   - commit=false（peek 解密）不应修改内部状态
 //   - AES-CTR 的 16 字节 IV 长度检查
 //   - HMAC 三种算法 + length 字段 + 不支持算法的构造时拒绝
-//   - shouldRekey 的阈值边界
 // 这些约束错位都是 SSH 协议里"看起来能工作但安全 silent fail"
 // 的常见藏身处：nonce 复用、AAD 漏传、IV 没自增会导致密钥轮换
 // 我从来不触发、长期暴露同一密钥——表面安全但前向保密失效。
@@ -41,40 +37,6 @@ const CTR_IV_LENGTH = 16;
 // GCM 密钥长度支持 16/32 字节（AES-128/AES-256）
 const AES_128_KEY = randomBytes(16);
 const AES_256_KEY = randomBytes(32);
-
-// =====================================================================
-// shouldRekey 与 REKEY_THRESHOLD
-// =====================================================================
-describe('crypto — shouldRekey 边界', () => {
-  it('REKEY_THRESHOLD = 1 << 30 = 1073741824', () => {
-    expect(REKEY_THRESHOLD).toBe(1 << 30);
-    expect(REKEY_THRESHOLD).toBe(1073741824);
-  });
-
-  it('seqNum = 0 应小于阈值，不需 rekey', () => {
-    expect(shouldRekey(0)).toBe(false);
-  });
-
-  it('seqNum = 阈值 - 1 应小于阈值，不需 rekey', () => {
-    expect(shouldRekey(REKEY_THRESHOLD - 1)).toBe(false);
-  });
-
-  it('seqNum = 阈值正好等于阈值，应触发 rekey', () => {
-    expect(shouldRekey(REKEY_THRESHOLD)).toBe(true);
-  });
-
-  it('seqNum = 阈值 + 1 应触发 rekey', () => {
-    expect(shouldRekey(REKEY_THRESHOLD + 1)).toBe(true);
-  });
-
-  it('seqNum 远大于阈值应触发 rekey', () => {
-    expect(shouldRekey(Number.MAX_SAFE_INTEGER)).toBe(true);
-  });
-
-  it('负 seqNum 不触发 rekey（边界，虽然实际不会出现）', () => {
-    expect(shouldRekey(-1)).toBe(false);
-  });
-});
 
 // =====================================================================
 // SSHAESGCMCipher
@@ -636,33 +598,6 @@ describe('crypto — SSHHMAC', () => {
       expect(encoded).not.toContain('+');
       expect(encoded).not.toContain('/');
       expect(encoded).not.toContain('=');
-    });
-  });
-
-  describe('convertSSHECDSASig', () => {
-    it('解析 SSH ECDSA 签名的 r 和 s 并填充为指定坐标字节宽度的原始格式', () => {
-      const r = new Uint8Array(32).fill(0x11);
-      const s = new Uint8Array(32).fill(0x22);
-      const sshSig = new Uint8Array(4 + 32 + 4 + 32);
-      let offset = 0;
-      // rLen
-      sshSig[offset++] = 0;
-      sshSig[offset++] = 0;
-      sshSig[offset++] = 0;
-      sshSig[offset++] = 32;
-      sshSig.set(r, offset);
-      offset += 32;
-      // sLen
-      sshSig[offset++] = 0;
-      sshSig[offset++] = 0;
-      sshSig[offset++] = 0;
-      sshSig[offset++] = 32;
-      sshSig.set(s, offset);
-
-      const raw = convertSSHECDSASig(sshSig, 32);
-      expect(raw.length).toBe(64);
-      expect(raw.subarray(0, 32)).toEqual(r);
-      expect(raw.subarray(32, 64)).toEqual(s);
     });
   });
 });

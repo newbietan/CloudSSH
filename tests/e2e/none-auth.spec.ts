@@ -1,9 +1,7 @@
 import type { WebSocketRoute } from '@playwright/test';
 import { expect, test } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 test.beforeEach(async ({ page }) => {
-  await mockAnonymousSession(page);
   await page.route('**/api/known-hosts?**', (route) => {
     if (route.request().method() !== 'GET') return route.fallback();
     return route.fulfill({ status: 401, json: { error: 'unauthorized' } });
@@ -65,6 +63,7 @@ test('匿名 none 连接不发送残留凭据，重连及历史恢复保持认�
 });
 
 test('none 被拒绝后不弹交互认证，也不自动重连', async ({ page }) => {
+  await page.clock.install();
   let connections = 0;
   await page.routeWebSocket('**/api/ssh*', (socket) => {
     connections++;
@@ -81,13 +80,14 @@ test('none 被拒绝后不弹交互认证，也不自动重连', async ({ page }
   await page.locator('#auth-tab-none').click();
   await page.locator('#connect-btn').click();
   await expect.poll(() => connections).toBe(1);
-  await page.waitForTimeout(1600); // 超过首次自动重连的 1s 延时。
+  await page.clock.fastForward(2000);
   expect(connections).toBe(1);
   await expect(page.locator('.auth-challenge-dialog')).toHaveCount(0);
 });
 
 for (const event of ['algorithm_error', 'host_key_invalid']) {
   test(`${event} 终止握手后即使异常关闭也不自动重连`, async ({ page }) => {
+    await page.clock.install();
     let connections = 0;
     await page.routeWebSocket('**/api/ssh*', (socket) => {
       connections++;
@@ -104,7 +104,7 @@ for (const event of ['algorithm_error', 'host_key_invalid']) {
     await page.locator('#auth-tab-none').click();
     await page.locator('#connect-btn').click();
     await expect.poll(() => connections).toBe(1);
-    await page.waitForTimeout(1600);
+    await page.clock.fastForward(2000);
     expect(connections).toBe(1);
     await expect(page.locator('.auth-challenge-dialog')).toHaveCount(0);
   });

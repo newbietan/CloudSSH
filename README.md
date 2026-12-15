@@ -56,7 +56,7 @@
   - [通过 GitHub 绑定自动部署](#推荐通过-github-绑定自动部署)
   - [自动同步上游版本](#sync-upstream)
   - [可配置环境变量](#可配置环境变量)
-  - [登录与安全验证（Access / 管理员密码 / Turnstile / GitHub OAuth）](#可选启用-cloudflare-zero-trust-access-登录)
+  - [登录与安全验证（Access / 管理员密码 / Turnstile / GitHub OAuth）](#登录与安全验证配置按需任选)
 - [使用指南](#usage-guide)
   - [Windows 远程桌面](#windows-rdp)
   - [通过 Cloudflare 隧道连接内网服务器](#通过-cloudflare-隧道连接内网服务器)
@@ -104,7 +104,7 @@
 ### SSH 协议与连接管理
 
 - **自研 TypeScript SSH-2.0 协议栈**：零外部 SSH 库依赖，基于 Web Crypto API 实现传输、加密与通道多路复用；兼容 `SSH_MSG_NEWKEYS` 同 TCP 分包合并及 Dropbear 等轻量服务端。
-- **多种认证方式**：支持密码（含显式空密码）、RFC 4252 §5.2 `none` 无认证、RFC 4256 多轮 `keyboard-interactive`、Ed25519 / ECDSA P-256/P-384/P-521 / RSA-SHA2 私钥、OpenSSH 用户证书，以及 Access 模式下的 Cloudflare 原生短期 SSH CA 证书。
+- **多种认证方式与凭据库**：支持密码（含显式空密码）、RFC 4252 §5.2 `none` 无认证、RFC 4256 多轮 `keyboard-interactive`、Ed25519 / ECDSA P-256/P-384/P-521 / RSA-SHA2 私钥、OpenSSH 用户证书，以及 Access 模式下的 Cloudflare 原生短期 SSH CA 证书；内置账户级 **SSH 凭据库**，可集中管理与轮换多机复用的密码/私钥（含指纹校验、引用计数与删除保护）。
 - **多跳 SSH 跳板机**：登录用户可将已保存服务器串联为最多 3 级 `direct-tcpip` 跳板链，无需远端安装 `nc`/`socat`；每一跳独立完成认证并按完整路径隔离 TOFU 指纹。
 - **Cloudflare 隧道直连内网**：通过 Cloudflare Tunnel（`cloudflared`）WebSocket Carrier 直连无公网 IP、无开放端口的内网主机，可选配 Zero Trust Service Token（Client ID / Client Secret），无缝复用 SSH、SFTP 与 AI Agent。
 - **一次性 SSH 分享**：所有者可为已保存 SSH 服务器签发限领一次的临时链接（不含明文凭据），支持接收方终端/SFTP 使用、设备绑定断线 60 秒内恢复、所有者随时撤销及终端输出/SFTP 审计。
@@ -114,10 +114,10 @@
 
 - **高性能终端与交互**：集成 xterm.js（WebGL 加速与未确认输出背压闸门）、`Ctrl/Cmd+Shift+F` 检索、`Cmd/Ctrl+Shift+K` 清屏、一键导出完整 `.txt` 日志、远端 OSC 52 前台复制与鼠标选区自动复制、IP 视觉掩码与一键复制完整地址。
 - **单页多标签会话**：同一页面可打开多个相互隔离的 SSH/SFTP 标签页，支持双击内联重命名、右键菜单（克隆/关闭其他/关闭当前）以及从服务器列表按 `Esc` 或按钮一键返回终端。
-- **SFTP 图形化文件管理与在线编辑**：基于 SFTP v3 与终端并行运行，支持面包屑路径导航、双向多维排序（目录置顶）、单选/`Cmd+点击`/`Shift` 连选/全选、批量下载与递归删除、软链接按需解析、新建空白文件、文件与文件夹混合拖放上传（保留层级和空目录）、断线断点续传；内置 CodeMirror 在线编辑器（≤2MB 文本，UTF-8 可保存 / GB18030 只读，保留 BOM 与换行符，保存前检测远端变更冲突并支持自动换行切换）。
+- **SFTP 图形化文件管理与在线编辑**：基于 SFTP v3 与终端并行运行，支持面包屑路径导航、双向多维排序（目录置顶）、单选/`Cmd+点击`/`Shift` 连选/全选、批量下载与**文件夹/混合多选流式 ZIP 打包下载**、递归删除、软链接按需解析、新建空白文件、文件与文件夹混合拖放上传（保留层级和空目录）、断线断点续传；内置 CodeMirror 在线编辑器（≤2MB 文本，UTF-8 可保存 / GB18030 只读，保留 BOM 与换行符，保存前检测远端变更冲突并支持自动换行切换）。
 - **原生 `trzsz` 文件传输**：支持 `trz` / `tsz` 命令与文件拖拽直传（兼容 `tmux` 会话）。
 - **触屏与移动端精细操作**：适配软键盘与安全区、快捷组合键栏、独立「选择」触摸手柄与边缘滚动、本地持久化 12–18px/自动字号、手动粘贴弹窗（≤65,536 字符）、主动切换/离开传输中断确认，以及移动端后台切回 WebSocket 心跳与重连恢复；详见 [移动端交互说明](docs/mobile-ux.md)。
-- **安装到主屏幕（PWA）**：iPhone / iPad 在 Safari 选择「共享 → 添加到主屏幕」，Android 在 Chrome 选择「安装 CloudSSH」。直接使用本站网页账号，无需签名和设备配对。连接需要网络。旧 iPhone 开发预览版用户请先阅读[安装与迁移说明](docs/mobile-demo.md)，升级会清除原生设备授权，保留云端档案。
+- **安装到主屏幕（PWA）**：iPhone / iPad 在 Safari 选择「共享 → 添加到主屏幕」，Android 在 Chrome 选择「安装 CloudSSH」。直接使用本站网页账号，无需签名和设备配对，连接需要网络；详见 [移动端安装与交互说明](docs/mobile-ux.md#安装到主屏幕pwa)。
 
 ### 界面、主题与本地化
 
@@ -129,12 +129,12 @@
 
 - **全内置、多线路直连与备用中继**：HTTPS 登录后即可添加与打开 Windows Server，无需额外开关；支持 **连接器（WebRTC 直连）**、**公网 IPv4/IPv6/DDNS + 端口（默认 3389）** 与 **Cloudflare Tunnel** 三种线路，登录前直连失败时按配置静默回落至公网或隧道中继。
 - **协议兼容与安全确认**：随包 FreeRDP 3.33.1 WASM 强制启用 TLS + NLA，内置 Windows Server 2025（TLS 1.3 `psk_key_exchange_modes`）与 NTLMv2 客户端响应兼容修正；首次连接核对叶证书 SHA-256 指纹，指纹变更时支持原地「更新指纹并连接」，无需删设备或重绑连接器。
-- **画质控制与首帧前诊断**：支持工具栏内延迟详情（WebRTC RTT / 通道峰值 / 浏览器待读取 / Windows 上报 RDP RTT）、整画布缩放全屏与动态分辨率（DISP），以及首帧前阶段和绑定诊断；详见 [RDP 配置与限制](docs/rdp.md) 与 [Windows 连接器指南](docs/rdp-peer.md)。
+- **原生虚拟通道、画质控制与诊断**：WebRTC 与中继双线均支持 FreeRDP 原生**双向文本/图片剪贴板**（含暂停开关与手动收发面板）、**`\\tsclient\CloudSSH` 虚拟共享盘文件传输**（单文件 128 MiB / 总暂存 256 MiB）、**远程音频播放/静音**与系统快捷键菜单（`Ctrl+Alt+Del`、`Win`、`Alt+Tab` 等）；内置工具栏延迟详情（WebRTC RTT / 通道峰值 / 浏览器待读取 / Windows 上报 RDP RTT）、整画布缩放全屏与动态分辨率（DISP），以及首帧前阶段和绑定诊断；详见 [RDP 配置与限制](docs/rdp.md) 与 [Windows 连接器指南](docs/rdp-peer.md)。
 
 ### 命令片段、AI 运维助手与外部 MCP
 
 - **抽屉式命令片段库**：滑出式抽屉面板不遮挡终端，支持分类胶囊筛选、模糊搜索、`{{var}}` 参数占位符替换、一键复制或填入/执行（每账户最多 100 条隔离存储，匿名自动降级本地）。
-- **内置 AI 运维助手与记忆**：通过 BYOK 接入标准无状态 Responses API（`store:false`），内置 10 个运维工具（危险操作独立确认）、终端选区附件、自动上下文摘要与预算、已保存配置/知识/完整凭据直接复用，以及由 UserDBDO Alarm 后台提炼的可读工作历程；详见 [上下文与记忆说明](docs/agent-context-memory.md)。
+- **内置 AI 运维助手与记忆**：通过 BYOK 接入标准无状态 Responses API（`store:false`，支持内置服务商预设如 OpenCode Go），具备**稳定提示词前缀缓存与实时缓存命中率统计**、10 个运维工具（危险操作独立确认）、终端选区附件、自动上下文摘要与预算、已保存配置/知识/完整凭据直接复用，以及由 UserDBDO Alarm 后台提炼的可读工作历程；详见 [上下文与记忆说明](docs/agent-context-memory.md)。
 - **外部 AI 助手（MCP）**：支持为 Claude Code、Cursor 等客户端生成账户唯一长期配置（支持手动密钥轮换，旧 Key 立即失效）、按服务器粒度独立授权（`read` / `write` / `exec` / `context`）、Access Service Token 组合配置与按日分组的操作日志；详见 [MCP 接入说明](docs/mcp.md)。
 
 </details>
@@ -261,7 +261,7 @@ Fork 仓库可使用内置的 `Sync upstream` 工作流同步官方 `main` 分�
 
 **从旧版升级**：
 - `REQUIRE_GITHUB_AUTH` 已更名为 `REQUIRE_AUTH`；原先要求强制登录的生产实例请在升级前将 `REQUIRE_AUTH` 设为 `"true"`。
-- `ENABLE_RDP`、`MAX_CONNECTIONS`、`ENABLE_SSH_SHARING`、`STRICT_HOST_KEY_VERIFY` 与 `CF_ACCESS_TEAM_NAME` 均已移除；旧配置不再关闭分享、RDP 或跳过主机验签，SSH CA 团队名改为界面手填（已保存配置不变）。
+- `ENABLE_RDP`、`MAX_CONNECTIONS`、`ENABLE_SSH_SHARING`、`STRICT_HOST_KEY_VERIFY`、`CF_ACCESS_TEAM_NAME`、`MOBILE_API_ENABLED` 与 `RDP_P2P_SECRET` 均已移除；旧配置不再关闭分享/RDP、跳过主机验签或启用原生预览接口，SSH CA 团队名改为界面手填（已保存配置不变）。
 
 </details>
 
@@ -319,7 +319,7 @@ Fork 仓库可使用内置的 `Sync upstream` 工作流同步官方 `main` 分�
 
 1. **添加设备**：选择「添加服务器 → Windows Server」。默认「**连接器**」模式无需公网 IP 或入站端口；如需备用中继或直接中继，可配置公网 IPv4 / IPv6 / 域名（含 DDNS）+ TCP 端口（默认 `3389`）或 Cloudflare Tunnel 域名，并填写 Windows 用户名（默认 `Administrator`）、密码及可选域。
 2. **绑定连接器（推荐）**：在设备页面点击「下载并绑定此设备」，将[专用安装包](docs/rdp-peer.md)传到目标 Windows 完整解压并运行安装器，服务上线即自动绑定，无需绑定码或 Worker Secret。
-3. **打开桌面与证书确认**：默认优先 WebRTC 直连，登录前失败时静默切至已配置的备用中继。首次连接请核对 Windows 证书 SHA-256 指纹；若日后计划内换证，核对新指纹后点击「更新指纹并连接」即可，无需删除设备或重绑连接器。工具栏「返回」仅断开桌面不注销 Windows；全屏支持自适应缩放与动态分辨率（DISP），点击延迟读数可查看通道峰值与首帧前诊断。详见 [RDP 配置与限制](docs/rdp.md) 与 [连接器指南](docs/rdp-peer.md)。
+3. **打开桌面、虚拟通道与证书确认**：默认优先 WebRTC 直连，登录前失败时静默切至已配置的备用中继。首次连接请核对 Windows 证书 SHA-256 指纹；若日后计划内换证，核对新指纹后点击「更新指纹并连接」即可，无需删除设备或重绑连接器。工具栏提供「返回」（仅断开桌面不注销 Windows）、双向文本/图片剪贴板、`\\tsclient\CloudSSH` 共享盘文件传输、远程音频静音、系统快捷键菜单、全屏缩放/动态分辨率（DISP）以及延迟与首帧前诊断。详见 [RDP 配置与限制](docs/rdp.md) 与 [连接器指南](docs/rdp-peer.md)。
 
 ### 通过 Cloudflare 隧道连接内网服务器
 

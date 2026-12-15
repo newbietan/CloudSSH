@@ -1,13 +1,8 @@
 /// <reference lib="es2022" />
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { SSHChannel } from '../../src/ssh/channel';
 import { writeUint32 } from '../../src/ssh/utils';
-import {
-  SESSION_GRACE_PERIOD_MS,
-  SESSION_RING_BUFFER_MAX_BYTES,
-  SSH_MSG_CHANNEL_DATA,
-  type SSHPacket,
-} from '../../src/types';
+import { SSH_MSG_CHANNEL_DATA, type SSHPacket } from '../../src/types';
 import { SSHSessionDO } from '../../src/worker/durable-object';
 import { SSHSession } from '../../src/worker/ssh-session';
 
@@ -49,6 +44,9 @@ class MockResponse extends OriginalResponse {
   }
 }
 globalThis.Response = MockResponse as any;
+afterAll(() => {
+  globalThis.Response = OriginalResponse;
+});
 
 function buildChannelDataPayload(channelId: number, data: Uint8Array): Uint8Array {
   const payload = new Uint8Array(1 + 4 + 4 + data.length);

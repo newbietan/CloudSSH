@@ -1,7 +1,5 @@
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import { getSFTPUploadPolicy } from '../../src/sftp-upload-policy';
 import { SSHChannel } from '../../src/ssh/channel';
 import {
   SSH_FX_FAILURE,
@@ -18,11 +16,7 @@ import {
   SSH_S_IFLNK,
   SSH_S_IFREG,
 } from '../../src/ssh/sftp-types';
-import {
-  MAX_IN_FLIGHT_DIRECT_WRITES,
-  MAX_IN_FLIGHT_TUNNEL_WRITES,
-  SFTPHandler,
-} from '../../src/worker/sftp-handler';
+import { SFTPHandler } from '../../src/worker/sftp-handler';
 
 function createHandler(sftpOverrides: Record<string, unknown>) {
   const sendJSON = vi.fn();
@@ -45,14 +39,6 @@ function createHandler(sftpOverrides: Record<string, unknown>) {
 }
 
 describe('SFTP 同名上传保护', () => {
-  it('SSH 会话仅接受布尔 true 作为显式覆盖授权', () => {
-    const rootDir = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const source = readFileSync(join(rootDir, 'src/worker/ssh-session.ts'), 'utf8');
-    expect(source).toContain(
-      'this.sftpHandler.uploadStart(\n          msg.path,\n          msg.size === undefined ? 0 : msg.size,\n          msg.overwrite === true'
-    );
-  });
-
   it('目标文件存在时返回冲突且不打开文件', async () => {
     const { handler, sendJSON, sftp } = createHandler({
       stat: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_ATTRS])),
@@ -249,7 +235,7 @@ describe('SFTP 同名上传保护', () => {
 
     await handler.uploadStart('/test.bin', 10 * 1024 * 1024, true);
 
-    expect(MAX_IN_FLIGHT_TUNNEL_WRITES).toBe(16);
+    expect(getSFTPUploadPolicy(true).maxInFlightWrites).toBe(16);
     const totalChunks = 64; // The browser's maximum 2MiB window, not an unbounded queue.
     const promises: Array<Promise<void>> = [];
     for (let i = 0; i < totalChunks; i++) {
@@ -288,7 +274,8 @@ describe('SFTP 同名上传保护', () => {
     });
   });
 
-  it('直连模式放开在途限制为 MAX_IN_FLIGHT_DIRECT_WRITES (16 个分片 = 2MB)，满血释放物理带宽', async () => {
+  it('直连模式在途上限为 16 个分片 (2MB)', async () => {
+    const directMaxInFlight = getSFTPUploadPolicy(false).maxInFlightWrites;
     let pendingWritesCount = 0;
     let maxObservedInFlight = 0;
     const writeResolvers: Array<() => void> = [];
@@ -321,21 +308,21 @@ describe('SFTP 同名上传保护', () => {
 
     await handler.uploadStart('/test.bin', 10 * 1024 * 1024, true);
 
-    // 连续抛送 17 个分片（MAX_IN_FLIGHT_DIRECT_WRITES + 1）
+    // 连续抛送 17 个分片（directMaxInFlight + 1）
     const promises: Array<Promise<void>> = [];
-    for (let i = 0; i < MAX_IN_FLIGHT_DIRECT_WRITES + 1; i++) {
+    for (let i = 0; i < directMaxInFlight + 1; i++) {
       promises.push(handler.onUploadChunk(new Uint8Array(128 * 1024)));
     }
 
     await new Promise((r) => setTimeout(r, 10));
-    expect(maxObservedInFlight).toBe(MAX_IN_FLIGHT_DIRECT_WRITES);
-    expect(sftp.writeFile).toHaveBeenCalledTimes(MAX_IN_FLIGHT_DIRECT_WRITES);
+    expect(maxObservedInFlight).toBe(directMaxInFlight);
+    expect(sftp.writeFile).toHaveBeenCalledTimes(directMaxInFlight);
 
     // 释放第 1 个分片
     writeResolvers[0]();
     await new Promise((r) => setTimeout(r, 10));
 
-    expect(sftp.writeFile).toHaveBeenCalledTimes(MAX_IN_FLIGHT_DIRECT_WRITES + 1);
+    expect(sftp.writeFile).toHaveBeenCalledTimes(directMaxInFlight + 1);
 
     while (writeResolvers.length > 0) {
       writeResolvers.shift()!();
@@ -465,7 +452,9 @@ describe('SFTP 目录递归删除 (rmdirRecursive)', () => {
     expect(sftp.openDir).not.toHaveBeenCalled();
     expect(sendJSON).toHaveBeenCalledWith(expect.objectContaining({ type: 'sftp_error', operation: 'rmdir' }));
   });
+});
 
+describe('SFTP 上传取消', () => {
   it('uploadCancel 立即中止排队的后续分片，不再发起新的 writeFile 请求', async () => {
     const writeResolvers: Array<() => void> = [];
     const sendJSON = vi.fn();

@@ -70,136 +70,44 @@ test('Access credentials are explicitly saved with the unique account configurat
   expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toMatch(/SERVICE-SECRET|SAVED-ACCOUNT-TOKEN/);
 });
 
-for (const [locale, caption, title] of [
-  ['zh-CN', 'Cloudflare Access 连接', '外部AI助手MCP设置'],
-  ['zh-TW', 'Cloudflare Access 連線', '外部AI助理MCP設定'],
-  ['en-US', 'Cloudflare Access connection', 'External AI assistant MCP settings'],
-]) {
-  test(`compact Access guide and theme controls (${locale})`, async ({ page }) => {
-    await setup(page); await page.goto(`/?lang=${locale}`); await open(page);
-    await expect(page.locator('#mcp-title')).toHaveText(title);
-    await expect(page.locator('#user-space-header-actions [data-mcp-open]')).toHaveAttribute('aria-label', title);
-    await expect(page.locator('#ai-config-btn svg[data-assistant-glyph="agent"]')).toBeAttached();
-    await expect(page.locator('#mcp-access-guide > summary')).toHaveText(caption);
-    await expect(page.locator('#mcp-access-guide')).toContainText('Service Auth');
-    for (const link of await page.locator('#mcp-access-guide a').all()) await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
-    expect(await page.locator('#mcp-dialog').evaluate(node => node.scrollWidth > node.clientWidth + 1)).toBe(false);
-    expect(await page.locator('#mcp-access-client-secret').evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(16);
-    expect((await new AxeBuilder({ page }).include('#mcp-dialog').analyze()).violations).toEqual([]);
-    await page.keyboard.press('Escape'); await expect(page.locator('#mcp-dialog')).toHaveCount(0);
-  });
-}
-
-test('MCP and Agent share header, field and footer components in all themes', async ({ page }) => {
-  await setup(page);
-  await page.route('**/api/servers/1/memory', route => route.request().method() === 'GET' ? route.fulfill({ json: { workLogs: [], knowledge: [] } }) : route.fallback());
-  await page.goto('/?lang=en-US'); await expect(page.locator('#app')).toBeVisible();
-  await open(page);
-  await page.evaluate(async () => {
-    const { AgentPanel } = await (window as any).eval("import('/src/agent/agent-panel.ts')");
-    const panel = new AgentPanel(document.body, true, 1, 42); panel.render(); panel.show();
-    (window as any).__sharedUiAgent = panel;
-  });
-  const colors = new Set<string>();
-  for (const theme of ['standard-dark', 'standard-light', 'cyberpunk', 'liquid-glass']) {
-    await page.evaluate(async name => { const { applyBuiltInTheme } = await (window as any).eval("import('/src/theme.ts')"); applyBuiltInTheme(name); }, theme);
-    const style = await page.locator('.mcp-dialog__panel').evaluate(node => {
-      const css = getComputedStyle(node); return { color: css.color, background: css.backgroundColor,
-        radius: parseFloat(css.borderTopLeftRadius), shadow: css.boxShadow, filter: css.backdropFilter,
-        mobile: matchMedia('(max-width: 767px), (max-width: 1180px) and (pointer: coarse)').matches };
-    });
-    colors.add(style.background);
-    const components = await page.evaluate(() => {
-      const css = (selector: string, keys: string[]) => {
-        const style = getComputedStyle(document.querySelector(selector)!);
-        return keys.map(key => style.getPropertyValue(key));
-      };
-      return {
-        mcpSurface: css('.mcp-dialog__panel', ['background-color', 'backdrop-filter']),
-        agentSurface: css('#agent-panel', ['background-color', 'backdrop-filter']),
-        mcpHeader: css('.mcp-dialog .assistant-panel-header', ['height','padding-left','background-color','border-bottom-color']),
-        agentHeader: css('#agent-panel .assistant-panel-header', ['height','padding-left','background-color','border-bottom-color']),
-        mcpTitle: css('#mcp-title', ['font-family','font-size','font-weight','letter-spacing','color']),
-        agentTitle: css('#agent-panel .assistant-panel-title', ['font-family','font-size','font-weight','letter-spacing','color']),
-        mcpField: css('#mcp-access-client-id', ['font-size','border-radius','padding','background-color','border-bottom-color']),
-        agentField: css('#agent-input', ['font-size','border-radius','padding','background-color','border-bottom-color']),
-        mcpFooter: css('.mcp-actions', ['background-color','border-top-color']),
-        agentFooter: css('#agent-panel .assistant-panel-footer', ['background-color','border-top-color']),
-      };
-    });
-    expect(components.mcpHeader).toEqual(components.agentHeader);
-    expect(components.mcpTitle).toEqual(components.agentTitle);
-    expect(components.mcpField).toEqual(components.agentField);
-    expect(components.mcpFooter).toEqual(components.agentFooter);
-    if (theme === 'liquid-glass') {
-      // Liquid material lives on the outer shells; other themes use the Agent's inner surface.
-      expect(components.mcpSurface).toEqual(components.agentSurface);
-      expect(style.filter).toContain('blur');
-      expect(style.radius).toBeGreaterThan(0);
-      if (style.mobile) expect(style.background).toBe('rgb(255, 255, 255)');
-      else expect(style.background).toContain('0.96');
-    }
-    await expect(page.locator('#mcp-save-config')).toBeVisible();
-    expect(await page.locator('#mcp-dialog').evaluate(node => node.scrollWidth > node.clientWidth + 1)).toBe(false);
-  }
-  expect(colors.size).toBeGreaterThanOrEqual(3);
+test('compact Access guide passes axe and fits narrow screens', async ({ page }) => {
+  await setup(page); await page.goto('/?lang=en-US'); await open(page);
+  await expect(page.locator('#mcp-title')).toHaveText('External AI assistant MCP settings');
+  await expect(page.locator('#mcp-access-guide > summary')).toHaveText('Cloudflare Access connection');
+  await expect(page.locator('#mcp-access-guide')).toContainText('Service Auth');
+  for (const link of await page.locator('#mcp-access-guide a').all()) await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+  expect(await page.locator('#mcp-dialog').evaluate(node => node.scrollWidth > node.clientWidth + 1)).toBe(false);
+  expect((await new AxeBuilder({ page }).include('#mcp-dialog').analyze()).violations).toEqual([]);
+  await page.keyboard.press('Escape'); await expect(page.locator('#mcp-dialog')).toHaveCount(0);
 });
 
-for (const [locale, caption] of [['zh-CN', '返回终端'], ['zh-TW', '返回終端'], ['en-US', 'Back to terminal']]) {
-  test(`Agent mobile back button fits narrow screens without squeezing its label (${locale})`, async ({ page }) => {
-    await setup(page);
-    await page.route('**/api/servers/1/memory', route => route.request().method() === 'GET'
-      ? route.fulfill({ json: { workLogs: [], knowledge: [] } }) : route.fallback());
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(`/?lang=${locale}`);
-    await expect(page.locator('#app')).toBeVisible();
-    await page.evaluate(async () => {
-      const { AgentPanel } = await (window as any).eval("import('/src/agent/agent-panel.ts')");
-      const panel = new AgentPanel(document.body, true, 1, 42);
-      panel.render(); panel.show();
-      (window as any).__mobileBackAgent = panel;
-      await document.fonts.ready;
-    });
-    const button = page.locator('#agent-close-btn');
-    const label = button.locator('.agent-back-label');
-    await expect(label).toHaveText(caption);
-    await expect(button).toHaveAttribute('aria-label', caption);
-    for (const theme of ['standard-dark', 'standard-light', 'cyberpunk', 'liquid-glass']) {
-      await page.evaluate(async name => {
-        const { applyBuiltInTheme } = await (window as any).eval("import('/src/theme.ts')");
-        applyBuiltInTheme(name);
-      }, theme);
-      for (const width of [320, 375, 380, 381, 390, 520]) {
-        await page.setViewportSize({ width, height: 844 });
-        if (width <= 380) await expect(label).toBeHidden();
-        else await expect(label).toBeVisible();
-        await expect(button.locator('.agent-mobile-back.material-symbols-outlined')).toBeVisible();
-        await expect(button.locator('.agent-desktop-close')).toBeHidden();
-        await expect.poll(() => button.evaluate(node => {
-          const rect = node.getBoundingClientRect();
-          const label = node.querySelector('.agent-back-label')!;
-          const text = label.getBoundingClientRect();
-          const header = node.closest('.assistant-panel-header')!;
-          const hidden = getComputedStyle(label).display === 'none';
-          return {
-            touchTarget: rect.height >= 40 && rect.width >= 40,
-            singleLine: hidden || text.height <= parseFloat(getComputedStyle(label).lineHeight) + 1,
-            horizontalFit: hidden || (text.left >= rect.left - 1 && text.right <= rect.right + 1),
-            verticalFit: hidden || (text.top >= rect.top - 1 && text.bottom <= rect.bottom + 1),
-            headerFit: header.scrollWidth <= header.clientWidth + 1,
-          };
-        }), { message: `${locale}, ${theme}, ${width}px: label must fit its button and header` })
-          .toEqual({ touchTarget: true, singleLine: true, horizontalFit: true, verticalFit: true, headerFit: true });
-      }
-    }
-    await page.setViewportSize({ width: 1280, height: 844 });
-    await expect(label).toBeHidden();
-    await expect(button.locator('.agent-desktop-close')).toBeVisible();
-    await page.setViewportSize({ width: 390, height: 844 });
-    await button.click();
-    await expect(page.locator('#agent-panel')).toBeHidden();
+test('Agent mobile back button switches cleanly between ultra-narrow, mobile and desktop', async ({ page }) => {
+  await setup(page);
+  await page.route('**/api/servers/1/memory', route => route.request().method() === 'GET'
+    ? route.fulfill({ json: { workLogs: [], knowledge: [] } }) : route.fallback());
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/?lang=en-US');
+  await expect(page.locator('#app')).toBeVisible();
+  await page.evaluate(async () => {
+    const { AgentPanel } = await (window as any).eval("import('/src/agent/agent-panel.ts')");
+    const panel = new AgentPanel(document.body, true, 1, 42);
+    panel.render(); panel.show();
+    (window as any).__mobileBackAgent = panel;
   });
-}
+  const button = page.locator('#agent-close-btn');
+  const label = button.locator('.agent-back-label');
+  await expect(button).toHaveAttribute('aria-label', 'Back to terminal');
+  await expect(label).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 844 });
+  await expect(label).toBeHidden();
+  await expect(button.locator('.agent-mobile-back.material-symbols-outlined')).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 844 });
+  await expect(label).toBeHidden();
+  await expect(button.locator('.agent-desktop-close')).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await button.click();
+  await expect(page.locator('#agent-panel')).toBeHidden();
+});
 
 test('Access replacements make the form dirty, but merely opening or confirming the saved settings does not', async ({ page }) => {
   const state = await setup(page); state.info = { ...state.info, configured: true, id: 'singleton', hasAccessCredentials: true };

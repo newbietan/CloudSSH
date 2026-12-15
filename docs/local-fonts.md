@@ -12,7 +12,7 @@
 
 ## 为什么需要内联
 
-本项目未配置 Cloudflare 静态资源绑定，字体随单 HTML 提供，不需要独立资源路由。`scripts/build-html.js` 仅把 JS、CSS、favicon 写进 `src/worker/html.ts`，不会为字体文件提供 HTTP 路由。字体因此放在 `frontend/src/assets/fonts/`，通过 Vite 的定向 `assetsInlineLimit` 回调强制变成 CSS 内的 data URL，不受文件大小阈值影响；其他资源仍使用默认阈值，不必新增静态路由、R2 或 KV。构建脚本会在写入 HTML 前校验两个字体的完整字节、拒绝独立字体产物和外部 font-face URL，异常即终止构建。
+本项目未配置 Cloudflare 静态资源绑定，字体随单 HTML 提供，不需要独立资源路由。`scripts/build-html.js` 仅把 JS、CSS、favicon 与固定白名单 PWA 安装资源写进 `src/worker/html.ts`，不会为字体文件提供 HTTP 路由。字体因此放在 `frontend/src/assets/fonts/`，通过 Vite 的定向 `assetsInlineLimit` 回调强制变成 CSS 内的 data URL，不受文件大小阈值影响；其他资源仍使用默认阈值，不必新增静态路由、R2 或 KV。构建脚本会在写入 HTML 前校验两个字体的完整字节、拒绝独立字体产物和外部 font-face URL，异常即终止构建。
 
 `src/worker/html.ts` 是生成文件，不要手工修改。本仓库当前实际跟踪了该文件；重新构建后它会产生相应变更。只检查此文件的 gzip 大小不能代表整个 Worker 的上传大小，必须额外运行 Wrangler dry-run。
 
@@ -24,17 +24,16 @@
 
 ## 构建与验证
 
-完整验证见[测试套件](../tests/README.md)。只改字体时，安装 Chromium / WebKit 后可单独运行：
+完整验证见[测试套件](../tests/README.md)。只改字体时可单独运行：
 
 ```bash
 pnpm exec vitest run tests/local-fonts.test.ts tests/build/font-assets.test.ts
 pnpm run build:frontend
-pnpm exec playwright test tests/e2e/local-fonts.spec.ts
 ```
 
-检查实际 Worker 上传大小时，运行 `pnpm exec wrangler deploy --dry-run --env="" --outdir "$(mktemp -d)"`。部署见 [README](../README.md#快速部署)；无需为字体更换 Worker 或修改 Durable Object 迁移。
+检查实际 Worker 上传大小时，运行 `pnpm exec wrangler deploy --dry-run --env="" --outdir "$(mktemp -d)"`。部署见 [README](../README.md#quick-start)；无需为字体更换 Worker 或修改 Durable Object 迁移。
 
-`tests/e2e/local-fonts.spec.ts` 在 Chromium 和 WebKit 移动端核验开发页、实际生成的 Worker HTML，以及按真实目录映射的 Pages 编辑器与字体资源。覆盖全部清单连字、字重、FILL 图形变化、无 Google Fonts 请求与 Worker 不请求独立字体资源；字体族断言允许浏览器序列化引号的差异。运行这些 E2E 前须先执行 `build:frontend`，避免验证过期的生成 HTML。
+`tests/local-fonts.test.ts` 与 `tests/build/font-assets.test.ts` 校验仓库内图标清单连字覆盖、字体 SHA-256、独立主题编辑器字体同步，以及生产单 HTML 内联构建拒绝缺失字体、独立字体产物和外部 `@font-face` URL。
 
 ## 新增图标后如何更新
 

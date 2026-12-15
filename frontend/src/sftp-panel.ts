@@ -45,7 +45,6 @@ export interface SFTPFileEntry {
 
 export type GetSFTPWebSocketUrlFn = () => string | null;
 
-export const UPLOAD_CHUNK_SIZE = 32 * 1024; // 32KB — 对齐 OpenSSH (DEFAULT_COPY_BUFLEN=32768) 与 FileZilla 工业标准
 const DOWNLOAD_URL_REVOKE_DELAY_MS = 1000;
 const SFTP_HEARTBEAT_INTERVAL_MS = 30000;
 const DROP_STEP_TIMEOUT_MS = 45_000;

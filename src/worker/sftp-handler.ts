@@ -69,11 +69,6 @@ type PlannedArchiveEntry =
       mtime: number;
       permissions?: number;
     };
-// Count limits remain independent: tunnel writes use 32KiB chunks (512KiB total),
-// while direct writes retain 128KiB chunks (2MiB total).
-export const MAX_IN_FLIGHT_TUNNEL_WRITES = getSFTPUploadPolicy(true).maxInFlightWrites;
-export const MAX_IN_FLIGHT_DIRECT_WRITES = getSFTPUploadPolicy(false).maxInFlightWrites;
-export const MAX_IN_FLIGHT_UPLOAD_WRITES = MAX_IN_FLIGHT_DIRECT_WRITES; // 兼容别名
 const MAX_SFTP_FILE_SIZE = 500 * 1024 * 1024; // 500MB limit
 const EDITOR_MAX_FILE_SIZE = 2 * 1024 * 1024; // 在线编辑仅限小文本文件
 const BINARY_SNIFF_BYTES = 8192; // 与 Git 一致的空字节嗅探窗口

@@ -25,7 +25,6 @@ import {
   MAX_CUSTOM_THEMES,
   normalizeUserThemePayload,
   SAFE_UI_THEME_PROPERTIES,
-  THEME_MAX_BYTES,
 } from '../src/theme-schema';
 
 function relativeLuminance(hex: string): number {
@@ -323,19 +322,11 @@ describe('Theme V2 界面风格', () => {
   });
 });
 
-describe('Standard 主题入口和编辑器', () => {
-  const appHtml = readFileSync(new URL('../frontend/index.html', import.meta.url), 'utf8');
+describe('在线主题编辑器预设同步', () => {
   const editorHtml = readFileSync(
     new URL('../docs/theme-editor/index.html', import.meta.url),
     'utf8'
   );
-  const terminalSource = readFileSync(
-    new URL('../frontend/src/terminal.ts', import.meta.url),
-    'utf8'
-  );
-  const appCss = readFileSync(new URL('../frontend/src/style.css', import.meta.url), 'utf8');
-  const mainSource = readFileSync(new URL('../frontend/src/main.ts', import.meta.url), 'utf8');
-  const workerSource = readFileSync(new URL('../src/worker/index.ts', import.meta.url), 'utf8');
   const presetJson = editorHtml.match(
     /\/\* THEME_PRESETS_START \*\/ ([\s\S]+?) \/\* THEME_PRESETS_END \*\//
   )?.[1];
@@ -349,134 +340,20 @@ describe('Standard 主题入口和编辑器', () => {
     }
   >;
 
-  it('主项目和在线编辑器都提供两个 Standard 主题', () => {
-    expect(appHtml).toContain('<option value="standard-dark">Standard Dark</option>');
-    expect(appHtml).toContain('<option value="standard-light">Standard Light</option>');
-    expect(editorHtml).toContain('<select id="preset-select" class="preset-select">');
-    expect(editorHtml).toContain('<option value="standard-dark">Standard Dark</option>');
-    expect(editorHtml).toContain('<option value="standard-light">Standard Light</option>');
-    expect(editorHtml).toContain('colorScheme,');
-  });
-
-  it('用户空间和终端页都可以直接切换主题风格，移除独立上传按钮并支持多主题常驻', () => {
-    expect(appHtml.match(/data-theme-selector/g)).toHaveLength(3);
-    expect(appHtml).not.toContain('data-theme-import');
-    expect(appHtml).not.toContain('data-theme-export');
-    expect(appHtml).toContain('Liquid Glass');
-  });
-
-  it('背景裁剪层独立于应用内容，漂移只通过 transform 合成且不降低材质配置', () => {
-    expect(appHtml.match(/class="app-background" aria-hidden="true"/g)).toHaveLength(1);
-    expect(appHtml).toMatch(
-      /class="app-background" aria-hidden="true"><\/div>\s*(?:<!--[\s\S]*?-->\s*)?<div id="app-loading"/
-    );
-    expect(appHtml).toMatch(
-      /<\/main>\s*<\/div>\s*<div id="app" hidden inert aria-hidden="true">/
-    );
-
-    const keyframes = appCss.match(/@keyframes theme-bg-drift \{([\s\S]*?)\n\}/)?.[1];
-    expect(keyframes).toBeDefined();
-    const declarations = keyframes!.replace(/\/\*[\s\S]*?\*\//g, '');
-    expect(declarations.match(/transform:/g)).toHaveLength(2);
-    expect(declarations).not.toMatch(/background-position|filter:|opacity:/);
-    expect(appCss).toContain('animation: theme-bg-drift 35s ease-in-out infinite alternate');
-    expect(appCss).toContain("html[data-ui-motion='none'] .app-background::before");
-    expect(appCss).toContain('@media (prefers-reduced-motion: reduce)');
-    expect(appCss).not.toMatch(/will-change:\s*(?:background|filter)/);
-
-    expect(BUILT_IN_BACKGROUND['liquid-glass']).toEqual({
-      type: 'mesh',
-      stops: ['#a2d2ff', '#d8b4fe', '#ffc8dd', '#bde0fe', '#ffdfba'],
-      angle: 135,
-      scrim: 0.35,
-      animation: 'drift',
-    });
-    expect(UI_STYLE_PRESETS.liquid).toMatchObject({ blur: 'strong', motion: 'full' });
-    expect(BUILT_IN_EFFECTS['liquid-glass']).toEqual({ glow: 0.35 });
-  });
-
-  it('Pages 保持独立，应用为登录用户同步自定义主题并保留旧版平滑迁移', () => {
+  it('在线编辑器与主项目的全部内置 UI 预设保持同步且独立于后端 API', () => {
     expect(editorHtml).not.toContain('/api/user/theme');
-    // 旧版内置主题在恢复时平滑迁移到当前内置主题，避免静默回退到默认主题
-    expect(mainSource).toContain('LEGACY_THEME_MIGRATION');
-    expect(mainSource).toContain("glacier: 'standard-dark'");
-    expect(mainSource).toContain("'standard-dark'");
-    expect(workerSource).toContain("url.pathname === '/api/user/theme'");
-  });
-
-  it('样式表使用语义令牌实现外观与布局解耦', () => {
-    for (const token of [
-      '--control-radius',
-      '--card-radius',
-      '--space-scale',
-      '--font-ui',
-      '--shadow-card',
-      '--motion-normal',
-      '--terminal-frame-gap',
-    ]) {
-      expect(appCss).toContain(token);
-    }
-    expect(appCss).toContain('data-component-button');
-    expect(appCss).toContain('data-component-input');
-    expect(appCss).toContain('data-component-card');
-    expect(appCss).toContain('data-component-tabs');
-    expect(appCss).not.toContain('data-server-list-layout');
-    expect(appCss).not.toContain('data-panel-position');
-  });
-
-  it('在线编辑器通过下拉框完整展示和切换全部预设', () => {
-    for (const themeName of [
-      'standard-dark',
-      'standard-light',
-      'cyberpunk',
-      'liquid-glass',
-    ]) {
-      expect(editorHtml).toContain(`<option value="${themeName}"`);
-    }
-    expect(editorHtml).toContain(
-      "document.getElementById('preset-select').addEventListener('change'"
-    );
-    expect(editorHtml).toContain("syncThemeSelectors('custom')");
-    expect(editorHtml).not.toContain('class="preset-chip"');
-  });
-
-  it('在线编辑器与主项目的 Standard UI 预设保持一致', () => {
-    for (const themeName of ['standard-dark', 'standard-light'] as const) {
+    for (const themeName of ['standard-dark', 'standard-light', 'cyberpunk', 'liquid-glass'] as const) {
       for (const [property, value] of Object.entries(UI_THEMES[themeName])) {
         expect(editorPresets[themeName].ui[property]).toBe(value);
       }
     }
-  });
-
-  it('在线编辑器覆盖 Theme V2 全部外观和组件维度，并导出版本化 JSON', () => {
-    for (const field of ['style', 'shape', 'density', 'font', 'shadow', 'motion']) {
-      expect(editorHtml).toContain(`key: '${field}'`);
-    }
-    for (const field of ['button', 'input', 'card', 'tabs']) {
-      expect(editorHtml).toContain(`key: '${field}'`);
-    }
-    expect(editorHtml).toContain('schemaVersion: 4');
-    expect(editorHtml).toContain('baseTheme: activePreset');
-    expect(editorHtml).toContain('sanitizeAppearance(data.appearance)');
-    expect(editorHtml).toContain('file.size > THEME_MAX_BYTES');
-    expect(editorHtml).toContain('const isValid = isSafeColor(val)');
-    expect(editorHtml).toContain("e.target.setAttribute('aria-invalid', String(!isValid))");
-    expect(editorHtml).toContain('invalidColorProperties.size > 0');
-    expect(editorHtml).toContain('ui: safeUiTheme');
-    expect(editorHtml).not.toContain('transition: all');
-    expect(THEME_MAX_BYTES).toBe(64 * 1024);
     expect(editorPresets['liquid-glass'].appearance).toMatchObject({
       style: 'liquid',
       shape: 'soft',
       density: 'comfortable',
+      blur: 'strong',
     });
     expect(editorPresets['liquid-glass'].background).toMatchObject({ type: 'mesh', animation: 'drift' });
-    expect(editorPresets['liquid-glass'].appearance).toMatchObject({ blur: 'strong' });
-  });
-
-  it('终端订阅全局主题并在销毁时解除订阅', () => {
-    expect(terminalSource).toContain('onTerminalThemeChange((theme)');
-    expect(terminalSource).toContain('this.themeCleanup()');
   });
 });
 

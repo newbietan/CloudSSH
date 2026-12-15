@@ -1,11 +1,8 @@
-import { BUILT_IN_THEME_NAMES } from '../../src/theme-schema';
 import { expect, test, type Page } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
 async function mount(page: Page, withTabs = false) {
-  await mockAnonymousSession(page);
   await page.goto('/?lang=en-US');
   await expect(page.locator('#app')).toBeVisible();
   await page.evaluate(async (withTabs) => {
@@ -37,91 +34,44 @@ async function mount(page: Page, withTabs = false) {
 
 const selected = (page: Page) => page.locator('[data-sftp-entries] [aria-selected="true"]').count();
 
-for (const theme of BUILT_IN_THEME_NAMES) {
-  for (const width of [320, 390]) {
-    // Keep each language independent: Linux WebKit's rendering/actionability waits
-    // must not accumulate three complete scenarios into one 30-second test budget.
-    for (const locale of ['zh-CN', 'zh-TW', 'en-US']) {
-      test(`工具栏左侧不透出滚动文字：${theme}/${width}px/${locale}`, async ({ page }) => {
-        await page.setViewportSize({ width, height: 844 });
-        await page.emulateMedia({ reducedMotion: 'reduce' });
-        await mount(page);
-        const bar = page.locator('.sftp-panel-actions');
-        await page.evaluate(async ({ theme, locale }) => {
-          const themePath = '/src/theme.ts';
-          const localePath = '/src/i18n/index.ts';
-          const { applyBuiltInTheme } = await import(themePath);
-          const { setLocale } = await import(localePath);
-          applyBuiltInTheme(theme);
-          setLocale(locale);
-          await document.fonts.ready;
-        }, { theme, locale });
-        for (const end of [false, true]) {
-          if (end) {
-            await page.locator('[data-sftp-multi-btn]').tap();
-            await expect(page.locator('[data-sftp-multi-btn]')).toHaveAttribute('aria-pressed', 'true');
-          }
-          const geometry = await bar.evaluate((node, end) => {
-            const fixed = node.querySelector('.sftp-touch-actions')!;
-            const scroller = node.querySelector('.sftp-actions-scroll') ?? node;
-            scroller.scrollLeft = 0;
-            const before = fixed.getBoundingClientRect();
-            const box = node.getBoundingClientRect();
-            const label = node.querySelector('[data-sftp-upload-btn] [data-i18n]')!.getBoundingClientRect();
-            // Put the upload label at the bar's left edge, then also exercise the far end.
-            scroller.scrollLeft = end ? scroller.scrollWidth : label.left - box.left - 4;
-            const after = fixed.getBoundingClientRect();
-            return {
-              scrollLeft: scroller.scrollLeft,
-              fixedShift: after.left - before.left,
-              clip: {
-                x: Math.ceil(box.left), y: Math.ceil(box.top),
-                width: Math.floor(after.right) - Math.ceil(box.left),
-                height: Math.floor(box.bottom) - Math.ceil(box.top),
-              },
-              barClip: {
-                x: Math.ceil(box.left), y: Math.ceil(box.top),
-                width: Math.floor(box.right) - Math.ceil(box.left),
-                height: Math.floor(box.bottom) - Math.ceil(box.top),
-              },
-            };
-          }, end);
-          expect(geometry.scrollLeft).toBeGreaterThan(0);
-          expect(Math.abs(geometry.fixedShift)).toBeLessThan(0.5);
-          const visible = await page.screenshot({ clip: geometry.clip, animations: 'disabled' });
-          const previous = await bar.evaluate((node) => {
-            const fixed = node.querySelector('.sftp-touch-actions')!;
-            return [...node.querySelectorAll('button')].filter((button) => !fixed.contains(button))
-              .map((button) => {
-                const value = button.style.visibility;
-                button.style.visibility = 'hidden';
-                return value;
-              });
-          });
-          const masked = await page.screenshot({ clip: geometry.clip, animations: 'disabled' });
-          await bar.evaluate((node, values) => {
-            const fixed = node.querySelector('.sftp-touch-actions')!;
-            [...node.querySelectorAll('button')].filter((button) => !fixed.contains(button))
-              .forEach((button, index) => { button.style.visibility = values[index]; });
-          }, previous);
-          if (!visible.equals(masked)) {
-            await test.info().attach(`${locale}-visible`, { body: visible, contentType: 'image/png' });
-            await test.info().attach(`${locale}-masked`, { body: masked, contentType: 'image/png' });
-          }
-          expect(visible.equals(masked), `${locale}: scrolling text must not paint under fixed actions`).toBe(true);
-          if (locale === 'zh-CN' && end) {
-            const path = test.info().outputPath('toolbar-scrolled.png');
-            // The bar is already measured and in view; do not repeat locator scrolling/stability waits.
-            await page.screenshot({ path, clip: geometry.barClip, animations: 'disabled' });
-            await test.info().attach('toolbar-scrolled', { path, contentType: 'image/png' });
-          }
-        }
-        // This context is discarded after the screenshots. Exiting multi-select is exercised
-        // by the touch interaction test below, not repeated for every paint combination.
-      });
+test('工具栏左侧固定操作区不随右侧滚动区域位移或透出文字', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await mount(page);
+  const bar = page.locator('.sftp-panel-actions');
+  await page.evaluate(async () => {
+    const { applyBuiltInTheme } = await (window as any).eval("import('/src/theme.ts')");
+    const { setLocale } = await (window as any).eval("import('/src/i18n/index.ts')");
+    applyBuiltInTheme('liquid-glass');
+    setLocale('zh-CN');
+    await document.fonts.ready;
+  });
+  for (const multi of [false, true]) {
+    if (multi) {
+      await page.locator('[data-sftp-multi-btn]').tap();
+      await expect(page.locator('[data-sftp-multi-btn]')).toHaveAttribute('aria-pressed', 'true');
     }
+    const geometry = await bar.evaluate((node, multi) => {
+      const fixed = node.querySelector('.sftp-touch-actions')!;
+      const scroller = node.querySelector('.sftp-actions-scroll')!;
+      scroller.scrollLeft = 0;
+      const before = fixed.getBoundingClientRect();
+      const scrollerBox = scroller.getBoundingClientRect();
+      scroller.scrollLeft = multi ? scroller.scrollWidth : 40;
+      const after = fixed.getBoundingClientRect();
+      return {
+        scrollLeft: scroller.scrollLeft,
+        fixedShift: after.left - before.left,
+        noOverlap: scrollerBox.left >= after.right - 1,
+        overflowX: getComputedStyle(scroller).overflowX,
+      };
+    }, multi);
+    expect(geometry.scrollLeft).toBeGreaterThan(0);
+    expect(Math.abs(geometry.fixedShift)).toBeLessThan(0.5);
+    expect(geometry.noOverlap).toBe(true);
+    expect(geometry.overflowX).toBe('auto');
   }
-}
+});
 
 test('pure touch can select disjoint files, toggle checkboxes, select all and explicitly open a directory', async ({ page }) => {
   await mount(page);

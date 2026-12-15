@@ -1470,6 +1470,12 @@ select optgroup {
   margin-top: auto;
 }
 
+.server-card-meta-row > :first-child,
+.server-card-region-row > :first-child {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 /* 悬停反馈必须压过组件变体预设（data-component-card 的静态 border/shadow
    特异性为 (0,2,1)，曾把 hover 的强调边框与辉光整体静默覆盖） */
 .server-card:hover,
@@ -4295,12 +4301,13 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   opacity: 0.7;
 }
 
-/* Per-task prompt cache status, below (never inside) the composer controls. */
-.agent-cache-bar:not([hidden]) {
+/* Persistent prompt cache status below (never inside) the composer controls. */
+.agent-cache-bar {
   position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
+  min-height: 20px;
   margin-top: 6px;
 }
 .agent-cache-usage {
@@ -4309,6 +4316,9 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+.agent-cache-usage--idle {
+  opacity: 0.65;
 }
 .agent-cache-details-btn:not([hidden]) {
   display: inline-flex;
@@ -5044,11 +5054,6 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 
   #server-grid .server-card {
     padding: 14px !important;
-  }
-
-  .server-card-meta-row > :first-child,
-  .server-card-region-row > :first-child {
-    flex: 0 0 auto;
   }
 
   .server-card-region-row {

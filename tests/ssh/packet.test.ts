@@ -271,25 +271,6 @@ describe('packet — build → parse 往返（无加密）', () => {
     });
   });
 
-  describe('GCM 模式往返（hasAuthTag=true）', () => {
-    it('标准 payload build 后 nextPacket 能还原', async () => {
-      const payload = randomPayload(32);
-      const blockSize = 16;
-      // GCM 模式下 build 不加密会生成 [4-byte length][padding_length + payload + padding]
-      // 但 nextPacket GCM 模式期望 [4-byte length][encrypted data: padding_length+payload+padding + 16-byte tag]
-      // 明文测试时 we need to handle this: built output has no tag
-      // → GCM 明文往返需要特殊处理
-      // 实际上 build(hasAuthTag=true, encrypt=null) 生成的是 plain [length][padding_length+payload+padding]
-      // 而 nextPacket(hasAuthTag=true) 期望 expectedSize = 4 + packetLength + 16
-      // 这两者不匹配 → 明文 GCM 测试需要 mock 加密添加 fake tag
-      // 这里暂时跳过 GCM 往返，放到 GCM 专项测试中
-      // 跳过：用 build(encrypt=null) 测试 GCM 对齐
-      const built = await SSHPacketBuilder.build(payload, blockSize, null, 0, true);
-      // 验证 GCM 对齐：[4..end] 对齐 blockSize
-      expect((built.length - 4) % blockSize).toBe(0);
-    });
-  });
-
   describe('连续多个包往返', () => {
     it('一次 feed 多个包，连续 nextPacket 能逐个还原', async () => {
       const blockSize = 16;
