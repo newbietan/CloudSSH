@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.15.2] - 2026-12-15
+
+### Changed
+
+- **Agent 缓存命中率栏常驻显示**。Agent 输入框下方的提示词缓存命中率栏改为常驻显示并固定最小高度以避免布局跳动；初始与新建对话时显示占位「—」，发送后续消息或编辑重提期间保留上一轮有效读数，收到新任务首条报告后按任务 ID 平滑刷新，仅在新建对话或短线同步到无效统计时重置为占位态。
+- **项目文档、测试套件与代码精简维护**。移除已废弃文档并将有效 PWA 说明合并至移动端文档，更新精简维护文档、中英文 README 及专题文档以对齐当前版本能力；清理前端与 Worker 冗余代码，合并主题 E2E 并收敛重复测试与高耗时浏览器测试矩阵。
+
+### Fixed
+
+- **服务器卡片最近连接排版与截断优化**。桌面端全局禁止服务器卡片元信息与区域标签折行与收缩，消除中英文模式下「最近连接」行的折行空白间隙；为 SSH 与 Windows RDP 卡片引入紧凑时间格式（区分今天、昨天、前天、近 30 天与跨年，悬停提示保留完整日期与相对时间），避免窄卡片下时间信息被截断。
+
 ## [2.15.1] - 2026-12-14
 
 ### Fixed
