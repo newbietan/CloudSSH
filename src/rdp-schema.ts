@@ -1,3 +1,4 @@
+import { parseServerExpiryInput, type ServerExpiry } from './server-expiry-schema';
 import { normalizeServerTags } from './server-tags';
 import { isRestrictedTcpPort } from './tcp-port-policy';
 
@@ -43,8 +44,9 @@ export interface RdpProfileInput {
   login?: RdpLogin;
   accessId?: string;
   accessSecret?: string;
+  expiry?: ServerExpiry | null;
 }
-export interface RdpProfile extends Omit<RdpProfileInput, 'accessId' | 'accessSecret' | 'login' | 'connectorPort'> {
+export interface RdpProfile extends Omit<RdpProfileInput, 'accessId' | 'accessSecret' | 'login' | 'connectorPort' | 'expiry'> {
   connectorPort?: number; // Effective Windows loopback listener for WebRTC.
   id: string;
   revision: number;
@@ -53,6 +55,7 @@ export interface RdpProfile extends Omit<RdpProfileInput, 'accessId' | 'accessSe
   hasLogin: boolean;
   tags: string[];
   connector?: RdpConnector;
+  expiry?: ServerExpiry | null;
 }
 
 /** Authenticated card projection. No domain, password, token or encrypted login blob. */
@@ -126,7 +129,7 @@ export function isRdpId(value: unknown): value is string {
 export function parseRdpProfile(value: unknown): RdpProfileInput | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const data = value as Record<string, unknown>;
-  if (Object.keys(data).some((key) => !['name', 'tags', 'login', 'route', 'host', 'port', 'connectorPort', 'accessId', 'accessSecret', 'revision'].includes(key))) return null;
+  if (Object.keys(data).some((key) => !['name', 'tags', 'login', 'route', 'host', 'port', 'connectorPort', 'accessId', 'accessSecret', 'revision', 'expiry'].includes(key))) return null;
   if (typeof data.name !== 'string' || typeof data.host !== 'string') return null;
   const name = data.name.trim();
   const host = data.host.trim().toLowerCase();
@@ -135,9 +138,16 @@ export function parseRdpProfile(value: unknown): RdpProfileInput | null {
   if (data.tags !== undefined && !Array.isArray(data.tags)) return null;
   if (data.login !== undefined && !isRdpLogin(data.login)) return null;
   if (data.connectorPort !== undefined && !isRdpPort(data.connectorPort)) return null;
+  let parsedExpiry: ServerExpiry | null | undefined;
+  if (data.expiry !== undefined) {
+    const expiryResult = parseServerExpiryInput(data.expiry);
+    if (!expiryResult.ok) return null;
+    parsedExpiry = expiryResult.value;
+  }
   const extra = { ...(data.tags === undefined ? {} : { tags: normalizeServerTags(data.tags) }),
     ...(data.login === undefined ? {} : { login: data.login }),
-    ...(data.connectorPort === undefined ? {} : { connectorPort: data.connectorPort }) };
+    ...(data.connectorPort === undefined ? {} : { connectorPort: data.connectorPort }),
+    ...(parsedExpiry === undefined ? {} : { expiry: parsedExpiry }) };
   if (route === 'connector') {
     if (host !== '' || data.port !== undefined || data.accessId !== undefined || data.accessSecret !== undefined) return null;
     return { name, host: '', route, ...extra };

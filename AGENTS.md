@@ -48,6 +48,7 @@ src/
 │   ├── ssh-interactive-auth.ts / ssh-detached-buffer.ts / terminal-output-guard.ts / idle-timeout.ts
 │   ├── auth.ts / admin-binding.ts / admin-binding-state.ts / cf-ssh-ca.ts / dns-check.ts / ip-geo.ts
 │   ├── os-detect.ts / server-memory-store.ts / server-tags.ts / share-audit-writer.ts
+│   ├── expiry-store.ts / expiry-notify.ts    # 服务器到期/自动续期存储与 Telegram/飞书 Alarm 提醒
 │   ├── pwa.ts / html-cache.ts / version-check.ts
 │   ├── mcp.ts / mcp-auth.ts / mcp-tools.ts / mcp-store.ts / mcp-sftp.ts  # 无状态 MCP 与加密配置存储
 │   ├── rdp-routes.ts / rdp-store.ts / rdp-relay.ts / rdp-direct-dns.ts / rdp-transport.ts
@@ -62,7 +63,7 @@ src/
 └── *.ts                      # 前后端共享 Schema 与策略（types, version, ai-endpoint, ai-model-policy,
                               # agent-{cache-usage,response-diagnostics,session-state}, credential-schema,
                               # known-hosts-schema, mcp-schema, mobile-shortcuts-schema, rdp-schema,
-                              # server-memory-schema, server-tags, sftp-{download,drop,upload}-policy,
+                              # server-expiry-schema, server-memory-schema, server-tags, sftp-{download,drop,upload}-policy,
                               # share-resume-schema, snippet-schema, tcp-port-policy, terminal-output-policy, theme-schema）
 
 frontend/
@@ -76,7 +77,7 @@ frontend/
     ├── rdp-{workspace,manager,connector-setup,fullscreen,latency,clipboard,files,shortcuts}.ts
     ├── auth-form.ts / auth-challenge-dialog.ts / admin-github-binding.ts / admin-hash-generator.ts / password-stretch.ts
     ├── private-key-{import,unlock}.ts / cf-ssh-ca.ts / known-hosts.ts / device-identity.ts
-    ├── server-list.ts / credential-manager.ts / share-{manager,session}.ts / snippet-{manager,store,variables}.ts
+    ├── server-list.ts / credential-manager.ts / expiry-{fields,reminders}.ts / share-{manager,session}.ts / snippet-{manager,store,variables}.ts
     ├── mcp-{manager,client-config,config-draft,permission-editor,activity,activity-view}.ts / server-removal.ts
     ├── agent/                # agent-panel / code-actions / response-errors / session-draft / terminal-selection-context
     ├── ai-config.ts / theme.ts / theme-segmented.ts / drawer-segmented.ts / drawer-swipe.ts / spring.ts
@@ -166,6 +167,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 | `/api/known-hosts` | GET/POST/PUT/DELETE | Yes | 路由作用域主机指纹与可空 `key_type` 管理 |
 | `/api/snippets` / `/api/snippets/:id` | GET/POST / PUT/DELETE | Yes | 账户隔离命令片段（每用户 ≤100 条） |
 | `/api/user/theme` / `/api/user/mobile-shortcuts` | GET/PUT/DELETE | Yes | 多套自定义主题库（≤20 套）与移动端快捷键配置 |
+| `/api/user/expiry-reminders[/test]` | GET/PUT / POST | Yes | 服务器到期提醒设置（Telegram / 飞书）与限流测试推送 |
 | `/api/ai/config` / `/api/ai/models` | GET/PUT / POST | Yes | AI Responses 配置与同 `base_url` 绑定免密拉取模型列表 |
 | `/api/servers/:id/shares` | GET/POST | Yes | 列出或签发一次性 SSH 分享 |
 | `/api/shares/:id` / `/api/shares/:id/audit` | DELETE / GET,DELETE | Yes | 撤销分享；读取或终态清空分享审计 |
