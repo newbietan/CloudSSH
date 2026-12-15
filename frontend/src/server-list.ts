@@ -20,7 +20,10 @@ import { populateRegionSelect, regionLabel } from './regions';
 import { ShareManager } from './share-manager';
 import type { SSHHostInfo } from './terminal';
 import { confirmAction, notify } from './ui-feedback';
-import { formatTimestampWithRelative } from '../../src/server-memory-schema';
+import {
+  formatCompactTimestamp,
+  formatTimestampWithRelative,
+} from '../../src/server-memory-schema';
 import { RDP_DEFAULT_PORT, isRdpId, type RdpCard, type RdpConnector, type RdpProfile } from '../../src/rdp-schema';
 import { RdpManager } from './rdp-manager';
 import { RdpConnectorSetup } from './rdp-connector-setup';
@@ -909,7 +912,14 @@ export class ServerList {
 
   private renderRdpCard(row: RdpCard): string {
     if (!isRdpId(row.id)) return '';
-    const connected = row.last_connected_at ? formatTimestampWithRelative(row.last_connected_at, Date.now(), getLocale()) : t('rdp.noConnectionRecord');
+    const now = Date.now();
+    const locale = getLocale();
+    const connected = row.last_connected_at
+      ? formatCompactTimestamp(row.last_connected_at, now, locale)
+      : t('rdp.noConnectionRecord');
+    const connectedTitle = row.last_connected_at
+      ? formatTimestampWithRelative(row.last_connected_at, now, locale)
+      : connected;
     return `<div class="server-card p-5 relative group" id="rdp-card-${row.id}">
       <div class="flex items-center gap-2 mb-3 min-w-0">
         ${this.renderOSIconMarkup('windows')}
@@ -918,9 +928,9 @@ export class ServerList {
       </div>
       <div class="space-y-1.5 text-xs text-muted mb-4">
         ${row.route !== 'connector' ? this.renderHostRow(row.id, row.host, row.route === 'direct' ? (row.port ?? RDP_DEFAULT_PORT) : null) : ''}
-        <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.userLabel')}</span><span class="text-on-surface truncate" title="${this.escapeAttr(row.username ?? '—')}">${this.escapeHtml(row.username ?? '—')}</span></div>
+        <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.userLabel')}</span><span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(row.username ?? '—')}">${this.escapeHtml(row.username ?? '—')}</span></div>
         <div>${t(row.route === 'connector' ? 'rdp.connectorRoute' : row.route === 'tunnel' ? 'rdp.tunnel' : 'rdp.direct')}</div>
-        <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.lastConnected')}</span><span class="text-on-surface truncate" title="${this.escapeAttr(connected)}">${this.escapeHtml(connected)}</span></div>
+        <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.lastConnected')}</span><span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(connectedTitle)}">${this.escapeHtml(connected)}</span></div>
         ${(row.tags ?? []).length ? `<div class="flex flex-wrap gap-1 mt-3">${row.tags.map(tag => `<span class="text-[9px] text-primary border border-[var(--border-strong)] px-1.5 py-0.5">#${this.escapeHtml(tag)}</span>`).join('')}</div>` : ''}
       </div>
       <div class="server-card-actions flex gap-2 pt-3 border-t border-[var(--border)]">
@@ -1000,9 +1010,14 @@ export class ServerList {
         </div>`
         : '';
 
+    const now = Date.now();
+    const locale = getLocale();
     const lastConnectedText = server.last_connected_at
-      ? formatTimestampWithRelative(server.last_connected_at, Date.now(), getLocale())
+      ? formatCompactTimestamp(server.last_connected_at, now, locale)
       : t('server.neverConnected');
+    const lastConnectedTitle = server.last_connected_at
+      ? formatTimestampWithRelative(server.last_connected_at, now, locale)
+      : lastConnectedText;
 
     const shareButton = this.sharingEnabled
       ? `<button id="share-${server.id}" class="cyber-button text-primary py-1.5 px-3 text-[10px] font-bold tracking-[0.1em] flex items-center justify-center" title="${t('share.create')}">
@@ -1054,7 +1069,7 @@ export class ServerList {
           </div>
           <div class="server-card-meta-row flex items-center gap-2 min-w-0">
             <span class="text-dim">${t('server.lastConnected')}</span>
-            <span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(lastConnectedText)}">${this.escapeHtml(lastConnectedText)}</span>
+            <span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(lastConnectedTitle)}">${this.escapeHtml(lastConnectedText)}</span>
           </div>
           ${tagMarkup}
         </div>

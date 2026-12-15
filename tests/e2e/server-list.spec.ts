@@ -467,3 +467,85 @@ test('CF 隧道模式：表单隐藏端口字段、卡片仅展示域名、保�
   await page.locator('#server-cf-client-secret').fill('');
   await expect(update).toBeDisabled();
 });
+
+test('中英文模式下 SSH 与 RDP 卡片的最近连接行单行对齐、无多余空白且不截断', async ({ page }) => {
+  const yesterday = Date.now() - 86_400_000;
+  const rdpId = '12345678-1234-1234-1234-123456789abc';
+  await page.route('**/api/config', (route) =>
+    route.fulfill({
+      json: {
+        authMode: 'github',
+        githubAuthEnabled: true,
+        githubAuthRequired: true,
+        turnstileEnabled: false,
+        rdpEnabled: true,
+      },
+    })
+  );
+  await page.route('**/api/servers', (route) =>
+    route.fulfill({
+      json: [
+        { ...servers[0], name: 'LXC-HK', host: '151.242.1.2', port: 45407, last_connected_at: yesterday },
+      ],
+    })
+  );
+  await page.route('**/api/rdp/profiles', (route) =>
+    route.fulfill({
+      json: {
+        profiles: [
+          {
+            id: rdpId,
+            revision: 1,
+            name: '测试服务器',
+            host: '59.110.1.2',
+            port: 3389,
+            username: 'Administrator',
+            route: 'direct',
+            tags: ['测试'],
+            hasLogin: true,
+            fingerprint: 'ab'.repeat(32),
+            last_connected_at: yesterday,
+          },
+        ],
+      },
+    })
+  );
+
+  for (const [lang, expectedLabel, expectedPrefix] of [
+    ['en-US', 'Last connected', 'Yesterday '],
+    ['zh-CN', '最近连接', '昨天 '],
+  ] as const) {
+    await page.setViewportSize({ width: 1024, height: 800 });
+    await page.goto(`/?lang=${lang}`);
+    await expect(page.locator('#card-1')).toBeVisible();
+    await expect(page.locator(`#rdp-card-${rdpId}`)).toBeVisible();
+
+    for (const cardId of ['#card-1', `#rdp-card-${rdpId}`]) {
+      const row = page
+        .locator(`${cardId} .server-card-meta-row`)
+        .filter({ hasText: expectedLabel });
+      await expect(row).toHaveCount(1);
+      const metrics = await row.evaluate(async (el) => {
+        await document.fonts.ready;
+        const [label, value] = Array.from(el.children) as HTMLElement[];
+        const labelRect = label.getBoundingClientRect();
+        const valueRect = value.getBoundingClientRect();
+        const lineHeight = parseFloat(getComputedStyle(label).lineHeight) || 16;
+        return {
+          labelHeight: labelRect.height,
+          lineHeight,
+          gap: Math.round(valueRect.left - labelRect.right),
+          valueText: value.textContent ?? '',
+          valueTitle: value.getAttribute('title') ?? '',
+          valueTruncated: value.scrollWidth > value.clientWidth + 1,
+        };
+      });
+      expect(metrics.labelHeight).toBeLessThanOrEqual(metrics.lineHeight * 1.4);
+      expect(metrics.gap).toBeGreaterThanOrEqual(6);
+      expect(metrics.gap).toBeLessThanOrEqual(12);
+      expect(metrics.valueText).toContain(expectedPrefix);
+      expect(metrics.valueTitle).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \(/);
+      expect(metrics.valueTruncated).toBe(false);
+    }
+  }
+});

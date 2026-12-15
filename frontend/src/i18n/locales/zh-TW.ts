@@ -829,6 +829,7 @@ export const zhTW = {
   'agent.errorStage.stream': '回應串流',
   'agent.errorStage.parse': '回應解析',
   'agent.memoryFailure': '知識提煉失敗，主要任務結果不受影響。',
+  'agent.cacheIdle': '快取命中率 —',
   'agent.cacheRate': '快取命中率 {rate}',
   'agent.cacheRatePartial': '快取命中率 {rate} · {reported}/{total} 次已回報',
   'agent.cacheUnreported': '快取命中率：服務商未回報',

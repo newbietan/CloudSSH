@@ -828,6 +828,7 @@ export const zhCN = {
   'agent.errorStage.stream': '响应流',
   'agent.errorStage.parse': '响应解析',
   'agent.memoryFailure': '知识提炼失败，主任务结果不受影响。',
+  'agent.cacheIdle': '缓存命中率 —',
   'agent.cacheRate': '缓存命中率 {rate}',
   'agent.cacheRatePartial': '缓存命中率 {rate} · {reported}/{total} 次已报告',
   'agent.cacheUnreported': '缓存命中率：服务商未报告',

@@ -880,6 +880,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'agent.errorStage.stream': 'Response stream',
   'agent.errorStage.parse': 'Response parsing',
   'agent.memoryFailure': 'Knowledge extraction failed; the main task result is unaffected.',
+  'agent.cacheIdle': 'Prompt cache hit rate —',
   'agent.cacheRate': 'Prompt cache hit rate {rate}',
   'agent.cacheRatePartial': 'Prompt cache hit rate {rate} · {reported}/{total} calls reported',
   'agent.cacheUnreported': 'Prompt cache: provider did not report usage',

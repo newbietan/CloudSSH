@@ -61,12 +61,12 @@ test('同一任务短线恢复时以服务端缓存统计为准，再接收在�
     } });
   });
   const status = page.locator('#agent-cache-usage');
-  await expect(status).toBeHidden();
+  await expect(status).toHaveText('缓存命中率 —');
   await state(page, { mainCache: {
     hitCalls: 2, missCalls: 0, unreportedCalls: 0, reportedInputTokens: 300, cachedTokens: 240,
   } });
   await expect(status).toHaveText('缓存命中率 80%');
-  // A bad metric clears the old value without blocking the task or subsequent frames.
+  // A bad metric resets to the idle placeholder without blocking the task or subsequent frames.
   await page.evaluate(() => {
     const { panel } = (window as any).__recovery;
     panel.suspendConnection();
@@ -75,7 +75,8 @@ test('同一任务短线恢复时以服务端缓存统计为准，再接收在�
   await state(page, { mainCache: { cachedTokens: -1 }, text: 'recovered output', textId: 1 });
   await expect(page.locator('#agent-messages')).toContainText('recovered output');
   await expect(page.locator('#agent-connection-status')).toBeHidden();
-  await expect(status).toBeHidden();
+  await expect(status).toHaveText('缓存命中率 —');
+  await expect(page.locator('#agent-cache-details-btn')).toBeHidden();
   await page.evaluate(() => {
     const { panel, sent } = (window as any).__recovery;
     const requestId = sent.find((frame: any) => frame.type === 'agent_start').requestId;
@@ -253,7 +254,8 @@ test('恢复待确认操作不会重启自动批准，用户仍能明确批准�
       confirmationId: 'same-confirmation', command: 'restart example-service', reason: 'service restart',
     },
   });
-  await expect(page.locator('#agent-cache-usage')).toBeHidden();
+  await expect(page.locator('#agent-cache-usage')).toHaveText('缓存命中率 —');
+  await expect(page.locator('#agent-cache-details-btn')).toBeHidden();
   await expect(page.locator('#agent-messages')).toContainText('restart example-service');
   await page.clock.runFor(4_000);
   expect(await page.evaluate(() => (window as any).__recovery.sent.some((f: any) => f.type === 'agent_confirm'))).toBe(false);

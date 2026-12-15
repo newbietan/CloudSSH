@@ -127,6 +127,7 @@ export class AgentPanel {
   private cacheDetailsOpen = false;
   private cacheDetailsEvents: AbortController | null = null;
   private mainCacheUsage: AgentCacheUsage | null = null;
+  private mainCacheRunId: number | null = null;
   private isVisible: boolean = false;
   private disposed = false;
   private beforeShowHandler: (() => void) | null = null;
@@ -388,7 +389,12 @@ export class AgentPanel {
     }
     this.activeRunId = state.runId;
     this.activeRequestId = state.requestId;
-    this.setMainCacheUsage(normalizeAgentCacheUsage(state.mainCache));
+    const syncedCache = normalizeAgentCacheUsage(state.mainCache);
+    if (syncedCache) {
+      this.setMainCacheUsage(syncedCache, state.runId);
+    } else if (state.mainCache !== undefined || state.runId === 0) {
+      this.setMainCacheUsage(null);
+    }
     this.isAgentRunning = state.phase !== 'idle';
     this.isStopping = state.phase === 'stopping';
     if (state.runId > 0) this.setConfirmedSession(true);
@@ -567,8 +573,8 @@ export class AgentPanel {
               <span class="material-symbols-outlined" style="font-size:20px;">arrow_upward</span>
             </button>
           </div>
-          <div id="agent-cache-bar" class="agent-cache-bar" hidden>
-            <div id="agent-cache-usage" class="agent-cache-usage" role="status" aria-atomic="true" hidden></div>
+          <div id="agent-cache-bar" class="agent-cache-bar">
+            <div id="agent-cache-usage" class="agent-cache-usage agent-cache-usage--idle" role="status" aria-atomic="true"></div>
             <button id="agent-cache-details-btn" type="button" class="agent-cache-details-btn"
               aria-expanded="false" aria-controls="agent-cache-details"
               data-i18n-title="agent.cacheDetailsToggle" data-i18n-aria-label="agent.cacheDetailsToggle"
@@ -843,7 +849,6 @@ export class AgentPanel {
       case 'run_start':
         if (typeof msg.runId === 'number' && msg.runId !== this.activeRunId) {
           this.activeRunId = msg.runId;
-          this.setMainCacheUsage(null);
         }
         this.isAgentRunning = true;
         this.setConfirmedSession(true);
@@ -853,8 +858,12 @@ export class AgentPanel {
         if (this.connection !== 'online' || !this.isAgentRunning || !this.activeRequestId ||
           this.activeRunId === null || msg.requestId !== this.activeRequestId || msg.runId !== this.activeRunId) break;
         const usage = normalizeAgentCacheUsage(msg.mainCache);
-        if (usage && (!this.mainCacheUsage || agentCacheCallCount(usage) > agentCacheCallCount(this.mainCacheUsage))) {
-          this.setMainCacheUsage(usage);
+        if (usage && (
+          !this.mainCacheUsage ||
+          this.mainCacheRunId !== msg.runId ||
+          agentCacheCallCount(usage) > agentCacheCallCount(this.mainCacheUsage)
+        )) {
+          this.setMainCacheUsage(usage, msg.runId);
         }
         break;
       }
@@ -959,7 +968,6 @@ export class AgentPanel {
     this.lastSubmittedText = message;
     this.activeRequestId = crypto.randomUUID();
     this.activeRunId = null;
-    this.setMainCacheUsage(null);
     this.completedTextId = 0;
     this.streamingTextId = 0;
     this.endedRunId = null;
@@ -1006,8 +1014,9 @@ export class AgentPanel {
     this.cacheDetailsBtnEl?.setAttribute('aria-expanded', String(this.cacheDetailsOpen));
   }
 
-  private setMainCacheUsage(usage: AgentCacheUsage | null): void {
+  private setMainCacheUsage(usage: AgentCacheUsage | null, runId: number | null = null): void {
     this.mainCacheUsage = usage;
+    this.mainCacheRunId = usage ? runId : null;
     if (!usage) this.cacheDetailsOpen = false;
     this.renderMainCacheUsage();
   }
@@ -1016,12 +1025,13 @@ export class AgentPanel {
     const el = this.cacheUsageEl;
     if (!el) return;
     const usage = this.mainCacheUsage;
-    const hidden = usage === null;
-    if (this.cacheUsageBarEl) this.cacheUsageBarEl.hidden = hidden;
-    el.hidden = hidden;
+    const hasUsage = usage !== null;
+    if (this.cacheUsageBarEl) this.cacheUsageBarEl.hidden = false;
+    el.hidden = false;
+    el.classList.toggle('agent-cache-usage--idle', !hasUsage);
     if (this.cacheDetailsBtnEl) {
-      this.cacheDetailsBtnEl.hidden = hidden;
-      this.cacheDetailsBtnEl.setAttribute('aria-expanded', String(!hidden && this.cacheDetailsOpen));
+      this.cacheDetailsBtnEl.hidden = !hasUsage;
+      this.cacheDetailsBtnEl.setAttribute('aria-expanded', String(hasUsage && this.cacheDetailsOpen));
     }
     let label = '';
     const locale = getLocale();
@@ -1032,6 +1042,7 @@ export class AgentPanel {
       return ratio > 0 && ratio < 0.001 ? `<${percent.format(0.001)}` : percent.format(ratio);
     };
     if (!usage) {
+      label = t('agent.cacheIdle');
       el.removeAttribute('title');
       if (this.cacheDetailsEl) {
         this.cacheDetailsEl.hidden = true;
@@ -2029,7 +2040,6 @@ export class AgentPanel {
     }
     this.lastSubmittedText = newText;
     this.activeRunId = null;
-    this.setMainCacheUsage(null);
     this.completedTextId = 0;
     this.streamingTextId = 0;
     this.endedRunId = null;
@@ -2527,6 +2537,7 @@ export class AgentPanel {
     this.cacheDetailsEl = null;
     this.cacheDetailsOpen = false;
     this.mainCacheUsage = null;
+    this.mainCacheRunId = null;
     this.memoryDrawerEl = null;
     this.memoryTabWorkLogBtn = null;
     this.memoryTabKnowledgeBtn = null;

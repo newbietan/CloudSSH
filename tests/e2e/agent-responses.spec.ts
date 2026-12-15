@@ -93,11 +93,15 @@ test('Responses text completion does not finish the task; run_end does', async (
   expect(await page.evaluate(() => localStorage.getItem('cloudssh_agent_draft_42_1'))).toBeNull();
 });
 
-test('shows cumulative main cache updates, distinguishes unknown from zero, and isolates tasks', async ({ page }) => {
+test('shows cumulative main cache updates, distinguishes unknown from zero, and stays visible across turns', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 700 });
   await mount(page);
+  const bar = page.locator('#agent-cache-bar');
   const status = page.locator('#agent-cache-usage');
-  await expect(status).toBeHidden();
+  const detailsBtn = page.locator('#agent-cache-details-btn');
+  await expect(bar).toBeVisible();
+  await expect(status).toHaveText('缓存命中率 —');
+  await expect(detailsBtn).toBeHidden();
   await page.evaluate(() => {
     const { panel, sent } = (window as any).__responsesAgent;
     panel.sendMessage('Check cache statistics');
@@ -109,7 +113,7 @@ test('shows cumulative main cache updates, distinguishes unknown from zero, and 
   }, { mainCache, extra });
   const noReport = { hitCalls: 0, missCalls: 0, unreportedCalls: 1, reportedInputTokens: 0, cachedTokens: null };
   await update(noReport, { requestId: 'different-task' });
-  await expect(status).toBeHidden();
+  await expect(status).toHaveText('缓存命中率 —');
   await update(noReport);
   await expect(status).toHaveText('缓存命中率：服务商未报告');
   const miss = { ...noReport, missCalls: 1, reportedInputTokens: 100, cachedTokens: 0 };
@@ -135,6 +139,8 @@ test('shows cumulative main cache updates, distinguishes unknown from zero, and 
   expect(await status.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await update({ ...hit, hitCalls: 2 }); // A finished task does not accept new updates.
   await expect(status).toHaveText('Prompt cache hit rate 64% · 2/3 calls reported');
+
+  // Sending a follow-up message keeps the bar and last reading visible until the new run reports.
   await page.evaluate(async () => {
     const { panel, sent } = (window as any).__responsesAgent;
     const { setLocale } = await (window as any).eval("import('/src/i18n/index.ts')");
@@ -142,10 +148,22 @@ test('shows cumulative main cache updates, distinguishes unknown from zero, and 
     panel.sendMessage('Start another task');
     panel.handleAgentFrame({ subType: 'run_start', runId: 2, requestId: sent.at(-1).requestId });
   });
-  await expect(status).toBeHidden();
+  await expect(bar).toBeVisible();
+  await expect(status).toHaveText('快取命中率 64% · 2/3 次已回報');
+  // Task 2's first call (count=1 < task 1's count=3) replaces the retained reading immediately.
   await update({ ...miss, unreportedCalls: 0, reportedInputTokens: 0 }, { runId: 2 });
   await expect(status).toHaveText('快取命中率：無可計算的輸入');
   await expect(status).not.toHaveAttribute('title');
+
+  // New chat resets back to the idle placeholder while keeping the bar stably visible.
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__responsesAgent;
+    panel.handleAgentFrame({ subType: 'run_end', runId: 2, requestId: sent.at(-1).requestId, outcome: 'completed' });
+    panel.handleAgentFrame({ subType: 'reset_done' });
+  });
+  await expect(bar).toBeVisible();
+  await expect(status).toHaveText('快取命中率 —');
+  await expect(detailsBtn).toBeHidden();
 });
 
 test('expands cache read/write breakdown and does not fabricate uncached counts when writes are unreported', async ({ page }) => {
@@ -397,7 +415,8 @@ test('a rejected leading instruction gets a specific safe gateway message', asyn
   });
   await expect(page.locator('#agent-messages')).toContainText('This endpoint rejected the leading developer message');
   await expect(page.locator('#agent-messages')).not.toContainText('PRIVATE_PROVIDER_DETAIL');
-  await expect(page.locator('#agent-cache-usage')).toBeHidden();
+  await expect(page.locator('#agent-cache-usage')).toHaveText('Prompt cache hit rate —');
+  await expect(page.locator('#agent-cache-details-btn')).toBeHidden();
 });
 
 test('an auxiliary memory failure warns without removing the active task stream', async ({ page }) => {

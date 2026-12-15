@@ -16,8 +16,8 @@ CloudSSH 的 Agent 用于帮助用户部署、配置和维护自己的服务器�
 - 主对话把固定的可信指令放在首条 `developer` 输入项，不重复发送顶层 `instructions`。新会话按稳定程度从高到低依次放置服务器环境、不含秒级时间锚点的服务器记忆、终端观察、任务时间与用户输入，工具结果追加在历史末尾。压缩保留固定指令，但替换部分历史，不能保证命中原来的整段前缀。
 - HTTP 400/422 明确拒绝首项 `developer` 角色或要求顶层 `instructions` 时，提示格式不兼容，不用旧布局重发。摘要和后台记忆仍用顶层 `instructions`。默认不再发送规范默认值 `truncation:disabled`；只有明确不支持某个可选参数时才在单次请求内试探省略，拿到有效响应后再按用途（主对话/摘要）提交到当前会话，不根据网关提示里的零散词语或带连字符字段名误删 `store:false`。
 - 输入框下方在每次主模型响应后显示本次任务的累计命中率：缓存输入 Token 总数除以对应的输入 Token 总数，不计摘要和后台记忆。点击详情按钮可展开查看最近一次调用命中率、输入 Token、缓存读取、缓存写入（按服务商报告的 `input_tokens_details.cache_write_tokens` 统计；未报告时显示「未报告」，不反推未缓存输入）及调用次数。只统计原始 `input_tokens`、`cached_tokens`、`cache_write_tokens` 均为非负整数且不超过输入量的报告，不把取整后的预算估算当成实测值。
-- 部分调用缺失时标出报告范围。全部缺失、输入总量为零、确实未命中分别显示「服务商未报告」「无可计算的输入」和 `0%`。任务结束后保留结果，开始新任务、编辑重提或新建对话时清除。
-- `cache_usage` 快照绑定当前 `requestId/runId`。同一 SSH 会话短线恢复时随 `agent_sync` 返回，统计无效只隐藏指标，不影响任务和待确认操作。无需轮询或持久化。Worker 日志 `Agent Responses usage` 和 `run_end.usage.mainCache` 给出最终统计；没有有效报告时 `cachedTokens`、`tokenHitRate` 均为 `null`。
+- 部分调用缺失时标出报告范围。全部缺失、输入总量为零、确实未命中分别显示「服务商未报告」「无可计算的输入」和 `0%`。指标栏常驻显示于输入框下方（初始与新建对话时显示占位「—」）；发送后续消息或编辑重提期间保留上一轮有效读数不隐藏，收到新任务首条报告后平滑刷新，仅在新建对话或同步到无效统计时重置为占位态。
+- `cache_usage` 快照绑定当前 `requestId/runId`。同一 SSH 会话短线恢复时随 `agent_sync` 返回，统计无效仅重置为占位态，不影响任务和待确认操作。无需轮询或持久化。Worker 日志 `Agent Responses usage` 和 `run_end.usage.mainCache` 给出最终统计；没有有效报告时 `cachedTokens`、`tokenHitRate` 均为 `null`。
 
 ## 服务商预设
 

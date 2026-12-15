@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  formatCompactTimestamp,
   formatCurrentTimeAnchor,
   formatTimestampWithRelative,
   isSensitiveKeyOrValue,
@@ -68,6 +69,33 @@ describe('server-memory-schema', () => {
 
     const relativeNY = formatTimestampWithRelative(ts, ts + 3600_000, 'en-US', 'America/New_York');
     expect(relativeNY).toContain('08:00 (Today)');
+  });
+
+  it('formats compact server card timestamps across locales and year boundaries', () => {
+    const base = new Date('2026-12-15T12:00:00').getTime();
+    const today = new Date('2026-12-15T09:15:00').getTime();
+    const yesterday = new Date('2026-12-14T18:55:00').getTime();
+    const twoDaysAgo = new Date('2026-12-13T10:05:00').getTime();
+    const twelveDaysAgo = new Date('2026-12-03T08:30:00').getTime();
+    const fortyDaysAgoSameYear = new Date('2026-10-01T14:20:00').getTime();
+    const prevYear = new Date('2025-12-20T18:55:00').getTime();
+    const earlyJanBase = new Date('2026-01-05T12:00:00').getTime();
+
+    expect(formatCompactTimestamp(today, base, 'zh-CN')).toBe('今天 09:15');
+    expect(formatCompactTimestamp(yesterday, base, 'zh-CN')).toBe('昨天 18:55');
+    expect(formatCompactTimestamp(twoDaysAgo, base, 'zh-CN')).toBe('前天 10:05');
+    expect(formatCompactTimestamp(twelveDaysAgo, base, 'zh-CN')).toBe('12天前 (12-03)');
+    expect(formatCompactTimestamp(twelveDaysAgo, base, 'zh-TW')).toBe('12 天前 (12-03)');
+    expect(formatCompactTimestamp(fortyDaysAgoSameYear, base, 'zh-CN')).toBe('10-01 14:20');
+    expect(formatCompactTimestamp(prevYear, base, 'zh-CN')).toBe('2025-12-20 18:55');
+    expect(formatCompactTimestamp(prevYear, earlyJanBase, 'zh-CN')).toBe('2025-12-20 18:55');
+
+    expect(formatCompactTimestamp(today, base, 'en-US')).toBe('Today 09:15');
+    expect(formatCompactTimestamp(yesterday, base, 'en-US')).toBe('Yesterday 18:55');
+    expect(formatCompactTimestamp(twoDaysAgo, base, 'en-US')).toBe('2 days ago, 10:05');
+    expect(formatCompactTimestamp(twelveDaysAgo, base, 'en-US')).toBe('12 days ago (12-03)');
+    expect(formatCompactTimestamp(fortyDaysAgoSameYear, base, 'en-US')).toBe('10-01 14:20');
+    expect(formatCompactTimestamp(prevYear, earlyJanBase, 'en-US')).toBe('2025-12-20 18:55');
   });
 
   it('validates work log inputs', () => {
