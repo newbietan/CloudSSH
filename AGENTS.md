@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal, SFTP file manager, built-in Windows Remote Desktop (RDP), AI Agent assistant, and external MCP server built on Cloudflare Workers and SQLite Durable Objects.
 
-当前版本：`2.15.2`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.16.0`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 专题设计、用户说明与真机验收清单已拆分至独立文档，勿在本文件重复展开：
 - [docs/ssh-compatibility.md](docs/ssh-compatibility.md)：SSH 主机密钥/证书 TOFU、MFA、浏览器私钥解锁与互操作边界
@@ -127,7 +127,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 5 个活跃 SQLite Durable Objects（`wrangler.toml` 声明绑定与只追加 migration）：
 
 1. **SSHSessionDO** (`src/worker/durable-object.ts`)：管理浏览器 WebSocket ↔ 出站 TCP/Tunnel/跳板链与 SSH 会话；虽通过 Hibernation API 接收 WS，但活跃出站 TCP 期间不会休眠。
-2. **UserDBDO** (`src/worker/user-db.ts`)：按账户路由键分片的 SQLite 存储（用户、SSH 服务器、凭据库、已知主机、命令片段、自定义主题、移动快捷键、AI 配置、服务器记忆与 Alarm 后台提炼、MCP 单例配置与近期活动、RDP 设备与待机连接器）。仅受信任的账号/建库入口可初始化新分片，未建库分片收到会话/票据查询只读返回 404；会话过期按 SQLite 日期值比较。
+2. **UserDBDO** (`src/worker/user-db.ts`)：按账户路由键分片的 SQLite 存储（用户、SSH 服务器、凭据库、已知主机、命令片段、自定义主题、移动快捷键、AI 配置、服务器记忆与 Alarm 后台提炼、到期提醒配置与 Alarm 推送调度、MCP 单例配置与近期活动、RDP 设备与待机连接器）。仅受信任的账号/建库入口可初始化新分片，未建库分片收到会话/票据查询只读返回 404；会话过期按 SQLite 日期值比较。
 3. **SSHShareDO** (`src/worker/share-do.ts`)：单个随机分享能力的单次领取、短时票据、设备绑定断线恢复、到期/撤销与只追加审计日志。
 4. **MCPExecutionDO** (`src/worker/mcp-execution.ts`)：每个个人 MCP 密钥对应的无头 SSH 连接池（最多 2 台服务器、每台一次操作、约 60s Alarm 空闲释放，`v3`）。
 5. **RdpAuthorityDO** (`src/worker/rdp-device-auth.ts`)：部署级 RDP 设备封装签名根（按需生成、不导出、无需 Secret，`v4`）。
