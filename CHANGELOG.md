@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.16.1] - 2026-12-17
+
+### Changed
+
+- **AI 助手面板按 SSH 标签独立保留**。切回标签时恢复面板开关、输入草稿与阅读位置。多个面板均已展开时，仅淡入目标对话，不再反复收起和滑出。桌面和移动端均可直接点击标签栏或「+」。
+- **操作确认与页面切换分开处理**。交互模式下，后台请求等待用户切回原标签处理。点「+」返回服务器列表时暂停所有 Auto 倒计时，回到终端后重新倒计时 3 秒。主动关闭面板仍会拒绝当前请求，断线恢复的确认仍须人工决定。
+
+### Fixed
+
+- **切换 SSH 标签导致 Auto 任务被误拒绝**。切走时不再向服务器发送拒绝，原有倒计时继续，后台新到的确认请求也按所属标签的模式处理，不抢占当前输入焦点。倒计时中改为交互模式会取消自动批准。
+- **到期提醒测试受运行日期影响**。固定 Windows 设备的测试建档时间，避免样例日期过后触发自动续期，导致合并提醒测试漏掉设备。实际续期和推送逻辑未变。
+
 ## [2.16.0] - 2026-12-15
 
 ### Added
