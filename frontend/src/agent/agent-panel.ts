@@ -38,6 +38,8 @@ import {
 } from './terminal-selection-context';
 
 export type AgentExecutionMode = 'interactive' | 'auto';
+type AgentPresentation = 'active' | 'background' | 'suspended';
+const AUTO_CONFIRM_MS = 3000;
 export const AGENT_MODE_STORAGE_KEY = 'cloudssh_agent_mode';
 
 interface TerminalFillTarget {
@@ -128,7 +130,10 @@ export class AgentPanel {
   private cacheDetailsEvents: AbortController | null = null;
   private mainCacheUsage: AgentCacheUsage | null = null;
   private mainCacheRunId: number | null = null;
-  private isVisible: boolean = false;
+  // Opening belongs to the SSH tab. Only the foreground tab mounts its drawer in document.body.
+  private opened = false;
+  private presentation: AgentPresentation = 'active';
+  private savedScrollTop = 0;
   private disposed = false;
   private beforeShowHandler: (() => void) | null = null;
   private isAgentRunning: boolean = false;
@@ -171,8 +176,11 @@ export class AgentPanel {
   private pendingConfirmation: {
     confirmationId: string;
     command: string;
+    reason: string;
     element: HTMLElement;
     previousFocus: HTMLElement | null;
+    auto: boolean;
+    deadline: number;
   } | null = null;
 
   // Unified Server Memory state (Work Logs & Knowledge)
@@ -235,6 +243,12 @@ export class AgentPanel {
       /* ignore */
     }
     this.updateModeUI();
+    // Switching to manual during the grace period must also disarm the current approval.
+    const pending = this.pendingConfirmation;
+    if (mode === 'interactive' && pending?.auto) {
+      this.resolvePendingConfirmation(false, false, pending.confirmationId, false);
+      this.showConfirmDialog(pending.command, pending.reason, pending.confirmationId);
+    }
   }
 
   private updateModeUI(): void {
@@ -323,7 +337,7 @@ export class AgentPanel {
       wasInterrupted,
       interruptedSteps: snapshot.steps,
       partialResponse: snapshot.partial,
-      wasVisible: this.isVisible,
+      wasVisible: this.opened,
       unsentInput: this.inputEl?.value ?? '',
       pendingTerminalSelection: this.pendingTerminalSelection ? { ...this.pendingTerminalSelection } : null,
     };
@@ -588,6 +602,7 @@ export class AgentPanel {
     `;
     translateDocument(this.panelEl);
     this.localeCleanup = onLocaleChange(() => {
+      if (this.panelEl && !this.panelEl.isConnected) translateDocument(this.panelEl);
       this.updateInputState();
       this.renderMainCacheUsage();
       this.renderTerminalSelectionContext();
@@ -600,7 +615,7 @@ export class AgentPanel {
       }
     });
 
-    this.parentEl.appendChild(this.panelEl);
+    if (this.presentation === 'active') this.parentEl.appendChild(this.panelEl);
     attachDrawerSwipeToClose(this.panelEl, {
       headerSelector: '.agent-panel-header',
       onClose: () => this.hide(),
@@ -754,19 +769,67 @@ export class AgentPanel {
   }
 
   get isOpen(): boolean {
-    return this.isVisible;
+    return this.opened;
+  }
+
+  private get isVisible(): boolean {
+    return this.opened && this.presentation === 'active';
+  }
+
+  /** A tab switch is not a dismissal. Keep the same messages, inputs and confirmation owner. */
+  setPresentation(next: AgentPresentation): void {
+    if (this.disposed || this.presentation === next) return;
+    const previous = this.presentation;
+    this.presentation = next;
+    // Leaving the terminal for the server picker pauses Auto; switching SSH tabs never does.
+    if (next === 'suspended') this.clearAutoConfirmTimers();
+    else if (previous === 'suspended') this.startAutoConfirm();
+
+    const panel = this.panelEl;
+    if (!panel) return;
+    if (previous === 'active') {
+      this.setCacheDetailsOpen(false);
+      if (this.opened && this.messagesEl) this.savedScrollTop = this.messagesEl.scrollTop;
+      if (this.pendingConfirmation) this.pendingConfirmation.previousFocus = null;
+      panel.remove();
+      document.body.classList.remove('agent-panel-open');
+    }
+    if (next !== 'active') return;
+
+    // Only one set of drawer IDs, focus targets and ARIA references may be live at a time.
+    panel.style.display = this.opened ? 'flex' : 'none';
+    panel.classList.toggle('agent-panel--resume', this.opened);
+    this.messagesEl?.querySelectorAll('.agent-message--enter').forEach((message) => {
+      message.classList.remove('agent-message--enter');
+    });
+    this.parentEl.appendChild(panel);
+    document.body.classList.toggle('agent-panel-open', this.opened);
+    if (!this.opened) return;
+    if (this.messagesEl && !this.followMessages) this.messagesEl.scrollTop = this.savedScrollTop;
+    this.scrollToBottom();
+    if (this.pendingConfirmation) {
+      this.focusConfirmation();
+      this.updateAutoCountdown(true);
+    } else {
+      this.showRecoveredConfirmation();
+    }
   }
 
   toggle(): void {
-    this.isVisible ? this.hide() : this.show();
+    this.opened ? this.hide() : this.show();
   }
 
   show(): void {
     if (!this.isLoggedIn) return;
-    this.beforeShowHandler?.();
+    if (this.presentation === 'active') this.beforeShowHandler?.();
     this.render();
     if (!this.panelEl) return;
-    this.isVisible = true;
+    this.opened = true;
+    if (!this.isVisible) {
+      this.panelEl.style.transform = 'translateX(0)';
+      return;
+    }
+    this.panelEl.classList.remove('agent-panel--resume');
     this.panelEl.style.display = 'flex';
     this.showRecoveredConfirmation();
     // 强制触发 reflow 确保 CSS 平滑滑入过渡生效
@@ -781,7 +844,8 @@ export class AgentPanel {
 
   hide(): void {
     this.rejectPendingConfirmation(false);
-    this.isVisible = false;
+    this.opened = false;
+    if (this.presentation !== 'active') return;
     if (this.panelEl) {
       this.panelEl.style.transform = 'translateX(100%)';
       const handleTransitionEnd = () => {
@@ -1554,7 +1618,7 @@ export class AgentPanel {
     if (!this.streamingEl) {
       this.collapseThinkingProcess();
       const el = document.createElement('div');
-      el.className = 'agent-message agent-response';
+      el.className = 'agent-message agent-message--enter agent-response';
 
       const themeColor = 'var(--agent-agent-color)';
       const roleIcon = `<span class="text-[15px]" style="color:${themeColor};">${assistantIconMarkup('agent')}</span>`;
@@ -1627,7 +1691,8 @@ export class AgentPanel {
     }
     const terminalSectionHidden =
       document.getElementById('terminal-section')?.classList.contains('hidden') ?? false;
-    if (!this.isVisible || this.parentEl.style.display === 'none' || terminalSectionHidden) {
+    if (!this.opened || this.parentEl.style.display === 'none' ||
+      (terminalSectionHidden && this.presentation !== 'suspended')) {
       this.wsSend?.(JSON.stringify({ type: 'agent_confirm', approved: false, command, confirmationId }));
       return;
     }
@@ -1635,7 +1700,7 @@ export class AgentPanel {
     this.isWaitingConfirmation = true;
     this.updateInputState();
 
-    const isAuto = !recovered && this.agentMode === 'auto';
+    const isAuto = !recovered && this.connection === 'online' && this.agentMode === 'auto';
     const el = document.createElement('div');
     el.className = 'agent-confirm p-3 rounded border border-[var(--error)] bg-[var(--error-bg)]';
     el.setAttribute('role', 'alertdialog');
@@ -1651,7 +1716,7 @@ export class AgentPanel {
       ? `<div class="agent-confirm-progress-track"><div class="agent-confirm-progress-bar"></div></div>`
       : '';
     const confirmBtnLabel = isAuto
-      ? t('agent.confirmAutoCountdown', { seconds: 3 })
+      ? t('agent.confirmAutoCountdown', { seconds: AUTO_CONFIRM_MS / 1000 })
       : t('agent.confirm');
 
     el.innerHTML = `
@@ -1676,21 +1741,24 @@ export class AgentPanel {
     this.pendingConfirmation = {
       confirmationId,
       command,
+      reason,
       element: el,
-      previousFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+      previousFocus: this.isVisible && document.activeElement instanceof HTMLElement ? document.activeElement : null,
+      auto: isAuto,
+      deadline: 0,
     };
 
-    rejectButton.addEventListener('click', () => {
-      this.resolvePendingConfirmation(false, true, confirmationId);
-    });
-    confirmButton.addEventListener('click', () => {
-      this.resolvePendingConfirmation(true, true, confirmationId);
-    });
+    const decide = (approved: boolean) => {
+      if (!this.isVisible || this.pendingConfirmation?.element !== el) return;
+      this.resolvePendingConfirmation(approved, true, confirmationId);
+    };
+    rejectButton.addEventListener('click', () => decide(false));
+    confirmButton.addEventListener('click', () => decide(true));
     el.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        this.resolvePendingConfirmation(false, true, confirmationId);
+        decide(false);
         return;
       }
       if (event.key !== 'Tab') return;
@@ -1708,35 +1776,43 @@ export class AgentPanel {
 
     this.messagesEl?.appendChild(el);
     this.scrollToBottom();
-    requestAnimationFrame(() => rejectButton.focus());
+    this.focusConfirmation();
+    this.startAutoConfirm();
+  }
 
-    if (isAuto) {
-      let remaining = 3;
-      const progressBar = el.querySelector<HTMLElement>('.agent-confirm-progress-bar');
-      if (progressBar) {
-        requestAnimationFrame(() => {
-          progressBar.style.width = '0%';
-        });
+  private focusConfirmation(): void {
+    const pending = this.pendingConfirmation;
+    if (!pending || !this.isVisible) return;
+    requestAnimationFrame(() => {
+      if (this.isVisible && pending === this.pendingConfirmation) {
+        pending.element.querySelector<HTMLButtonElement>('.agent-confirm-no')?.focus();
       }
+    });
+  }
 
-      this.autoConfirmInterval = window.setInterval(() => {
-        if (this.pendingConfirmation?.confirmationId !== confirmationId) return;
-        remaining -= 1;
-        if (remaining > 0 && confirmButton.isConnected) {
-          confirmButton.textContent = t('agent.confirmAutoCountdown', { seconds: remaining });
-        } else {
-          if (this.autoConfirmInterval !== null) {
-            window.clearInterval(this.autoConfirmInterval);
-            this.autoConfirmInterval = null;
-          }
-        }
-      }, 1000);
+  private startAutoConfirm(): void {
+    const pending = this.pendingConfirmation;
+    if (!pending?.auto || this.connection !== 'online' || this.presentation === 'suspended') return;
+    pending.deadline = performance.now() + AUTO_CONFIRM_MS;
+    const timer = window.setTimeout(() => {
+      // Also check the timer: a paused and restarted prompt still has the same ID.
+      if (this.pendingConfirmation !== pending || this.autoConfirmTimer !== timer) return;
+      this.resolvePendingConfirmation(true, true, pending.confirmationId);
+    }, AUTO_CONFIRM_MS);
+    this.autoConfirmTimer = timer;
+    this.autoConfirmInterval = window.setInterval(() => this.updateAutoCountdown(), 1000);
+    this.updateAutoCountdown(true);
+  }
 
-      this.autoConfirmTimer = window.setTimeout(() => {
-        if (this.pendingConfirmation?.confirmationId !== confirmationId) return;
-        this.clearAutoConfirmTimers();
-        this.resolvePendingConfirmation(true, true, confirmationId);
-      }, 3000);
+  private updateAutoCountdown(resetProgress = false): void {
+    const pending = this.pendingConfirmation;
+    if (!this.isVisible || !pending?.auto || this.autoConfirmTimer === null) return;
+    const remaining = Math.max(0, pending.deadline - performance.now());
+    const button = pending.element.querySelector<HTMLButtonElement>('.agent-confirm-yes')!;
+    button.textContent = t('agent.confirmAutoCountdown', { seconds: Math.ceil(remaining / 1000) });
+    if (resetProgress) {
+      const bar = pending.element.querySelector<HTMLElement>('.agent-confirm-progress-bar')!;
+      bar.style.animationDelay = `${remaining - AUTO_CONFIRM_MS}ms`;
     }
   }
 
@@ -1754,12 +1830,14 @@ export class AgentPanel {
         approved, command: pending.command,
       })
     );
+    const hadFocus = pending.element.contains(document.activeElement);
     pending.element.remove();
     this.isWaitingConfirmation = false;
     this.updateInputState();
 
-    if (restoreFocus) {
+    if (restoreFocus && hadFocus && this.isVisible) {
       requestAnimationFrame(() => {
+        if (!this.isVisible || this.pendingConfirmation || document.activeElement !== document.body) return;
         const target = pending.previousFocus?.isConnected ? pending.previousFocus : this.inputEl;
         target?.focus();
       });
@@ -1806,7 +1884,7 @@ export class AgentPanel {
     options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean } = {}
   ): void {
     const el = document.createElement('div');
-    el.className = `agent-message agent-${role}`;
+    el.className = `agent-message agent-message--enter agent-${role}`;
 
     const isUser = role === 'user';
     const isAgent = role === 'response';
@@ -2293,10 +2371,10 @@ export class AgentPanel {
 
   private scrollToBottom(force = false): void {
     if (force) this.followMessages = true;
-    if (!this.messagesEl || !this.followMessages || this.scrollFrame !== null) return;
+    if (!this.isVisible || !this.messagesEl || !this.followMessages || this.scrollFrame !== null) return;
     this.scrollFrame = requestAnimationFrame(() => {
       this.scrollFrame = null;
-      if (this.messagesEl && this.followMessages) {
+      if (this.isVisible && this.messagesEl && this.followMessages) {
         this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
         const after = this.messagesEl.scrollTop;
         this.autoScrollTop = after > 0 ? after : null;
@@ -2550,8 +2628,8 @@ export class AgentPanel {
     this.memorySelectedCountEl = null;
     this.memoryBatchCancelBtn = null;
     this.memoryBatchDeleteBtn = null;
-    this.isVisible = false;
-    document.body.classList.remove('agent-panel-open');
+    if (this.isVisible) document.body.classList.remove('agent-panel-open');
+    this.opened = false;
   }
 
   // ==================== Server Unified Memory Management ====================

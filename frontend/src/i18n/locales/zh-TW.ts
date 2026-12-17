@@ -733,7 +733,7 @@ export const zhTW = {
   'agent.modeInteractiveTooltip': '互動模式：高危操作需人工確認批准',
   'agent.modeAuto': 'Auto 模式',
   'agent.modeAutoShort': 'Auto',
-  'agent.modeAutoTooltip': 'Auto 模式：需確認的操作將在 3 秒後自動批准',
+  'agent.modeAutoTooltip': 'Auto 模式：3 秒後自動批准，切換至其他 SSH 分頁後仍會生效',
   'agent.newChat': '新增會話',
   'agent.newChatConfirm': '確定要開啟新增會話嗎？（將清除目前對話上下文）',
   'agent.stopAndResend': '停止並重發',

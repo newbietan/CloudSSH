@@ -780,7 +780,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'agent.modeInteractiveTooltip': 'Interactive mode: Dangerous operations require manual approval',
   'agent.modeAuto': 'Auto Mode',
   'agent.modeAutoShort': 'Auto',
-  'agent.modeAutoTooltip': 'Auto mode: Operations requiring confirmation will be auto-approved in 3s',
+  'agent.modeAutoTooltip': 'Auto mode: Approve after 3 seconds, even when you switch to another SSH tab',
   'agent.newChat': 'New chat',
   'agent.newChatConfirm': 'Start a new chat? (Current conversation context will be cleared)',
   'agent.stopAndResend': 'Stop & Resend',

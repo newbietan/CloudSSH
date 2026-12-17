@@ -34,6 +34,7 @@ export interface TabInfo {
 export class TabManager {
   private tabs: Map<string, TabInfo> = new Map();
   private activeTabId: string | null = null;
+  private terminalViewActive = true;
   private tabBarEl: HTMLElement;
   private terminalAreaEl: HTMLElement;
   private tabCounter = 0;
@@ -184,6 +185,7 @@ export class TabManager {
           tab.agentPanel = new AgentPanel(
             document.body, true, tab.hostInfo?.serverId, this.githubId, carryover
           );
+          this.syncAgentPresentation(tab);
           tab.agentPanel.render();
           tab.agentPanel.setWebSocketSend((data: string) =>
             tab.terminal.sendWebSocketMessage(data)
@@ -209,12 +211,7 @@ export class TabManager {
           // AgentPanel 展开/收起时触发终端重新适配尺寸
           tab.agentPanel.setLayoutChangeHandler(() => tab.terminal.fit());
           this.updateSelectionAction(tab);
-          const terminalVisible = !(
-            document.getElementById('terminal-section')?.classList.contains('hidden') ?? true
-          );
-          if (carryover?.wasVisible && this.activeTabId === tab.id && terminalVisible) {
-            tab.agentPanel.show();
-          }
+          if (carryover?.wasVisible) tab.agentPanel.show();
         }
         if (resumed) tab.agentPanel?.resumeConnection();
       }
@@ -287,29 +284,39 @@ export class TabManager {
 
   // ==================== 切换标签 ====================
 
+  private syncAgentPresentation(tab: TabInfo): void {
+    const mode = this.activeTabId === tab.id ? 'active' : 'background';
+    tab.agentPanel?.setPresentation(this.terminalViewActive ? mode : 'suspended');
+  }
+
+  /** The server picker covers all terminals, but does not close their SSH sessions or AI drawers. */
+  setTerminalViewActive(active: boolean): void {
+    if (this.terminalViewActive === active) return;
+    this.terminalViewActive = active;
+    for (const tab of this.tabs.values()) {
+      if (!active) tab.sftpPanel?.hide();
+      this.syncAgentPresentation(tab);
+    }
+  }
+
   switchTab(tabId: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     if (this.activeTabId === tabId) return;
 
-    // 隐藏当前活跃标签的 SFTP 面板与 Agent 面板
-    if (this.activeTabId && this.activeTabId !== tabId) {
-      const prevTab = this.tabs.get(this.activeTabId);
-      if (prevTab) {
-        prevTab.terminal.cancelPendingPaste();
-        prevTab.terminal.setRemoteCopyVisible(false);
-        prevTab.terminal.setMobileSelectionMode(false);
-        prevTab.agentPanel?.rejectPendingConfirmation(false);
-        prevTab.agentPanel?.hide();
-        prevTab.containerEl.style.display = 'none';
-        prevTab.sftpPanel?.hide();
-      }
+    const prevTab = this.getActiveTab();
+    if (prevTab) {
+      prevTab.terminal.cancelPendingPaste();
+      prevTab.terminal.setRemoteCopyVisible(false);
+      prevTab.terminal.setMobileSelectionMode(false);
+      prevTab.containerEl.style.display = 'none';
+      prevTab.sftpPanel?.hide();
     }
 
-    // 显示目标标签
-    tab.containerEl.style.display = 'flex';
     this.activeTabId = tabId;
-    document.body.classList.toggle('agent-panel-open', tab.agentPanel?.isOpen ?? false);
+    if (prevTab) this.syncAgentPresentation(prevTab);
+    tab.containerEl.style.display = 'flex';
+    this.syncAgentPresentation(tab);
     document.dispatchEvent(new Event('cloudssh:active-terminal-change'));
 
     // Hidden tabs can retain their buffers with the built-in renderer.
@@ -425,7 +432,6 @@ export class TabManager {
   /** 收起所有标签页的侧边抽屉（SFTP 面板与 AI Agent 面板） */
   closeAllDrawers(): void {
     for (const tab of this.tabs.values()) {
-      tab.agentPanel?.rejectPendingConfirmation(false);
       tab.agentPanel?.hide();
       tab.sftpPanel?.hide();
     }
