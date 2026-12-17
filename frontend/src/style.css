@@ -1154,8 +1154,18 @@ select optgroup {
   font-size: 10px;
 }
 
-/* 消息入场：一次性弹簧上浮，恢复会话草稿批量渲染同样适用 */
-.agent-message {
+/* 切换会话只淡入内容，面板外壳与工具栏保持原位。 */
+.agent-panel--resume #agent-messages {
+  animation: agent-tab-resume var(--motion-fast) ease-out;
+}
+
+@keyframes agent-tab-resume {
+  from { opacity: 0.55; }
+  to { opacity: 1; }
+}
+
+/* 消息入场：切回标签时不重放历史消息动画。 */
+.agent-message--enter {
   animation: agent-msg-in var(--motion-normal) var(--spring-ease-gentle) backwards;
 }
 
@@ -1171,7 +1181,8 @@ select optgroup {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .agent-message {
+  .agent-panel--resume #agent-messages,
+  .agent-message--enter {
     animation: none;
   }
 }
@@ -3881,6 +3892,11 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   transition-timing-function: var(--spring-ease);
 }
 
+/* SSH 助手还需让出 h-9 标签栏：多连接时可直接切换，单连接时可点击「+」。 */
+body:has(#tab-bar > .tab-item) #agent-panel {
+  --drawer-top: calc(4rem + 2.25rem);
+}
+
 /* 自定义命令抽屉的遮罩同样让出顶栏，否则它会吃掉顶栏切换器的点击。 */
 #snippet-panel-backdrop {
   top: var(--drawer-top);
@@ -4001,7 +4017,12 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   background: var(--warning);
   border-radius: 9999px;
   width: 100%;
-  transition: width 3s linear;
+  transform-origin: left;
+  animation: agent-confirm-countdown 3s linear forwards;
+}
+
+@keyframes agent-confirm-countdown {
+  to { transform: scaleX(0); }
 }
 
 /* ========== Agent Markdown Content (themed) ==========
@@ -5225,8 +5246,8 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   }
 
   #tab-bar {
-    height: 38px;
-    min-height: 38px;
+    height: 44px;
+    min-height: 44px;
     padding-left: max(4px, env(safe-area-inset-left));
     padding-right: max(4px, env(safe-area-inset-right));
   }
@@ -5384,15 +5405,20 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     font-size: 19px;
   }
 
+  body:has(#tab-bar > .tab-item) #agent-panel {
+    --drawer-top: calc(48px + 44px);
+  }
+
   #agent-panel {
+    --drawer-top: 48px;
     position: fixed;
-    top: 48px;
+    top: calc(var(--visual-viewport-offset-top) + var(--drawer-top));
     right: 0;
     bottom: 0;
     left: 0;
     z-index: 80;
     width: 100% !important;
-    height: calc(var(--visual-viewport-height) - 48px);
+    height: calc(var(--visual-viewport-height) - var(--drawer-top));
     max-width: none !important;
     min-width: 0;
     border-left: 0;
@@ -5550,7 +5576,6 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   [data-sftp-transfer-cancel-btn] { min-width: 44px; min-height: 44px; }
   .tab-close,
   .tab-new-btn { min-width: 44px; }
-  #tab-bar { min-height: 44px; height: 44px; }
   .tab-item,
   .tab-close,
   .tab-new-btn { min-height: 44px; }

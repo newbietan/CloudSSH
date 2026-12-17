@@ -31,7 +31,7 @@ export default defineConfig({
     {
       name: 'webkit-mobile',
       testMatch: [
-        /(?:agent-responses|api-isolation|auth-challenge|connection-recovery|ios-ime|app-bootstrap|pwa|mcp(?:-access)?|rdp-devices|sftp-folder-upload)\.spec\.ts/,
+        /(?:agent-responses|agent-tabs|api-isolation|auth-challenge|connection-recovery|ios-ime|app-bootstrap|pwa|mcp(?:-access)?|rdp-devices|sftp-folder-upload)\.spec\.ts/,
         /mobile-(?:selection|sftp|terminal-actions|terminal|user-space)\.spec\.ts/,
         /terminal-(?:touch-scroll|focus-report|remote-copy)\.spec\.ts/,
       ],

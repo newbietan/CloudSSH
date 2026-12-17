@@ -180,8 +180,9 @@ function activateTerminalView(): void {
 
 function showTerminalSection(): void {
   if (!tabManager || !tabManager.hasAnyTab()) return;
-  tabManager.getActiveTab()?.agentPanel?.rejectPendingConfirmation(false);
   activateTerminalView();
+  tabManager.setTerminalViewActive(true);
+  syncDrawerSegmentedControl();
   const terminal = tabManager.getActiveTab()?.terminal;
   terminal?.setRemoteCopyVisible(true);
   terminal?.fit();
@@ -277,11 +278,17 @@ function initTerminalTab(): void {
 
 // ==================== 页面切换 ====================
 
-function deactivateTerminalView(): void {
+function deactivateTerminalView(reason: 'leave' | 'server-picker' = 'leave'): void {
   const terminal = tabManager?.getActiveTab()?.terminal;
   terminal?.cancelPendingPaste();
   terminal?.setRemoteCopyVisible(false);
-  closeAllDrawers();
+  if (reason === 'server-picker') {
+    tabManager?.setTerminalViewActive(false);
+    snippetManager.close();
+    terminalDrawerControl?.setActive(null);
+  } else {
+    closeAllDrawers();
+  }
   mobileTerminalController.leaveTerminal();
   document.getElementById('terminal-section')!.classList.add('hidden');
   document.getElementById('terminal-section')!.classList.remove('flex');
@@ -401,12 +408,8 @@ function showConnectionPage(): void {
 }
 
 function showConnectionPageConfirmed(): void {
-  closeAllDrawers();
-
-  // 如果还有活跃标签，不需要隐藏终端区域；只需要覆盖显示连接页面
-  // 但为了简单起见，我们先切回对应的入口页面
   if (isLoggedIn) {
-    deactivateTerminalView();
+    deactivateTerminalView('server-picker');
     document.getElementById('user-space-section')!.classList.remove('hidden');
     document.getElementById('user-space-section')!.classList.add('flex');
     requestAnimationFrame(() => {
@@ -459,11 +462,11 @@ function showTerminalWithNewTab(
   displayLabel: string,
   hostInfo?: SSHHostInfo
 ): { tab: ReturnType<TabManager['createTab']>; terminal: SSHTerminal } {
-  closeAllDrawers();
   activateTerminalView();
 
   const tm = getTabManager();
   const tab = tm.createTab(displayLabel, hostInfo);
+  tm.setTerminalViewActive(true);
   document.getElementById('mobile-shortcuts-terminal-btn')?.classList.toggle('hidden', !isLoggedIn || sharedSessionMode);
 
   return { tab, terminal: tab.terminal };

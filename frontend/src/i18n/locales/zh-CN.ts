@@ -732,7 +732,7 @@ export const zhCN = {
   'agent.modeInteractiveTooltip': '交互模式：高危操作需人工确认批准',
   'agent.modeAuto': 'Auto 模式',
   'agent.modeAutoShort': 'Auto',
-  'agent.modeAutoTooltip': 'Auto 模式：需确认的操作将在 3 秒后自动批准',
+  'agent.modeAutoTooltip': 'Auto 模式：3 秒后自动批准，切换到其他 SSH 标签页后仍会生效',
   'agent.newChat': '新建会话',
   'agent.newChatConfirm': '确定要开启新建会话吗？（将清空当前对话上下文）',
   'agent.stopAndResend': '停止并重发',
