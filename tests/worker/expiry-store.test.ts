@@ -78,6 +78,10 @@ function createFixture() {
 }
 
 describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
+  // Saving an RDP profile reads its expiry back and rolls overdue auto-renewals forward.
+  // Use the same creation time as the reminder scenario, not the test runner's wall clock.
+  const beforeNine = Date.parse('2026-12-15T00:30:00Z');
+
   it('rolls overdue auto-renew servers forward on read and persists new cycle', () => {
     const { database, expiryStore, insertSshServer } = createFixture();
     try {
@@ -104,6 +108,7 @@ describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
 
   it('updates Windows RDP expiry-only changes without bumping revision or terminating active leases', async () => {
     const { database, rdpStore } = createFixture();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(beforeNine);
     const origin = 'https://rdp.cloudssh.example';
     const bind = '2'.repeat(64);
     const req = (path: string, method: string, body?: unknown) =>
@@ -168,12 +173,14 @@ describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
       expect((await req(`profiles/${created.id}`, 'DELETE')).status).toBe(200);
       expect(database.prepare('SELECT COUNT(*) AS c FROM server_expiry').get()).toEqual({ c: 0 });
     } finally {
+      clock.mockRestore();
       database.close();
     }
   });
 
   it('groups Linux and Windows reminders into one Telegram message, hides sensitive hosts, and deduplicates', async () => {
     const { database, expiryStore, rdpStore, insertSshServer } = createFixture();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(beforeNine);
     try {
       const sshId = insertSshServer('Prod-API', '203.0.113.99');
       expiryStore.upsert(1, 'ssh', String(sshId), {
@@ -213,7 +220,6 @@ describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
       }
 
       // Before 09:00 Asia/Shanghai on Dec 15 (00:30 UTC): nextAlarmAt targets 01:00 UTC.
-      const beforeNine = Date.parse('2026-12-15T00:30:00Z');
       expect(expiryStore.nextAlarmAt(beforeNine)).toBe(Date.parse('2026-12-15T01:00:00Z'));
 
       const sentPayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -248,6 +254,7 @@ describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
       // Next scheduled alarm advances automatically to next month's auto-renew reminder (Jan 15 09:00 Asia/Shanghai).
       expect(expiryStore.nextAlarmAt(atNine + 60_000)).toBe(Date.parse('2027-01-15T01:00:00Z'));
     } finally {
+      clock.mockRestore();
       database.close();
     }
   });
