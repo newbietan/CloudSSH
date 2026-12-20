@@ -1,5 +1,5 @@
-// CloudSSH Local runs as the current desktop user. Installation and browser
-// pairing are explicit, separate from serving; visiting a web page cannot install it.
+// CloudSSH Local runs as the current desktop user. Installing the login item
+// requires explicit user action; no site or browser is registered.
 package main
 
 import (
@@ -119,27 +119,7 @@ func stopServer(dir string) error {
 	return errors.New("cannot stop CloudSSH Local; close the previous process and retry")
 }
 
-func pair(dir string) error {
-	if !running(dir) {
-		return errors.New("local service not running; run install first")
-	}
-	code := secret()
-	if err := save(dir, "pair", digest(code)); err != nil {
-		return err
-	}
-	if site, err := os.ReadFile(filepath.Join(dir, "site")); err == nil && validSite(string(site)) {
-		fmt.Printf("Authorized CloudSSH site: %s. Select Local Devices there, or open %s/ for standalone use.\n", site, origin)
-	} else {
-		fmt.Printf("Open %s/ in your browser.\n", origin)
-	}
-	fmt.Printf("One-time pairing code (5 minutes, replaces the previous browser):\n%s\nKeep this private. To remove: %s uninstall\n", code, program)
-	return nil
-}
-
-func run(cmd, site string) error {
-	if site != "" && (cmd != "install" || !validSite(site)) {
-		return errors.New("expected a single HTTPS site origin without a path")
-	}
+func run(cmd string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -168,8 +148,11 @@ func run(cmd, site string) error {
 		if err := copyProgram(dir); err != nil {
 			return err
 		}
-		if err := save(dir, "site", []byte(site)); err != nil {
-			return err
+		// An upgrade must not revive obsolete pairing codes or a former site binding.
+		for _, name := range []string{"site", "pair", "browser"} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
 		if err := enable(dir); err != nil {
 			_ = disable(dir)
@@ -177,15 +160,13 @@ func run(cmd, site string) error {
 		}
 		for i := 0; i < 80; i++ {
 			if running(dir) {
-				fmt.Println("Installed for this user; starts at login.")
-				return pair(dir)
+				fmt.Println("CloudSSH Local is running. Starts at login for this user.")
+				return nil
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
 		_ = disable(dir)
 		return fmt.Errorf("startup failed; check your login service and port %s", address)
-	case "pair":
-		return pair(dir)
 	case "status":
 		if !running(dir) {
 			return errors.New("CloudSSH Local not running")
@@ -218,14 +199,11 @@ func run(cmd, site string) error {
 }
 
 func main() {
-	site := ""
-	if len(os.Args) == 3 && os.Args[1] == "install" {
-		site = os.Args[2]
-	} else if len(os.Args) != 2 || !strings.Contains(" install pair status uninstall serve start ", " "+os.Args[1]+" ") {
-		fmt.Println("CloudSSH Local | install [https://site] (enable at login) | status | pair (replace browser) | uninstall")
+	if len(os.Args) != 2 {
+		fmt.Println("CloudSSH Local | install | status | uninstall")
 		return
 	}
-	if err := run(os.Args[1], site); err != nil {
+	if err := run(os.Args[1]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

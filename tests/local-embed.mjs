@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 
-// Simulate an isolated deployment using the real production build. The companion,
-// device proof and SSH connection are real, with no extra network permissions in production.
-const site = 'https://cloudssh.test';
+// Two unrelated deployments load the same production build. Keep the browser
+// context and companion alive across navigations; only the cloud APIs are mocked.
+const sites = ['https://cloudssh.test', 'https://second.test:8443'];
 export async function installCloudPage(page) {
-  await page.context().grantPermissions(['local-network-access'], { origin: site });
+  for (const origin of sites) {
+    await page.context().grantPermissions(['local-network-access'], { origin });
+  }
   await page.route(/^https:/, route => {
     const { origin, pathname } = new URL(route.request().url());
-    if (origin !== site) return route.abort();
+    if (!sites.includes(origin)) return route.abort();
     if (route.request().method() !== 'GET') throw new Error('Unexpected cloud write');
     if (pathname === '/') return route.fulfill({
       path: resolve('frontend/dist/index.html'),
@@ -29,14 +31,25 @@ export async function installCloudPage(page) {
   });
 }
 
-export async function openEmbedded(page) {
-  await page.goto(site + '/');
+export async function openEmbedded(page, index = 0) {
+  await page.goto(sites[index] + '/');
   await page.click('#add-server-btn');
   await page.click('#modal-transport-tab-local');
   await page.waitForSelector('.local-device-frame:visible');
   assert.equal(await page.locator('.local-install').count(), 0);
   assert.equal(await page.locator('#server-host').isDisabled(), true);
+  const frame = page.locator('.local-device-frame');
+  assert.equal(await frame.evaluate(node => node.contentDocument), null);
+  await frame.evaluate(node => {
+    node.contentWindow.postMessage({
+      type: 'cloudssh-local-display', host: '192.168.1.77', username: 'parent', connect: true,
+    }, 'http://127.0.0.1:37629');
+  });
   const device = page.frame({ url: 'http://127.0.0.1:37629/' });
   assert.ok(device);
+  await device.waitForSelector('#host');
+  assert.equal(await device.inputValue('#host'), '');
+  assert.equal(await device.inputValue('#username'), '');
+  assert.equal(await device.locator('dialog[open]').count(), 0);
   return device;
 }

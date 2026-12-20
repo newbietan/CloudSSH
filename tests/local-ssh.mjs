@@ -2,7 +2,6 @@
 // No login item is installed. Both listeners and the generated OpenSSH account keys are temporary.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
@@ -12,7 +11,6 @@ import { chromium, webkit } from '@playwright/test';
 import { installCloudPage, openEmbedded } from './local-embed.mjs';
 
 const temp = mkdtempSync(join(tmpdir(), 'cloudssh-local-'));
-const code = randomBytes(32).toString('base64url');
 const url = 'http://127.0.0.1:37629';
 const username = userInfo().username;
 const go = resolve('tools/cloudssh-local');
@@ -46,7 +44,7 @@ try {
   if (process.argv.includes('--webkit')) cases.push([webkit, false]);
   for (const [engine, embedded] of cases) {
     fixture = spawn(join(temp, 'fixture'), ['-test.v', '-test.run=^TestBrowserFixture$'], {
-      env: { ...process.env, CLOUDSSH_LOCAL_TEST_PAIR: code, CLOUDSSH_LOCAL_TEST_PORT: String(port) },
+      env: { ...process.env, CLOUDSSH_LOCAL_TEST_PORT: String(port) },
     });
     await new Promise((ready, reject) => {
       const timer = setTimeout(() => reject(Error('Fixture timed out')), 5000);
@@ -61,16 +59,18 @@ try {
     const errors = [];
     page.on('pageerror', err => errors.push(err.message));
     const endpoints = new Set();
+    let approvals = 0;
     page.on('request', req => {
+      if (req.url() === url + '/authorize' && req.method() === 'POST') approvals++;
       if (!embedded || req.url().startsWith('http:')) endpoints.add(req.url().split('?')[0]);
     });
     page.on('websocket', ws => endpoints.add(ws.url()));
     try {
       if (embedded) page = await openEmbedded(root);
       else await page.goto(url);
-      await page.fill('.app-dialog__input', code);
-      await page.click('.app-dialog__button--confirm');
       await page.waitForSelector('#host');
+      assert.equal(await page.locator('dialog[open]').count(), 0);
+      assert.equal([...endpoints].some(path => /\/(pair|check|authorize)$/.test(path)), false);
       if (embedded) page = await openEmbedded(root);
       else await page.reload();
       await page.fill('#host', '127.0.0.1');
@@ -89,7 +89,8 @@ try {
       assert.ok((await page.locator('dialog[open]').innerText()).includes(fingerprint));
       await page.click('.app-dialog__button--cancel');
       await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
-      if (embedded) page = await openEmbedded(root);
+      assert.equal(approvals, 1);
+      if (embedded) page = await openEmbedded(root, 1);
       else await page.reload();
       await page.fill('#host', '192.168.1.77');
       await page.fill('#username', username);
@@ -113,12 +114,14 @@ try {
       assert.match(readFileSync(join(temp, 'local-ssh-proof.txt'), 'utf8'), /write OK/);
       writeFileSync(join(temp, 'local-ssh-proof.txt'), 'CloudSSH local SFTP interop\n');
       assert.deepEqual(errors, []);
+      assert.equal(approvals, 2);
+      assert.equal([...endpoints].some(path => /\/(pair|check)$/.test(path)), false);
       for (const endpoint of endpoints) assert.ok(endpoint.startsWith(url + '/') && !endpoint.includes('/api/') || endpoint === 'ws://127.0.0.1:37629/ssh', 'Unexpected network endpoint');
       assert.equal(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections')?.includes('encryptedCred')), false);
-      console.log(`${engine.name()}${embedded ? ' embedded' : ''}: paired browser, reload, private-only routing, rejected then accepted host, shell, SFTP read/write OK`);
+      console.log(`${engine.name()}${embedded ? ' embedded (two sites)' : ''}: no manual setup, reload, private-only routing, rejected then accepted host, shell, SFTP read/write OK`);
     } catch (error) {
       console.error({ errors, endpoints: [...endpoints].map(endpoint => new URL(endpoint).pathname),
-        ui: await page.locator('.app-toast__message, [data-sftp-status-text], #status-text, #app-loading-error:visible').allTextContents() });
+        ui: await page.locator('.app-toast__message, [data-sftp-status-text], #status-text, #app-loading-error:visible').allTextContents().catch(() => ['frame detached']) });
       throw error;
     }
     await browser.close();

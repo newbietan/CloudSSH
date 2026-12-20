@@ -37,11 +37,11 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
     const download = setup.locator('.local-install a').first();
     await expect(download).toContainText('cloudssh-local-' + target);
     await expect(download).toHaveAttribute('href', /^https:\/\/github\.com\/newbietan\/CloudSSH\/actions\//);
-    await expect(setup.locator('code')).toContainText(target.startsWith('windows') ? 'cloudssh-local.exe install' : 'chmod +x');
+    await expect(setup.locator('code')).toHaveText(target.startsWith('windows') ?
+      '.\\cloudssh-local.exe install' : 'chmod +x ./cloudssh-local\n./cloudssh-local install');
   }
-  const open = setup.locator('.local-device-open');
-  await expect(open).toHaveAttribute('href', local);
-  await expect(open).toHaveAttribute('rel', 'noopener noreferrer');
+  await expect(setup.locator('a')).toHaveCount(1);
+  await expect(setup.locator('p, h3, .local-device-open')).toHaveCount(0);
   await page.click('#modal-transport-tab-direct');
   await expect(page.locator('#server-host')).toHaveValue('example.com');
   await expect(page.locator('#server-password')).toHaveValue('not-a-real-secret');
@@ -49,7 +49,7 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
   await expect(setup.locator('iframe')).toHaveCount(0);
 });
 
-test('an installed standalone service hides installation, without enabling a cloud save', async ({ page }) => {
+test('a legacy component offers the unbound upgrade, never an old pairing form', async ({ page }) => {
   await page.route(local, route => route.fulfill({ status: 204, headers: {
     'Access-Control-Allow-Origin': new URL(page.url()).origin,
     'Access-Control-Expose-Headers': 'X-CloudSSH-Local',
@@ -57,8 +57,9 @@ test('an installed standalone service hides installation, without enabling a clo
   } }));
   await openAddServer(page);
   await page.click('#modal-transport-tab-local');
-  await expect(page.locator('#server-local-content p')).toHaveCount(1);
-  await expect(page.locator('.local-install')).toHaveCount(0);
+  await expect(page.locator('#server-local-content [data-i18n="local.update"]')).toBeVisible();
+  await expect(page.locator('.local-install')).toBeVisible();
+  await expect(page.locator('#server-local-content p, .local-device-open')).toHaveCount(0);
   await expect(page.locator('#server-local-content iframe')).toHaveCount(0);
   await page.click('#modal-close-btn');
   await page.click('#add-server-btn');
@@ -78,6 +79,8 @@ test('anonymous deployments keep an opt-in setup without passing credentials or 
   await page.click('#local-anonymous-btn');
   const dialog = page.locator('dialog[open][aria-labelledby="local-title"]');
   await expect(dialog.locator('.local-install')).toBeVisible();
+  await expect(dialog.locator('a')).toHaveCount(1);
+  await expect(dialog.locator('.local-device-open, .local-install p')).toHaveCount(0);
   expect(requests).toEqual([local]);
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);

@@ -13,8 +13,7 @@ import (
 // Only compiled into the test executable. The production destination policy
 // still runs; no user-specified IP can ever be dialed from this fixture.
 func TestBrowserFixture(t *testing.T) {
-	code := os.Getenv("CLOUDSSH_LOCAL_TEST_PAIR")
-	if code == "" {
+	if os.Getenv("CLOUDSSH_LOCAL_TEST_PORT") == "" {
 		t.Skip("started by tests/local-ssh.mjs")
 	}
 	port, err := strconv.ParseUint(os.Getenv("CLOUDSSH_LOCAL_TEST_PORT"), 10, 16)
@@ -23,12 +22,7 @@ func TestBrowserFixture(t *testing.T) {
 	}
 	b := newBridge(t.TempDir(), func() {})
 	defer b.revoke()
-	if err := save(b.dir, "site", []byte("https://cloudssh.test")); err != nil {
-		t.Fatal(err)
-	}
-	if err := save(b.dir, "pair", digest(code)); err != nil {
-		t.Fatal(err)
-	}
+
 	b.dial = func(ctx context.Context, network, target string) (net.Conn, error) {
 		if network != "tcp" || target != "192.168.1.77:22" {
 			t.Errorf("unexpected target")

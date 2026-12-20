@@ -3,20 +3,25 @@ package main
 import (
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// Never reflect an arbitrary URL into a frame-ancestors directive. Only an
-// explicit install command may select an embedding site; web callers cannot.
+// Only a canonical HTTPS origin (or a secure-context loopback development
+// origin) may become a CSP source. No URL paths, credentials or wildcards.
 var siteName = regexp.MustCompile(`^[a-z0-9.-]+$`)
 
 func validSite(site string) bool {
+	if len(site) > 300 || site == origin {
+		return false
+	}
 	u, err := url.Parse(site)
-	if err != nil || len(site) > 300 || u.Scheme != "https" || site != "https://"+u.Host || !siteName.MatchString(u.Hostname()) {
+	if err != nil || site != u.Scheme+"://"+u.Host || !siteName.MatchString(u.Hostname()) {
+		return false
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1")) {
 		return false
 	}
 	if u.Host != u.Hostname() {
@@ -26,16 +31,9 @@ func validSite(site string) bool {
 	return true
 }
 
-func (b *bridge) embedSite() string {
-	data, err := os.ReadFile(filepath.Join(b.dir, "site"))
-	if err != nil || !validSite(string(data)) {
-		return ""
-	}
-	return string(data)
-}
-
-// A credentialless HEAD on the exact root discloses only component availability
-// and whether this caller can embed it. No keys, account, target or pairing state.
+// The credentialless HEAD is the only cross-origin API. Remember the requesting
+// origin briefly so a blind iframe cannot load an interactive document. A probe
+// never authorizes a socket or makes a site a trusted identity.
 func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 	site := r.Header.Get("Origin")
 	if len(r.Header.Values("Origin")) != 1 || !validSite(site) || r.URL.Path != "/" ||
@@ -53,12 +51,23 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 			h.Set("Access-Control-Allow-Private-Network", "true")
 		}
 	} else {
-		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local")
-		state := "standalone"
-		if b.embedSite() == site {
-			state = "embed-v1"
+		b.mu.Lock()
+		now := time.Now()
+		for name, until := range b.frames {
+			if !now.Before(until) {
+				delete(b.frames, name)
+			}
 		}
-		h.Set("X-CloudSSH-Local", state)
+		if _, present := b.frames[site]; !present && len(b.frames) >= 32 {
+			b.mu.Unlock()
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		b.frames[site] = now.Add(15 * time.Second)
+		b.mu.Unlock()
+		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session")
+		h.Set("X-CloudSSH-Local", "embed-v1")
+		h.Set("X-CloudSSH-Session", "single-use")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -67,11 +76,17 @@ func (b *bridge) frameHeaders(h http.Header, r *http.Request) {
 	if r.URL.Path != "/" || r.Header.Get("Sec-Fetch-Dest") != "iframe" {
 		return
 	}
-	site := b.embedSite()
-	if site == "" || r.Referer() != site+"/" {
+	site, ok := strings.CutSuffix(r.Referer(), "/")
+	if !ok || !validSite(site) {
 		return
 	}
-	// CSP checks the entire ancestor chain, not just the untrusted Referer.
+	b.mu.Lock()
+	until := b.frames[site]
+	b.mu.Unlock()
+	if !time.Now().Before(until) {
+		return
+	}
+	// Restrict the complete ancestor chain to this exact origin, never '*'.
 	h.Del("X-Frame-Options")
 	h.Set("Content-Security-Policy", strings.Replace(h.Get("Content-Security-Policy"), "frame-ancestors 'none'", "frame-ancestors "+site, 1))
 	h.Set("Cross-Origin-Resource-Policy", "cross-origin")

@@ -3,9 +3,46 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestFrameProbeBudget(t *testing.T) {
+	b := newBridge(t.TempDir(), func() { t.Fatal("unexpected stop") })
+	defer b.revoke()
+	probe := func(method, site string) int {
+		r := httptest.NewRequest(method, "/", nil)
+		r.Host = address
+		r.Header.Set("Origin", site)
+		if method == "OPTIONS" {
+			r.Header.Set("Access-Control-Request-Method", "HEAD")
+		}
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, r)
+		return w.Code
+	}
+	const next = "https://next.test"
+	if probe("OPTIONS", next) != 204 || len(b.frames) != 0 {
+		t.Fatal("preflight enabled a frame")
+	}
+	for i := 0; i < 32; i++ {
+		if probe("HEAD", "https://site"+strconv.Itoa(i)+".test") != 204 {
+			t.Fatal("probe rejected", i)
+		}
+	}
+	if probe("HEAD", next) != 429 || len(b.frames) != 32 {
+		t.Fatal("unbounded frame grants")
+	}
+	b.frames["https://site0.test"] = time.Now().Add(-time.Second)
+	if probe("HEAD", next) != 204 || len(b.frames) != 32 {
+		t.Fatal("could not reuse expired slot")
+	}
+	if len(b.pending) != 0 {
+		t.Fatal("a probe must not authorize any connection")
+	}
+}
 
 func TestFramePermission(t *testing.T) {
 	const site = "https://cloudssh.test:4433"
@@ -32,22 +69,23 @@ func TestFramePermission(t *testing.T) {
 		}
 		return w.Header()
 	}
-	if request("HEAD", "/", site, "empty").Get("X-CloudSSH-Local") != "standalone" {
-		t.Fatal("unexpected default permission")
+	if request("GET", "/", site, "iframe").Get("X-Frame-Options") != "DENY" {
+		t.Fatal("unsolicited frame")
 	}
-	if err := save(b.dir, "site", []byte(site)); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{site, "https://second.test", "http://localhost:8787"} {
+		h := request("HEAD", "/", name, "empty")
+		if h.Get("X-CloudSSH-Local") != "embed-v1" || h.Get("X-CloudSSH-Session") != "single-use" {
+			t.Fatal("unavailable", name)
+		}
+		if !strings.Contains(request("GET", "/", name, "iframe").Get("Content-Security-Policy"), "frame-ancestors "+name+";") {
+			t.Fatal("site not isolated", name)
+		}
 	}
-	if request("HEAD", "/", site, "empty").Get("X-CloudSSH-Local") != "embed-v1" {
-		t.Fatal("site not recognized")
+	b.frames["https://second.test"] = time.Now().Add(-time.Second)
+	if request("GET", "/", "https://second.test", "iframe").Get("X-Frame-Options") != "DENY" {
+		t.Fatal("expired frame")
 	}
-	if request("HEAD", "/", site+".evil", "empty").Get("X-CloudSSH-Local") == "embed-v1" {
-		t.Fatal("wrong site recognized")
-	}
-	if request("GET", "/", site, "iframe").Get("Content-Security-Policy") == "" {
-		t.Fatal("missing CSP")
-	}
-	for _, tc := range [][4]string{{"GET", "/", site, "iframe"}, {"GET", "/", site, "document"}, {"GET", "/", "https://evil.test", "iframe"}, {"GET", "/assets/engine.js", site, "iframe"}, {"HEAD", "/pair", site, "empty"}, {"HEAD", "/?q=1", site, "empty"}, {"POST", "/pair", site, "empty"}, {"GET", "/ssh", site, "empty"}, {"HEAD", "/", "null", "empty"}} {
+	for _, tc := range [][4]string{{"GET", "/", site, "iframe"}, {"GET", "/", site, "document"}, {"GET", "/", "https://evil.test", "iframe"}, {"GET", "/assets/engine.js", site, "iframe"}, {"HEAD", "/pair", site, "empty"}, {"HEAD", "/?q=1", site, "empty"}, {"POST", "/pair", site, "empty"}, {"POST", "/authorize", site, "empty"}, {"OPTIONS", "/authorize", site, "empty"}, {"GET", "/ssh", site, "empty"}, {"HEAD", "/", "null", "empty"}} {
 		h := request(tc[0], tc[1], tc[2], tc[3])
 		if h.Get("Access-Control-Allow-Origin") != "" {
 			t.Fatal("unexpected CORS", tc)

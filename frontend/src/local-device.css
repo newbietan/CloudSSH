@@ -30,7 +30,6 @@
   background: var(--accent);
 }
 .local-device-status > button { flex-shrink: 0; }
-.local-device p { color: var(--text-muted, var(--on-surface)); font-size: 12px; }
 .local-install {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -39,9 +38,7 @@
   margin-top: 16px;
   padding-top: 16px;
 }
-.local-install h3 { font-weight: 600; }
 .local-install select { font-size: 13px; }
-.local-device-open { display: inline-block; margin-top: 12px; font-size: 12px; }
 .local-device-frame { display: block; width: 100%; border: 0; border-radius: 8px; }
 
 /* The SSH session remains inside its original isolated document. */
@@ -65,8 +62,7 @@ dialog.app-modal.local-device-session .app-modal__panel {
 }
 .local-device-session #server-kind-switch,
 .local-device-session #server-transport-selector,
-.local-device-session .local-device-status,
-.local-device-session .local-device-open { display: none; }
+.local-device-session .local-device-status { display: none; }
 #server-modal.local-device-session .server-modal-header { margin: 0; padding: 4px 12px; }
 #server-modal.local-device-session .server-modal-fields,
 .local-device-session #server-local-device,
@@ -125,5 +121,5 @@ html.local-embedded #app-loading { padding: 8px; }
     column-gap: 22px;
     align-items: center;
   }
-  #server-modal .local-install > :not(select, a) { grid-column: span 2; }
+  #server-modal .local-install > code { grid-column: span 2; }
 }

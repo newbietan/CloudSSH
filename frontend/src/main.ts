@@ -7,7 +7,7 @@ import { ConnectionForm } from './auth-form';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
-import { initLocalFrame, LOCAL_APP, pairLocalBrowser } from './local-session';
+import { initLocalFrame, LOCAL_APP } from './local-session';
 import { initLocalSetup } from './local-setup';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
@@ -1097,35 +1097,19 @@ async function init(): Promise<void> {
   if (LOCAL_APP) {
     // No cloud auth, route parsing, service worker, deep links or credential import on loopback.
     initLocalFrame();
-    const error = document.getElementById('app-loading-error')!;
-    const retry = document.getElementById('app-loading-retry') as HTMLButtonElement;
-    const pair = async () => {
-      retry.disabled = true;
-      try {
-        if (await pairLocalBrowser()) {
-          appConfig = { authMode: 'anonymous', githubAuthEnabled: false,
-            githubAuthRequired: false, turnstileEnabled: false };
-          showAuthSection();
-          const title = document.querySelector<HTMLElement>('.auth-connection-title')!;
-          title.dataset.i18n = 'local.title';
-          title.textContent = t('local.title');
-          const note = document.createElement('p');
-          note.className = 'text-muted text-xs leading-relaxed mb-4';
-          note.dataset.i18n = 'local.scope';
-          note.textContent = t('local.scope');
-          document.getElementById('connection-form-container')!.before(note);
-          document.title = 'CloudSSH Local';
-          finishAppLoading();
-          return;
-        }
-      } catch { /* Storage or pairing unavailable: never fall through to cloud mode. */ }
-      document.getElementById('app-loading-status')!.classList.add('hidden');
-      error.querySelector('p')!.textContent = t('local.pairFailed');
-      error.classList.remove('hidden');
-      retry.disabled = false;
-    };
-    retry.addEventListener('click', () => void pair());
-    await pair();
+    appConfig = { authMode: 'anonymous', githubAuthEnabled: false,
+      githubAuthRequired: false, turnstileEnabled: false };
+    showAuthSection();
+    const title = document.querySelector<HTMLElement>('.auth-connection-title')!;
+    title.dataset.i18n = 'local.title';
+    title.textContent = t('local.title');
+    const note = document.createElement('p');
+    note.className = 'text-muted text-xs leading-relaxed mb-4';
+    note.dataset.i18n = 'local.scope';
+    note.textContent = t('local.scope');
+    document.getElementById('connection-form-container')!.before(note);
+    document.title = 'CloudSSH Local';
+    finishAppLoading();
     return;
   }
 

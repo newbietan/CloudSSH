@@ -14,16 +14,6 @@ const targets = [
 ];
 const repo = 'https://github.com/newbietan/CloudSSH';
 
-function link(url: string, label: string): HTMLAnchorElement {
-  const node = document.createElement('a');
-  node.href = url;
-  node.textContent = label;
-  node.rel = 'noopener noreferrer';
-  node.target = '_blank';
-  node.className = 'text-primary underline underline-offset-4';
-  return node;
-}
-
 function installation(): HTMLElement {
   const body = document.createElement('section');
   body.className = 'local-install';
@@ -32,7 +22,10 @@ function installation(): HTMLElement {
   platform.setAttribute('aria-label', t('local.platform'));
   for (const [value, label] of targets) platform.add(new Option(label, value));
   platform.selectedIndex = /Windows/.test(navigator.userAgent) ? 2 : /Mac/.test(navigator.userAgent) ? 0 : 4;
-  const download = link('', '');
+  const download = document.createElement('a');
+  download.rel = 'noopener noreferrer';
+  download.target = '_blank';
+  download.className = 'block break-all text-primary underline underline-offset-4';
   const command = document.createElement('code');
   command.className = 'block p-3 bg-black/10 text-xs select-all whitespace-pre-wrap break-all';
   const [run, ...ids] = (typeof __LOCAL_ARTIFACTS__ === 'string' ? __LOCAL_ARTIFACTS__ : '').split(',');
@@ -40,19 +33,15 @@ function installation(): HTMLElement {
     const id = ids[platform.selectedIndex];
     const direct = /^\d+$/.test(run) && /^\d+$/.test(id ?? '');
     const name = `cloudssh-local-${platform.value}`;
-    download.classList.add('block', 'break-all');
     download.textContent = t(direct ? 'local.download' : 'local.find', { name });
     download.href = direct ? `${repo}/actions/runs/${run}/artifacts/${id}` :
       `${repo}/actions/workflows/deploy.yml?query=branch%3Atest+is%3Asuccess`;
-    const site = /^https:\/\/[a-z0-9.-]+(:\d+)?$/.test(location.origin) ? ` ${location.origin}` : '';
-    command.textContent = (platform.value.startsWith('windows') ? '.\\cloudssh-local.exe install' :
-      'chmod +x ./cloudssh-local\n./cloudssh-local install') + site;
+    command.textContent = platform.value.startsWith('windows') ? '.\\cloudssh-local.exe install' :
+      'chmod +x ./cloudssh-local\n./cloudssh-local install';
   };
   update();
   platform.addEventListener('change', update);
-  body.append(localizedElement('h3', 'local.first'), platform, download,
-    localizedElement('p', 'local.install'), command, localizedElement('p', 'local.after'),
-    link(`${repo}/blob/test/docs/local-ssh.md`, t('local.guide')));
+  body.append(platform, download, command);
   return body;
 }
 
@@ -69,10 +58,8 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
   retry.className = 'cyber-button px-3 py-2 text-primary text-xs';
   bar.append(status, retry);
   const content = document.createElement('div');
-  const open = link(LOCAL_ORIGIN + '/', t('local.open'));
-  open.classList.add('local-device-open');
   container.classList.add('local-device');
-  container.replaceChildren(bar, content, open);
+  container.replaceChildren(bar, content);
   let pending: AbortController | undefined;
   let frame: HTMLIFrameElement | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -96,18 +83,13 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
     if (heading) heading.textContent = t('server.add');
   }
 
-  function unavailable(standalone: boolean): void {
+  function unavailable(key: 'local.notDetected' | 'local.update' | 'local.unavailable'): void {
     removeFrame();
     online = false;
     checking = false;
-    if (standalone) {
-      show('local.standalone');
-      content.replaceChildren(localizedElement('p', 'local.authorize'),
-        link(`${repo}/blob/test/docs/local-ssh.md`, t('local.guide')));
-    } else {
-      show('local.notDetected');
-      content.replaceChildren(localizedElement('p', 'local.permission'), installation());
-    }
+    show(key);
+    if (key === 'local.unavailable') content.replaceChildren();
+    else content.replaceChildren(installation());
   }
 
   window.addEventListener('message', event => {
@@ -142,8 +124,12 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
       });
       if (signal.aborted) return;
       const mode = response.headers.get('X-CloudSSH-Local');
-      if (response.status !== 204 || mode !== 'embed-v1') {
-        unavailable(response.status === 204 && mode === 'standalone');
+      if (response.status !== 204 || (mode !== 'embed-v1' && mode !== 'standalone')) {
+        unavailable('local.notDetected');
+        return;
+      }
+      if (mode !== 'embed-v1' || response.headers.get('X-CloudSSH-Session') !== 'single-use') {
+        unavailable('local.update');
         return;
       }
       if (online) { checking = false; return; }
@@ -162,9 +148,9 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
         }, LOCAL_ORIGIN);
       });
       content.replaceChildren(frame);
-      timeout = setTimeout(() => unavailable(true), 9000);
+      timeout = setTimeout(() => unavailable('local.unavailable'), 9000);
     } catch {
-      if (!signal.aborted) unavailable(false);
+      if (!signal.aborted) unavailable('local.notDetected');
     }
   }
   retry.addEventListener('click', () => void check());

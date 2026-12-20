@@ -632,6 +632,9 @@ export class ConnectionForm {
 
     document.getElementById('connection-form')!.addEventListener('submit', (event) => {
       event.preventDefault();
+      // The embedding site cannot submit this form via postMessage or initiate an SSH connection.
+      if (LOCAL_APP && (!event.isTrusted || document.hidden ||
+          (navigator.userActivation && !navigator.userActivation.isActive))) return;
       void this.handleConnect();
     });
 
@@ -786,7 +789,7 @@ export class ConnectionForm {
       );
     }
 
-    if (item.encryptedCred) {
+    if (!LOCAL_APP && item.encryptedCred) {
       const cred = await decryptCredentials(item.encryptedCred);
       if (cred) {
         (document.getElementById('password') as HTMLInputElement).value = cred.password || '';
@@ -822,6 +825,12 @@ export class ConnectionForm {
   }
 
   private async loadSavedCredentials(): Promise<void> {
+    // A loopback origin may be reused by unrelated top-level sites. Choosing a
+    // recent endpoint is explicit: don't prime a framed form for a single click.
+    if (LOCAL_APP) {
+      this.renderRecentConnections();
+      return;
+    }
     const recentRaw = localStorage.getItem('cloudssh_recent_connections');
     let recent: any[] = [];
     try {

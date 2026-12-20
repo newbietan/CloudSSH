@@ -28,24 +28,26 @@ import (
 
 const address = "127.0.0.1:37629"
 const origin = "http://" + address
-const pairTTL = 5 * time.Minute
 
 //go:embed web
 var assets embed.FS
 
 type bridge struct {
-	dir    string
-	mu     sync.Mutex
-	paired context.Context
-	revoke context.CancelFunc
-	stop   context.CancelFunc
-	slots  chan struct{}
-	dial   func(context.Context, string, string) (net.Conn, error)
+	dir      string
+	mu       sync.Mutex
+	sessions context.Context
+	pending  map[string]*ecdsa.PublicKey
+	frames   map[string]time.Time
+	revoke   context.CancelFunc
+	stop     context.CancelFunc
+	slots    chan struct{}
+	dial     func(context.Context, string, string) (net.Conn, error)
 }
 
 func newBridge(dir string, stop context.CancelFunc) *bridge {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &bridge{dir: dir, stop: stop, paired: ctx, revoke: cancel,
+	return &bridge{dir: dir, stop: stop, sessions: ctx, revoke: cancel,
+		pending: make(map[string]*ecdsa.PublicKey), frames: make(map[string]time.Time),
 		slots: make(chan struct{}, 8), dial: (&net.Dialer{Timeout: 10 * time.Second}).DialContext}
 }
 
@@ -81,12 +83,7 @@ func parseKey(encoded string) *ecdsa.PublicKey {
 	return pub
 }
 
-func verify(dir, nonce, host string, port int, proof string) bool {
-	data, err := os.ReadFile(filepath.Join(dir, "browser"))
-	if err != nil {
-		return false
-	}
-	pub := parseKey(string(data))
+func verify(pub *ecdsa.PublicKey, nonce, host string, port int, proof string) bool {
 	sig, err := base64.RawURLEncoding.DecodeString(proof)
 	if pub == nil || err != nil || len(sig) != 64 {
 		return false
@@ -95,24 +92,32 @@ func verify(dir, nonce, host string, port int, proof string) bool {
 	return ecdsa.Verify(pub, hash, new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:]))
 }
 
-func (b *bridge) pair(input string) bool {
-	code, pub, ok := strings.Cut(input, "\n")
-	if !ok || parseKey(pub) == nil {
+// A fresh key is admitted only by a same-origin POST from the loopback UI, for
+// one pending WS challenge. No long-lived identity or deployment is registered.
+func (b *bridge) authorize(input string) bool {
+	nonce, encoded, ok := strings.Cut(input, "\n")
+	if !ok || len(nonce) != 43 {
 		return false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	path := filepath.Join(b.dir, "pair")
-	info, err := os.Stat(path)
-	if err != nil || time.Since(info.ModTime()) < 0 || time.Since(info.ModTime()) > pairTTL || !matches(b.dir, "pair", code) {
+	if existing, pending := b.pending[nonce]; !pending || existing != nil {
 		return false
 	}
-	if os.Remove(path) != nil || save(b.dir, "browser", []byte(pub)) != nil {
+	pub := parseKey(encoded)
+	if pub == nil {
 		return false
 	}
-	b.revoke()
-	b.paired, b.revoke = context.WithCancel(context.Background())
+	b.pending[nonce] = pub
 	return true
+}
+
+func (b *bridge) takeKey(nonce string) *ecdsa.PublicKey {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := b.pending[nonce]
+	delete(b.pending, nonce)
+	return key
 }
 
 func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -176,31 +181,16 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.connect(w, r)
 		return
 	}
-	if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/octet-stream" {
+	if r.URL.Path != "/authorize" || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/octet-stream" {
 		deny()
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256))
-	if err != nil {
+	if err != nil || !b.authorize(string(body)) {
 		deny()
 		return
 	}
-	switch r.URL.Path {
-	case "/pair":
-		if b.pair(string(body)) {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-	case "/check":
-		pub, err := os.ReadFile(filepath.Join(b.dir, "browser"))
-		if err == nil && len(pub) > 0 && string(pub) == string(body) {
-			w.WriteHeader(http.StatusNoContent)
-		} else {
-			w.WriteHeader(http.StatusOK) // unpaired is the normal first visit
-		}
-		return
-	}
-	deny()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func serveAsset(w http.ResponseWriter, path string) {
@@ -227,7 +217,7 @@ func serveAsset(w http.ResponseWriter, path string) {
 	w.Write(data)
 }
 
-// Only a paired local browser can request a specific LAN SSH endpoint. The first
+// Only the local UI can authorize a specific LAN SSH endpoint. The first
 // frame is never forwarded. There is no command, file, DNS, proxy or credential API.
 func (b *bridge) connect(w http.ResponseWriter, r *http.Request) {
 	ws, err := websocket.Accept(w, r, nil)
@@ -239,6 +229,10 @@ func (b *bridge) connect(w http.ResponseWriter, r *http.Request) {
 	initial, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	nonce := secret()
+	b.mu.Lock()
+	b.pending[nonce] = nil
+	b.mu.Unlock()
+	defer b.takeKey(nonce)
 	if ws.Write(initial, websocket.MessageText, []byte(nonce)) != nil {
 		return
 	}
@@ -250,13 +244,10 @@ func (b *bridge) connect(w http.ResponseWriter, r *http.Request) {
 	if err != nil || kind != websocket.MessageText || json.Unmarshal(data, &req) != nil {
 		return
 	}
-	b.mu.Lock()
-	allowed := verify(b.dir, nonce, req.Host, req.Port, req.Proof)
-	ctx, done := context.WithCancel(b.paired)
-	b.mu.Unlock()
+	ctx, done := context.WithCancel(b.sessions)
 	defer done()
-	if !allowed {
-		ws.Close(websocket.StatusPolicyViolation, "pair")
+	if !verify(b.takeKey(nonce), nonce, req.Host, req.Port, req.Proof) {
+		ws.Close(websocket.StatusPolicyViolation, "denied")
 		return
 	}
 	target, ok := destination(req.Host, req.Port)
@@ -303,9 +294,7 @@ func serve(dir string) error {
 	server := http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 8192}
 	go func() { <-ctx.Done(); server.Close() }()
 	err = server.Serve(listener)
-	handler.mu.Lock()
 	handler.revoke()
-	handler.mu.Unlock()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

@@ -16,7 +16,7 @@ CloudSSH is a serverless Web SSH terminal, SFTP file manager, built-in Windows R
 当前版本：`2.16.1`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 专题设计、用户说明与真机验收清单已拆分至独立文档，勿在本文件重复展开：
-- [docs/local-ssh.md](docs/local-ssh.md)：独立本机 SSH/SFTP 工作区、用户级登录项、配对与联调
+- [docs/local-ssh.md](docs/local-ssh.md)：独立本机 SSH/SFTP 工作区、用户级登录项、跨站复用与联调
 - [docs/ssh-compatibility.md](docs/ssh-compatibility.md)：SSH 主机密钥/证书 TOFU、MFA、浏览器私钥解锁与互操作边界
 - [docs/rdp.md](docs/rdp.md) / [docs/rdp-peer.md](docs/rdp-peer.md)：内置 Windows RDP、虚拟通道、FreeRDP WASM 与 WebRTC 常驻连接器
 - [docs/agent-context-memory.md](docs/agent-context-memory.md)：Responses Agent 上下文压缩、提示词缓存统计、短线恢复与服务器记忆
@@ -211,7 +211,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 - **跳板链、Tunnel 与 SSRF**：跳板链最多 3 跳且不可成环/删除被引用节点；公网 SSRF 与 DoH DNS 防重绑定（`dns-check.ts`）作用于最外层直连目标与 AI `base_url`；`DirectTcpipStream` 正常 EOF/CLOSE 须先排空缓冲区。Tunnel `TunnelWebSocketStream` 必须在 **SSH 加密后**限制单条 WS 二进制消息 ≤16KiB，出站握手 `redirect: 'manual'`，且禁用自动 IPinfo 推断（跳板下游同样禁止 IPinfo 查询）。
 - **背压与解析有界性**：SSH 前导 ≤64KiB、单行 ≤255B；GCM/CTR 解密错误立即断开并标 `packet_error`（前端不自动重连）。`TerminalOutputGuard` 限制已连接终端未确认输出 ≤4MiB 且 60s 无 ACK 进展时正常关闭（不自动重连）；保活每会话最多 1 个在途探针、按真实出站序号匹配 `81/82/UNIMPLEMENTED`。
 - **SFTP**：共享前后端策略（`sftp-upload-policy.ts` / `sftp-download-policy.ts` / `sftp-drop-policy.ts`）；流式 SHA-256 校验与断点续传、下载/上传 500MiB 上限、流式 ZIP 打包与有界递归删除（`SFTPDeleteBudget`）、按需软链接 `STAT`（删除链接本身绝不递归）、混合拖放先扫描后父级优先创建、CodeMirror 在线编辑（≤2MB、冲突检测、UTF-8 可存 / GB18030 只读）。
-- **本地设备**：桌面端仅由用户选择后对固定回环根地址发起无凭据 HEAD 检测；安装时显式授权的精确 HTTPS 站点才可通过 CSP 嵌入，云端不传连接参数/凭据。跨帧仅同步白名单语言、内置主题与布局；控制接口和 WS 仍严格同源。禁止用 URL 或配置切换本地构建模式；本地 UI 无第三方脚本、不走云端 API，按签名目标限制私有 IP、校验 Host/Origin 与 SSH 标识，首次指纹需在认证前确认。test CI 仅注入本次构建的 GitHub Artifact 数字 ID，不将本地引擎或各平台程序打入 Worker。
+- **本地设备**：桌面端仅由用户选择后对固定回环根地址发起无凭据 HEAD 检测；组件不绑定站点、不人工配对；对 HTTPS 或本机开发来源按短时检测记录和精确 CSP 限制嵌入，展示不代表信任。跨帧仅同步白名单语言、内置主题与布局，禁止云端传入连接参数或凭据。仅本机表单用户操作可发起连接，授权接口和 WS 严格同源，临时公钥按单次挑战登记。禁止用 URL 或配置切换本地构建模式；本地 UI 无第三方脚本、不走云端 API，按签名目标限制私有 IP、校验 Host/Origin 与 SSH 标识，首次指纹需在认证前确认。test CI 仅注入本次构建的 GitHub Artifact 数字 ID，不将本地引擎或各平台程序打入 Worker。
 - **一次性分享**：必须先完成目标及全部跳板指纹验证；禁用 Agent/OS 检测/换信/交互认证/完整重连；仅允许绑定非可导出 P-256 设备公钥的接收端在 60s 宽限期内挑战签名恢复；撤销/到期须同时终止 `detachedSessions`；审计上限 5MiB/5000 条，写满或写失败即停会话，支持终态手动或按保留期自动清理并记录墓碑。
 
 ### 4. AI Agent 与外部 MCP

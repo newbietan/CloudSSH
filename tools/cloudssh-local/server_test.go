@@ -13,8 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +50,7 @@ func TestEndpointPolicy(t *testing.T) {
 	}
 }
 
-func TestPairingAndHTTPBoundary(t *testing.T) {
+func TestSingleUseAuthorizationAndHTTPBoundary(t *testing.T) {
 	b := newBridge(t.TempDir(), func() { t.Error("untrusted shutdown") })
 	defer func() { b.revoke() }()
 	post := func(host, source, path, key string) *httptest.ResponseRecorder {
@@ -66,45 +64,33 @@ func TestPairingAndHTTPBoundary(t *testing.T) {
 		b.ServeHTTP(w, r)
 		return w
 	}
-	code := secret()
-	if err := save(b.dir, "pair", digest(code)); err != nil {
-		t.Fatal(err)
+	nonce := secret()
+	_, key := device(t)
+	body := nonce + "\n" + key
+	if post(address, origin, "/authorize", body).Code != 403 {
+		t.Fatal("no active challenge")
 	}
-	for _, test := range [][3]string{{"evil.invalid", origin, "/pair"}, {address, "null", "/pair"}, {address, "", "/pair"}, {address, "https://evil.invalid", "/pair"}, {address, origin, "/pair?a=1"}, {address, origin, "/stop"}} {
-		w := post(test[0], test[1], test[2], code)
+	b.pending[nonce] = nil
+	for _, test := range [][3]string{{"evil.invalid", origin, "/authorize"}, {address, "null", "/authorize"}, {address, "", "/authorize"}, {address, "https://evil.invalid", "/authorize"}, {address, origin, "/authorize?a=1"}, {address, origin, "/stop"}, {address, origin, "/check"}, {address, origin, "/pair"}} {
+		w := post(test[0], test[1], test[2], body)
 		if w.Code != 403 || w.Header().Get("Access-Control-Allow-Origin") != "" || w.Header().Get("X-Frame-Options") != "DENY" {
 			t.Fatal(test, w.Code)
 		}
 	}
-	if post(address, origin, "/pair", secret()).Code != 403 {
-		t.Fatal("wrong code")
+	if post(address, origin, "/authorize", nonce+"\ninvalid").Code != 403 {
+		t.Fatal("malformed key")
 	}
-	_, key := device(t)
-	payload := code + "\n" + key
-	w := post(address, origin, "/pair", payload)
-	if w.Code != 204 || post(address, origin, "/check", key).Code != 204 {
-		t.Fatal("pair failure")
+	if post(address, origin, "/authorize", body).Code != 204 {
+		t.Fatal("local authorization failed")
 	}
-	if post(address, origin, "/pair", payload).Code != 403 {
-		t.Fatal("pair replay")
+	if post(address, origin, "/authorize", body).Code != 403 {
+		t.Fatal("replay")
 	}
-	if err := save(b.dir, "pair", digest(code)); err != nil {
-		t.Fatal(err)
+	if b.takeKey(nonce) == nil || b.takeKey(nonce) != nil {
+		t.Fatal("not consumed")
 	}
-	past := time.Now().Add(-pairTTL - time.Minute)
-	if err := os.Chtimes(filepath.Join(b.dir, "pair"), past, past); err != nil {
-		t.Fatal(err)
-	}
-	if b.pair(payload) {
-		t.Fatal("expired pair")
-	}
-	if err := save(b.dir, "pair", digest(code)); err != nil {
-		t.Fatal(err)
-	}
-	previous := b.paired
-	_, newKey := device(t)
-	if !b.pair(code+"\n"+newKey) || previous.Err() == nil || post(address, origin, "/check", key).Code != 200 {
-		t.Fatal("rotation")
+	if post(address, origin, "/authorize", body).Code != 403 {
+		t.Fatal("replayed closed challenge")
 	}
 }
 
@@ -116,15 +102,13 @@ func TestBanner(t *testing.T) {
 	}
 }
 
-func TestPairedRelay(t *testing.T) {
+func TestAuthenticatedRelay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	b := newBridge(t.TempDir(), cancel)
 	defer b.revoke()
 	signer, key := device(t)
-	if err := save(b.dir, "browser", []byte(key)); err != nil {
-		t.Fatal(err)
-	}
+
 	server, client := net.Pipe()
 	defer server.Close()
 	b.dial = func(_ context.Context, network, addr string) (net.Conn, error) {
@@ -143,7 +127,7 @@ func TestPairedRelay(t *testing.T) {
 		c.CloseNow()
 		t.Fatal("cross-origin upgrade")
 	}
-	for _, tc := range [][2]string{{secret(), "10.2.3.4"}, {key, "127.0.0.1"}, {key, "10.2.3.4"}} {
+	for _, tc := range [][2]string{{"", "10.2.3.4"}, {secret(), "10.2.3.4"}, {key, "127.0.0.1"}, {key, "10.2.3.4"}} {
 		c, err := dial(origin)
 		if err != nil {
 			t.Fatal(err)
@@ -153,16 +137,19 @@ func TestPairedRelay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if tc[0] != "" && !b.authorize(string(nonce)+"\n"+key) {
+			t.Fatal("pending challenge not found")
+		}
 		hash := digest("cloudssh-local-v1\n" + string(nonce) + "\n" + tc[1] + "\n2222")
 		r, s, err := ecdsa.Sign(rand.Reader, signer, hash)
 		if err != nil {
 			t.Fatal(err)
 		}
 		proof := base64.RawURLEncoding.EncodeToString(append(r.FillBytes(make([]byte, 32)), s.FillBytes(make([]byte, 32))...))
-		if tc[0] != key {
+		if tc[0] != "" && tc[0] != key {
 			proof = secret()
 		}
-		if verify(b.dir, secret(), tc[1], 2222, proof) || verify(b.dir, string(nonce), tc[1], 22, proof) {
+		if verify(&signer.PublicKey, secret(), tc[1], 2222, proof) || verify(&signer.PublicKey, string(nonce), tc[1], 22, proof) {
 			t.Fatal("replay or target substitution")
 		}
 		payload, _ := json.Marshal(map[string]any{"host": tc[1], "proof": proof, "port": 2222})

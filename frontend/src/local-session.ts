@@ -1,7 +1,7 @@
 import { LOCAL_ORIGIN, type LocalEvent, type LocalRequest } from '../../src/local-protocol';
-import { exportDevicePublicKeySpki, signLocalDestination } from './device-identity';
+import { signLocalDestination } from './device-identity';
 import { setLocale, t } from './i18n';
-import { confirmAction, notify, requestText } from './ui-feedback';
+import { confirmAction, notify } from './ui-feedback';
 import { applyBuiltInTheme, isBuiltInTheme } from './theme';
 
 // Defined only by the companion build. A URL, fragment or server config cannot switch modes.
@@ -20,13 +20,12 @@ export interface SessionSocket {
   openSftp?: () => SessionSocket;
 }
 
-/** Only the separately installed workspace can be framed, and only by the site
- * explicitly authorized by the installer and enforced by the component's CSP.
+/** The parent is a display surface, not a source of connection requests.
  * Form values, profile information, input and terminal data stay in this document. */
 export function initLocalFrame(): void {
   if (!LOCAL_APP || window.parent === window || location.origin !== LOCAL_ORIGIN) return;
   const site = new URL(document.referrer).origin;
-  if (!site.startsWith('https://')) throw new Error('Missing authorized site');
+  if (!window.isSecureContext || window.parent !== window.top) throw new Error('Invalid local context');
   document.documentElement.classList.add('local-embedded');
   const report = () => {
     const terminal = document.body.classList.contains('terminal-active');
@@ -51,24 +50,8 @@ export function initLocalFrame(): void {
     }
     report();
   });
-  report();
-}
 
-export async function pairLocalBrowser(): Promise<boolean> {
-  if (!LOCAL_APP || location.origin !== LOCAL_ORIGIN) return false;
-  const publicKey = await exportDevicePublicKeySpki();
-  if (!publicKey) throw new Error('Browser key unavailable');
-  const submit = async (path: string, body: string) => (await fetch(path, {
-    method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
-    headers: { 'Content-Type': 'application/octet-stream' }, body,
-  })).status === 204;
-  if (await submit('/check', publicKey)) return true;
-  const code = await requestText({
-    title: t('local.pair'), message: t('local.enterCode'), label: t('local.code'),
-    inputType: 'password', required: true, maxLength: 64, confirmText: t('local.pair'),
-  });
-  if (!code) return false;
-  return submit('/pair', `${code.trim()}\n${publicKey}`);
+  report();
 }
 
 class Channel implements SessionSocket {
@@ -123,7 +106,7 @@ export function localSocket(host: string, port: number): SessionSocket {
   };
   const fail = (reason: string) => {
     if (!channels.has(0)) return;
-    const key = reason === 'pair' ? 'local.pairFailed' : reason === 'target' ? 'local.target' :
+    const key = reason === 'target' ? 'local.target' :
       reason === 'banner' ? 'local.banner' : 'local.dial';
     notify(t(key), { variant: 'danger' });
     if (terminal.readyState === WebSocket.CONNECTING) terminal.onerror?.(new Event('error'));
@@ -135,7 +118,7 @@ export function localSocket(host: string, port: number): SessionSocket {
     if (data.kind === 'sign') {
       void signLocalDestination(data.nonce, host, port).then(proof => {
         if (channels.has(0)) sendToEngine({ kind: 'proof', proof });
-      }).catch(() => fail('pair'));
+      }).catch(() => fail('denied'));
       return;
     }
     if (data.kind === 'verify') {
