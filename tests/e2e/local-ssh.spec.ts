@@ -13,6 +13,37 @@ async function openAddServer(page: Page): Promise<void> {
   await page.click('#add-server-btn');
 }
 
+test('browser group is read-only across accounts and excludes ordinary recent entries', async ({ page }) => {
+  await page.addInitScript(() => {
+    const row = { host: 'saved.example', port: 2201, username: 'guest', authMethod: 'password' };
+    localStorage.setItem('cloudssh_recent_connections', JSON.stringify([
+      { ...row, encryptedCred: 'never-render-this' },
+      { ...row, host: 'recent.example' },
+      { ...row, host: 'ca.example', authMethod: 'cf_ca', encryptedCred: 'ignored' },
+    ]));
+  });
+  const probes: string[] = [];
+  await page.route(local, route => { probes.push(route.request().method()); return route.abort(); });
+  await openAddServer(page);
+  await page.click('#modal-close-btn');
+  const list = page.locator('#browser-anonymous');
+  await expect(list.locator('li')).toHaveCount(1);
+  await expect(list).toContainText('guest@saved.example:2201');
+  await expect(list).not.toContainText('never-render-this');
+  await expect(list.locator('button, a, input')).toHaveCount(0);
+  await expect(page.locator('#server-grid')).not.toContainText('saved.example');
+  await page.route('**/api/auth/me', route => route.fulfill({
+    json: { id: 2, github_id: 2, username: 'second', avatar_url: '' },
+  }));
+  await page.reload();
+  await expect(list).toContainText('guest@saved.example:2201');
+  expect(probes).toEqual([]);
+  await page.click('#browser-local summary');
+  await expect(page.locator('#browser-local [data-i18n="local.notDetected"]')).toBeVisible();
+  expect(probes).toEqual(['HEAD']);
+  await expect(page.locator('#browser-local a, #browser-local .local-install')).toHaveCount(0);
+});
+
 test('only an explicit Local Devices selection probes loopback; setup has all six packages', async ({ page }) => {
   const methods: string[] = [];
   await page.route(local, route => { methods.push(route.request().method()); return route.abort(); });

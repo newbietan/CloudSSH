@@ -46,7 +46,7 @@ function installation(): HTMLElement {
 }
 
 /** Invoked only after an explicit click. No cloud API or SSH fields are involved. */
-export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): () => void {
+export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, preview = false): () => void {
   if (!supportsLocalDevice()) return () => {};
   const events = new AbortController();
   const bar = document.createElement('div');
@@ -71,6 +71,7 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
     status.dataset.i18n = key;
     status.textContent = t(key);
     bar.classList.toggle('is-online', ready);
+    bar.hidden = preview && ready;
     retry.hidden = ready || key === 'local.checking';
   }
 
@@ -78,6 +79,7 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
     clearTimeout(timeout);
     frame?.remove();
     frame = undefined;
+    if (preview) return;
     modal.classList.remove('local-device-session');
     const heading = modal.querySelector<HTMLElement>('#modal-title');
     if (heading) heading.textContent = t('server.add');
@@ -88,7 +90,7 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
     online = false;
     checking = false;
     show(key);
-    if (key === 'local.unavailable') content.replaceChildren();
+    if (preview || key === 'local.unavailable') content.replaceChildren();
     else content.replaceChildren(installation());
   }
 
@@ -102,7 +104,9 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
     online = true;
     show('local.ready', true);
     frame.hidden = false;
-    frame.style.height = `${Math.max(240, Math.min(1400, Math.ceil(data.height)))}px`;
+    frame.style.height = preview ? `${Math.max(40, Math.min(260, Math.ceil(data.height)))}px` :
+      `${Math.max(240, Math.min(1400, Math.ceil(data.height)))}px`;
+    if (preview) return;
     modal.classList.toggle('local-device-session', data.terminal);
     const heading = modal.querySelector<HTMLElement>('#modal-title');
     if (heading) heading.textContent = t(data.terminal ? 'local.title' : 'server.add');
@@ -128,18 +132,20 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
         unavailable('local.notDetected');
         return;
       }
-      if (mode !== 'embed-v1' || response.headers.get('X-CloudSSH-Session') !== 'single-use') {
+      if (mode !== 'embed-v1' || response.headers.get('X-CloudSSH-Session') !== 'single-use' ||
+          response.headers.get('X-CloudSSH-Vault') !== 'v1') {
         unavailable('local.update');
         return;
       }
       if (online) { checking = false; return; }
       frame = document.createElement('iframe');
-      frame.title = t('local.title');
+      frame.title = t(preview ? 'local.saved' : 'local.title');
       frame.className = 'local-device-frame';
       frame.hidden = true;
       frame.referrerPolicy = 'origin';
-      frame.sandbox.add('allow-scripts', 'allow-same-origin', 'allow-forms', 'allow-downloads');
-      frame.src = LOCAL_ORIGIN + '/';
+      frame.sandbox.add('allow-scripts', 'allow-same-origin');
+      if (!preview) frame.sandbox.add('allow-forms', 'allow-downloads');
+      frame.src = LOCAL_ORIGIN + (preview ? '/saved' : '/');
       frame.addEventListener('load', () => {
         // Allowlisted display preferences only. No credentials, account, target or custom CSS.
         const theme = document.documentElement.dataset.theme ?? '';
@@ -157,8 +163,10 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement): ()
   const refresh = () => {
     if (!document.hidden && Date.now() - lastCheck > 1200) void check();
   };
-  window.addEventListener('focus', refresh, { signal: events.signal });
-  document.addEventListener('visibilitychange', refresh, { signal: events.signal });
+  if (!preview) {
+    window.addEventListener('focus', refresh, { signal: events.signal });
+    document.addEventListener('visibilitychange', refresh, { signal: events.signal });
+  }
   void check();
   return () => {
     events.abort();

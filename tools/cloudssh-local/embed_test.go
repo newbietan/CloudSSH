@@ -74,7 +74,7 @@ func TestFramePermission(t *testing.T) {
 	}
 	for _, name := range []string{site, "https://second.test", "http://localhost:8787"} {
 		h := request("HEAD", "/", name, "empty")
-		if h.Get("X-CloudSSH-Local") != "embed-v1" || h.Get("X-CloudSSH-Session") != "single-use" {
+		if h.Get("X-CloudSSH-Local") != "embed-v1" || h.Get("X-CloudSSH-Session") != "single-use" || h.Get("X-CloudSSH-Vault") != "v1" {
 			t.Fatal("unavailable", name)
 		}
 		if !strings.Contains(request("GET", "/", name, "iframe").Get("Content-Security-Policy"), "frame-ancestors "+name+";") {
@@ -85,16 +85,20 @@ func TestFramePermission(t *testing.T) {
 	if request("GET", "/", "https://second.test", "iframe").Get("X-Frame-Options") != "DENY" {
 		t.Fatal("expired frame")
 	}
-	for _, tc := range [][4]string{{"GET", "/", site, "iframe"}, {"GET", "/", site, "document"}, {"GET", "/", "https://evil.test", "iframe"}, {"GET", "/assets/engine.js", site, "iframe"}, {"HEAD", "/pair", site, "empty"}, {"HEAD", "/?q=1", site, "empty"}, {"POST", "/pair", site, "empty"}, {"POST", "/authorize", site, "empty"}, {"OPTIONS", "/authorize", site, "empty"}, {"GET", "/ssh", site, "empty"}, {"HEAD", "/", "null", "empty"}} {
+	for _, tc := range [][4]string{{"GET", "/", site, "iframe"}, {"GET", "/saved", site, "iframe"}, {"GET", "/saved", site, "document"}, {"GET", "/", site, "document"}, {"GET", "/", "https://evil.test", "iframe"}, {"GET", "/assets/engine.js", site, "iframe"}, {"HEAD", "/pair", site, "empty"}, {"HEAD", "/?q=1", site, "empty"}, {"POST", "/pair", site, "empty"}, {"POST", "/authorize", site, "empty"}, {"OPTIONS", "/authorize", site, "empty"}, {"GET", "/ssh", site, "empty"}, {"HEAD", "/", "null", "empty"}} {
 		h := request(tc[0], tc[1], tc[2], tc[3])
 		if h.Get("Access-Control-Allow-Origin") != "" {
 			t.Fatal("unexpected CORS", tc)
 		}
 		want := "'none'"
-		if tc[1] == "/" && tc[2] == site && tc[3] == "iframe" {
+		if (tc[1] == "/" || tc[1] == "/saved") && tc[2] == site && tc[3] == "iframe" {
 			want = site
 		} else if h.Get("X-Frame-Options") != "DENY" {
 			t.Fatal("embedding allowed", tc)
+		}
+		if tc[1] == "/saved" && tc[3] == "iframe" &&
+			!strings.Contains(strings.Join(h.Values("Content-Security-Policy"), ";"), "connect-src 'none'; worker-src 'none'") {
+			t.Fatal("missing read-only policy")
 		}
 		if !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors "+want+";") {
 			t.Fatal("frame policy", tc)

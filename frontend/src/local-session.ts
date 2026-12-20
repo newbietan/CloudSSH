@@ -22,19 +22,20 @@ export interface SessionSocket {
 
 /** The parent is a display surface, not a source of connection requests.
  * Form values, profile information, input and terminal data stay in this document. */
-export function initLocalFrame(): void {
+export function initLocalFrame(preview?: HTMLElement): void {
   if (!LOCAL_APP || window.parent === window || location.origin !== LOCAL_ORIGIN) return;
   const site = new URL(document.referrer).origin;
   if (!window.isSecureContext || window.parent !== window.top) throw new Error('Invalid local context');
   document.documentElement.classList.add('local-embedded');
+  const surface = preview ?? document.querySelector<HTMLElement>('#auth-section main')!;
   const report = () => {
     const terminal = document.body.classList.contains('terminal-active');
-    const formHeight = document.querySelector('#auth-section main')?.getBoundingClientRect().height || 400;
+    const formHeight = surface.getBoundingClientRect().height || 400;
     const height = document.querySelector('dialog[open]') ? Math.max(formHeight, 430) : formHeight;
     window.parent.postMessage({ type: 'cloudssh-local-layout', terminal, height }, site);
   };
   const layout = new ResizeObserver(report);
-  layout.observe(document.querySelector('#auth-section main')!);
+  layout.observe(surface);
   new MutationObserver(report).observe(document.body, { attributes: true, attributeFilter: ['class'] });
   new MutationObserver(report).observe(document.body, {
     subtree: true, attributes: true, attributeFilter: ['open'],

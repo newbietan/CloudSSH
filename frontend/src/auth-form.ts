@@ -4,6 +4,7 @@ import { onLocaleChange, t, translateDocument } from './i18n';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { loadKnownHost } from './known-hosts';
 import { LOCAL_APP } from './local-session';
+import { LocalDeviceForm } from './local-device-form';
 import { localAddress } from '../../src/local-protocol';
 import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
 import { parsePort } from './port';
@@ -78,6 +79,7 @@ export interface ConnectionFormOptions {
 
 export class ConnectionForm {
   private options: ConnectionFormOptions;
+  private localDevices?: LocalDeviceForm;
   private turnstileEnabled = false;
   private turnstileVerified = false;
   private turnstileWidgetId: string | null = null;
@@ -103,6 +105,7 @@ export class ConnectionForm {
     onLocaleChange(() => {
       const select = document.getElementById('anon-region') as HTMLSelectElement | null;
       if (select) populateRegionSelect(select, select.value);
+      void this.localDevices?.refresh();
       this.renderRecentConnections();
     });
   }
@@ -135,9 +138,7 @@ export class ConnectionForm {
       document.getElementById('anon-region')?.parentElement?.remove();
       document.getElementById('status-text')?.parentElement?.remove();
       (document.getElementById('host') as HTMLInputElement).placeholder = '192.168.1.10 / fd00::10';
-      const remember = document.getElementById('remember-me') as HTMLInputElement;
-      remember.disabled = true;
-      remember.parentElement!.style.display = 'none';
+      this.localDevices = new LocalDeviceForm(row => void this.fillConnection(row));
     }
     this.applyCfSshCaAvailability();
     void this.loadSavedCredentials();
@@ -680,6 +681,7 @@ export class ConnectionForm {
     this.connectionGeneration++;
     this.resetKeyPicker?.();
     this.authMode = mode;
+    this.localDevices?.reset(mode);
     for (const value of ['password', 'key', 'none', 'cf_ca'] as const) {
       const tabId = value === 'cf_ca' ? 'auth-tab-cf-ca' : `auth-tab-${value}`;
       const tab = document.getElementById(tabId)!;
@@ -881,7 +883,8 @@ export class ConnectionForm {
     const username = (document.getElementById('username') as HTMLInputElement).value;
     const password = (document.getElementById('password') as HTMLInputElement).value;
     const privateKey = (document.getElementById('private-key') as HTMLTextAreaElement).value;
-    const selectedPassword = this.authMode === 'password' ? password : undefined;
+    let selectedPassword = this.authMode === 'password' ? password : undefined;
+    let onFirstShellReady: (() => void) | undefined;
     let selectedPrivateKey = this.authMode === 'key' ? privateKey : undefined;
     const authMethod = this.authMode === 'password' ? 'password' : this.authMode === 'none' ? 'none' : 'publickey';
     let certificate: string | undefined;
@@ -913,7 +916,7 @@ export class ConnectionForm {
       return;
     }
 
-    if (this.authMode === 'key' && !privateKey) {
+    if (this.authMode === 'key' && !privateKey && !this.localDevices?.usingSaved) {
       notify(t('auth.validationPrivateKey'), {
         title: t('auth.incompleteCredentials'),
         variant: 'warning',
@@ -982,7 +985,29 @@ export class ConnectionForm {
       }
     }
 
-    if (this.authMode === 'key' && selectedPrivateKey) {
+    if (LOCAL_APP) {
+      const devices = this.localDevices;
+      if (!devices) return;
+      connectButton.disabled = true;
+      const generation = this.connectionGeneration;
+      try {
+        const login = await devices.prepare({ host, port, username, authMethod },
+          authMethod === 'publickey' ? privateKey : password);
+        if (!login || generation !== this.connectionGeneration ||
+            document.getElementById('auth-section')!.classList.contains('hidden') ||
+            (document.getElementById('host') as HTMLInputElement).value !== hostInput ||
+            (document.getElementById('username') as HTMLInputElement).value !== username ||
+            (document.getElementById('password') as HTMLInputElement).value !== password ||
+            (document.getElementById('private-key') as HTMLTextAreaElement).value !== privateKey ||
+            parsePort(portInput.value) !== port) return;
+        selectedPassword = login.password;
+        selectedPrivateKey = login.privateKey;
+        const pending = login.pending;
+        if (pending) onFirstShellReady = () => void devices.commit(pending);
+        devices.reset(this.authMode);
+        this.resetKeyPicker?.();
+      } finally { connectButton.disabled = false; }
+    } else if (this.authMode === 'key' && selectedPrivateKey) {
       connectButton.disabled = true;
       try {
         const prepared = await preparePrivateKey(selectedPrivateKey, false);
@@ -1077,7 +1102,7 @@ export class ConnectionForm {
         expectedFingerprint: knownHost?.fingerprint,
         expectedHostKeyType: knownHost?.keyType,
         locationHint: regionValue || undefined,
-      });
+      }, { onFirstShellReady });
     } catch {
       this.options.closeTerminal(tab.id);
     }

@@ -22,6 +22,7 @@ import { isValidTunnelHostname, maskIPAddress } from './host-display';
 import { getLocale, onLocaleChange, t } from './i18n';
 import { confirmLocalClose, mountLocalDevice } from './local-setup';
 import { supportsLocalDevice } from './local-platform';
+import { mountBrowserDevices } from './browser-devices';
 import { osDisplayName, osIconSvg } from './os-icons';
 import { parsePort } from './port';
 import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
@@ -330,6 +331,7 @@ export class ServerList {
   private async init(): Promise<void> {
     this.setAccountControlsDisabled(false);
     this.renderUserInfo();
+    mountBrowserDevices(this.modalEvents.signal);
     this.bindEvents();
     this.applyCfSshCaAvailability();
     this.renderSkeletonGrid();

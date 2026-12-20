@@ -119,6 +119,8 @@ export function matchTerminalShortcut(
 const RESUME_FINAL_ATTEMPT_MARGIN_MS = 3000;
 
 interface ConnectOptions {
+  /** Commit a prepared browser-only record once, after a real SSH shell opens. */
+  onFirstShellReady?: () => void;
   resetDisplay?: boolean;
   verifyLegacyRsa?: boolean;
 }
@@ -1081,7 +1083,7 @@ export class SSHTerminal {
         reject(new Error(t('terminal.wsFailed')));
       };
 
-      this.setupWebSocketHandlers(reject, options.verifyLegacyRsa);
+      this.setupWebSocketHandlers(reject, options.verifyLegacyRsa, options.onFirstShellReady);
     });
   }
 
@@ -1123,7 +1125,8 @@ export class SSHTerminal {
     }
   }
 
-  private setupWebSocketHandlers(rejectFn?: (reason?: any) => void, verifyLegacyRsa = false): void {
+  private setupWebSocketHandlers(rejectFn?: (reason?: any) => void, verifyLegacyRsa = false,
+    onFirstShellReady?: () => void): void {
     if (!this.ws) return;
     const socket = this.ws;
     this.terminalOutputAck?.dispose();
@@ -1238,6 +1241,10 @@ export class SSHTerminal {
                   if (verifyLegacyRsa) this.canReconnect = Boolean(this.lastConfig || this.reconnectWebSocketFactory);
                   this.enableRemoteCopy(socket);
                   this.onSessionReady?.(false);
+                  if (msg.event === 'shell_ready' && onFirstShellReady) {
+                    onFirstShellReady();
+                    onFirstShellReady = undefined;
+                  }
                 }
               }
               break;

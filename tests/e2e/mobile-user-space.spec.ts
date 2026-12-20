@@ -53,6 +53,7 @@ test('移动端隐藏本地设备，且不尝试探测回环服务', async ({ pa
   await page.click('#add-server-btn');
   await expect(page.locator('#modal-transport-tab-tunnel')).toBeVisible();
   await expect(page.locator('#modal-transport-tab-local')).toBeHidden();
+  await expect(page.locator('#browser-local')).toHaveCount(0);
   await expect(page.locator('#local-anonymous-btn')).toHaveCount(0);
   await page.locator('#modal-transport-tab-local').dispatchEvent('click');
   await expect(page.locator('#server-local-device')).toBeHidden();

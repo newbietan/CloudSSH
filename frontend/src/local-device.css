@@ -5,6 +5,27 @@
 #server-local-device[hidden],
 .local-device [hidden] { display: none; }
 
+#browser-devices {
+  padding: 12px 16px;
+  margin-bottom: 18px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius, 10px);
+}
+#browser-devices[hidden] { display: none; }
+#browser-local summary { list-style: disclosure-closed inside; }
+#browser-local[open] summary { list-style-type: disclosure-open; }
+#browser-local .local-device-status { font-size: 12px; margin: 4px 0; }
+#browser-local .local-device-frame { margin-top: 4px; }
+html:has(#local-saved-list), body:has(#local-saved-list) {
+  overflow: auto;
+  height: auto;
+  min-height: 0;
+  background: transparent;
+}
+#local-saved-list { font-size: 13px; color: var(--on-surface); overflow-wrap: anywhere; }
+#local-saved-list li { padding: 9px 10px; border-top: 1px solid var(--border); }
+
 .local-device {
   min-width: 0;
   font-size: 13px;
@@ -96,6 +117,11 @@ html.local-embedded #auth-section .cyber-box { margin: 0; padding: 14px; box-sha
 html.local-embedded #connection-form > :not([hidden]) ~ :not([hidden]) { margin-top: 14px; }
 html.local-embedded #auth-section .ssh-endpoint-fields { grid-template-columns: minmax(0, 1fr) 94px; }
 html.local-embedded #app-loading { padding: 8px; }
+#local-saved { max-height: 11rem; overflow-y: auto; }
+#local-saved h3 { color: var(--accent-secondary); font-weight: 700; }
+#connection-form #local-saved[hidden],
+#connection-form #auth-password-section[hidden],
+#connection-form #auth-key-section[hidden] { display: none; }
 @media (min-width: 780px) {
   html.local-embedded #connection-form {
     display: grid;
@@ -112,6 +138,7 @@ html.local-embedded #app-loading { padding: 8px; }
     border-inline-start: 1px solid var(--border);
   }
   html.local-embedded #connection-form > :has(> #connect-btn),
+  html.local-embedded #local-saved,
   html.local-embedded #recent-connections-section { grid-column: span 2; }
   html.local-embedded #connection-form > :has(> #connect-btn) { padding-top: 4px; }
 }

@@ -8,6 +8,7 @@ import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } 
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
 import { initLocalFrame, LOCAL_APP } from './local-session';
+import { showLocalInventory } from './local-device-form';
 import { initLocalSetup } from './local-setup';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
@@ -1014,6 +1015,12 @@ function finishAppLoading(): void {
 }
 
 async function init(): Promise<void> {
+  if (LOCAL_APP && location.pathname === '/saved') {
+    initI18n();
+    restoreTheme();
+    await showLocalInventory();
+    return;
+  }
   if (!window.crossOriginIsolated && location.search === '?signin') history.replaceState(null, '', '/' + location.hash);
   if (rdpEntryId()) {
     // The Worker already authenticated this page and checked profile ownership. The iframe,
@@ -1103,11 +1110,6 @@ async function init(): Promise<void> {
     const title = document.querySelector<HTMLElement>('.auth-connection-title')!;
     title.dataset.i18n = 'local.title';
     title.textContent = t('local.title');
-    const note = document.createElement('p');
-    note.className = 'text-muted text-xs leading-relaxed mb-4';
-    note.dataset.i18n = 'local.scope';
-    note.textContent = t('local.scope');
-    document.getElementById('connection-form-container')!.before(note);
     document.title = 'CloudSSH Local';
     finishAppLoading();
     return;

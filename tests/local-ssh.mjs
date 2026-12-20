@@ -8,7 +8,8 @@ import { tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, webkit } from '@playwright/test';
-import { installCloudPage, openEmbedded } from './local-embed.mjs';
+import { checkInventory, installCloudPage, openEmbedded } from './local-embed.mjs';
+import { checkSavedPassword } from './local-saved.mjs';
 
 const temp = mkdtempSync(join(tmpdir(), 'cloudssh-local-'));
 const url = 'http://127.0.0.1:37629';
@@ -31,6 +32,10 @@ try {
   for (const name of ['host', 'client']) {
     execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', join(temp, name)]);
   }
+  const phrase = 'ephemeral test passphrase';
+  const encrypted = join(temp, 'encrypted');
+  writeFileSync(encrypted, readFileSync(join(temp, 'client')), { mode: 0o600 });
+  execFileSync('ssh-keygen', ['-q', '-p', '-a', '8', '-P', '', '-N', phrase, '-f', encrypted]);
   writeFileSync(join(temp, 'local-ssh-proof.txt'), 'CloudSSH local SFTP interop\n');
   writeFileSync(join(temp, 'sshd_config'), [
     `Port ${port}`, 'ListenAddress 127.0.0.1', `HostKey ${temp}/host`, `PidFile ${temp}/pid`,
@@ -95,8 +100,18 @@ try {
       await page.fill('#host', '192.168.1.77');
       await page.fill('#username', username);
       await page.click('#auth-tab-key');
-      await page.fill('#private-key', readFileSync(join(temp, 'client'), 'utf8'));
+      const save = engine === chromium;
+      await page.fill('#private-key', readFileSync(embedded ? encrypted : join(temp, 'client'), 'utf8'));
+      if (save) await page.check('#remember-me');
       await page.click('#connect-btn');
+      const enter = async value => {
+        await page.fill('#app-dialog-input', value);
+        await page.press('#app-dialog-input', 'Enter');
+      };
+      if (save) {
+        await enter(phrase);
+        if (!embedded) await enter(phrase);
+      }
       await page.click('dialog[open] .app-dialog__button--confirm');
       await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
       await page.click('#sftp-toggle-btn');
@@ -113,8 +128,32 @@ try {
       }
       assert.match(readFileSync(join(temp, 'local-ssh-proof.txt'), 'utf8'), /write OK/);
       writeFileSync(join(temp, 'local-ssh-proof.txt'), 'CloudSSH local SFTP interop\n');
-      assert.deepEqual(errors, []);
       assert.equal(approvals, 2);
+      if (save) {
+        await page.waitForSelector('#local-saved .local-saved-use', { state: 'attached' });
+        if (embedded) page = await openEmbedded(root, 1);
+        else await page.reload();
+        await page.click('#local-saved .local-saved-use');
+        assert.equal(await page.inputValue('#private-key'), '');
+        await page.click('#connect-btn');
+        await enter('incorrect passphrase');
+        await page.waitForSelector('.app-toast__message');
+        assert.equal(approvals, 2);
+        await page.click('#connect-btn');
+        await enter(phrase);
+        await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
+        assert.equal(approvals, 3);
+        if (embedded) await checkInventory(root);
+        assert.equal(approvals, 3);
+        if (embedded) page = await openEmbedded(root, 1);
+        else await page.reload();
+        await page.click('.local-saved-remove');
+        await page.click('dialog[open] .app-dialog__button--confirm');
+        await page.waitForSelector('.local-saved-use', { state: 'detached' });
+        assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('PRIVATE KEY')), false);
+      }
+      if (save && !embedded) await checkSavedPassword(root, url);
+      assert.deepEqual(errors, []);
       assert.equal([...endpoints].some(path => /\/(pair|check)$/.test(path)), false);
       for (const endpoint of endpoints) assert.ok(endpoint.startsWith(url + '/') && !endpoint.includes('/api/') || endpoint === 'ws://127.0.0.1:37629/ssh', 'Unexpected network endpoint');
       assert.equal(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections')?.includes('encryptedCred')), false);

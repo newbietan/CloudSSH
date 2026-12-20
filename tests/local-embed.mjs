@@ -31,6 +31,29 @@ export async function installCloudPage(page) {
   });
 }
 
+export async function checkInventory(page) {
+  // A shared installation does not imply sharing an encrypted vault across sites.
+  await page.goto(sites[0] + '/');
+  await page.click('#browser-local summary');
+  const other = page.frameLocator('#browser-local iframe');
+  await other.locator('[data-i18n="local.noDevices"]').waitFor();
+  assert.equal(await other.locator('body').getByText('192.168.1.77', { exact: false }).count(), 0);
+  await page.goto(sites[1] + '/');
+  await page.waitForSelector('#browser-local summary');
+  assert.equal(await page.locator('#browser-local iframe').count(), 0);
+  await page.click('#browser-local summary');
+  const panel = page.locator('#browser-local iframe');
+  await panel.waitFor({ state: 'visible' });
+  assert.equal(await panel.evaluate(node => node.contentDocument), null);
+  const preview = panel.contentFrame();
+  await preview.locator('#local-saved-list').getByText('192.168.1.77', { exact: false }).waitFor();
+  assert.equal(await preview.locator('form, input, button, textarea').count(), 0);
+  assert.equal(await page.evaluate(() => document.body.innerText.includes('192.168.1.77')), false);
+  assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('192.168.1.77')), false);
+  await page.click('#browser-local summary');
+  await panel.waitFor({ state: 'detached' });
+}
+
 export async function openEmbedded(page, index = 0) {
   await page.goto(sites[index] + '/');
   await page.click('#add-server-btn');

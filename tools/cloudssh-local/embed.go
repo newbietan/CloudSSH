@@ -65,15 +65,16 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		}
 		b.frames[site] = now.Add(15 * time.Second)
 		b.mu.Unlock()
-		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session")
+		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault")
 		h.Set("X-CloudSSH-Local", "embed-v1")
 		h.Set("X-CloudSSH-Session", "single-use")
+		h.Set("X-CloudSSH-Vault", "v1")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (b *bridge) frameHeaders(h http.Header, r *http.Request) {
-	if r.URL.Path != "/" || r.Header.Get("Sec-Fetch-Dest") != "iframe" {
+	if (r.URL.Path != "/" && r.URL.Path != "/saved") || r.Header.Get("Sec-Fetch-Dest") != "iframe" {
 		return
 	}
 	site, ok := strings.CutSuffix(r.Referer(), "/")
