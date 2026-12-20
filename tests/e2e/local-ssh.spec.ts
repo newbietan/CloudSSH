@@ -1,43 +1,84 @@
-import { expect, test } from './fixtures';
+import { expect, type Page, test } from './fixtures';
 import { mockAnonymousSession } from './helpers';
 
-test('local setup never probes loopback or forwards cloud credentials', async ({ page }) => {
-  const loopback: string[] = [];
-  page.on('request', req => {
-    if (new URL(req.url()).port === '37629') loopback.push(req.url());
-  });
-  await mockAnonymousSession(page);
-  await page.goto('/?local=1');
-  await page.fill('#host', '192.168.20.45');
-  await page.fill('#username', 'local-test');
-  await page.fill('#password', 'not-a-real-secret');
-  await page.click('#local-anonymous-btn');
-  const dialog = page.locator('dialog[open][aria-labelledby="local-title"]');
-  await expect(dialog).toBeVisible();
-  const link = dialog.locator('a').first();
-  await expect(link).toHaveAttribute('href', 'http://127.0.0.1:37629/');
-  await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
-  await expect(link).toHaveAttribute('target', '_blank');
-  await expect(dialog.locator('select option')).toHaveCount(6);
-  for (const target of ['windows-arm64', 'linux-amd64', 'darwin-arm64']) {
-    await dialog.locator('select').selectOption(target);
-    await expect(dialog.locator('a').nth(1)).toContainText('cloudssh-local-' + target);
-    await expect(dialog.locator('a').nth(1)).toHaveAttribute('href', /^https:\/\/github\.com\/newbietan\/CloudSSH\/actions\//);
-    await expect(dialog.locator('code')).toContainText(target.startsWith('windows') ? 'cloudssh-local.exe install' : 'chmod +x');
-  }
-  await page.keyboard.press('Escape');
-  await expect(dialog).toHaveCount(0);
-  expect(loopback).toEqual([]);
-});
+const local = 'http://127.0.0.1:37629/';
 
-test('signed-in server toolbar also offers an isolated local workspace', async ({ page }) => {
+async function openAddServer(page: Page): Promise<void> {
   await mockAnonymousSession(page);
   await page.route('**/api/auth/me', route => route.fulfill({
     json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
   }));
   await page.route('**/api/servers', route => route.fulfill({ json: [] }));
   await page.goto('/');
-  await page.click('#local-connect-btn');
-  await expect(page.locator('dialog[open] #local-title')).toBeVisible();
-  await expect(page.locator('#server-modal')).toBeHidden();
+  await page.click('#add-server-btn');
+}
+
+test('only an explicit Local Devices selection probes loopback; setup has all six packages', async ({ page }) => {
+  const methods: string[] = [];
+  await page.route(local, route => { methods.push(route.request().method()); return route.abort(); });
+  await openAddServer(page);
+  await expect(page.locator('#local-connect-btn')).toHaveCount(0);
+  await expect(page.locator('#modal-transport-tab-tunnel + #modal-transport-tab-local')).toBeVisible();
+  await page.fill('#server-host', 'example.com');
+  await page.fill('#server-password', 'not-a-real-secret');
+  await page.click('#modal-transport-tab-tunnel');
+  expect(methods).toEqual([]);
+  await page.click('#modal-transport-tab-local');
+  const setup = page.locator('#server-local-content');
+  await expect(setup.locator('.local-install')).toBeVisible();
+  expect(methods).toEqual(['HEAD']);
+  await expect(page.locator('#server-host')).toBeDisabled();
+  await expect(page.locator('#server-password')).toBeHidden();
+  await expect(page.locator('#server-submit-btn')).toBeDisabled();
+  await expect(page.locator('#server-submit-btn')).toBeHidden();
+  await expect(setup.locator('select option')).toHaveCount(6);
+  for (const target of ['windows-arm64', 'linux-amd64', 'darwin-arm64']) {
+    await setup.locator('select').selectOption(target);
+    const download = setup.locator('.local-install a').first();
+    await expect(download).toContainText('cloudssh-local-' + target);
+    await expect(download).toHaveAttribute('href', /^https:\/\/github\.com\/newbietan\/CloudSSH\/actions\//);
+    await expect(setup.locator('code')).toContainText(target.startsWith('windows') ? 'cloudssh-local.exe install' : 'chmod +x');
+  }
+  const open = setup.locator('.local-device-open');
+  await expect(open).toHaveAttribute('href', local);
+  await expect(open).toHaveAttribute('rel', 'noopener noreferrer');
+  await page.click('#modal-transport-tab-direct');
+  await expect(page.locator('#server-host')).toHaveValue('example.com');
+  await expect(page.locator('#server-password')).toHaveValue('not-a-real-secret');
+  await expect(page.locator('#server-submit-btn')).toBeVisible();
+  await expect(setup.locator('iframe')).toHaveCount(0);
+});
+
+test('an installed standalone service hides installation, without enabling a cloud save', async ({ page }) => {
+  await page.route(local, route => route.fulfill({ status: 204, headers: {
+    'Access-Control-Allow-Origin': new URL(page.url()).origin,
+    'Access-Control-Expose-Headers': 'X-CloudSSH-Local',
+    'X-CloudSSH-Local': 'standalone',
+  } }));
+  await openAddServer(page);
+  await page.click('#modal-transport-tab-local');
+  await expect(page.locator('#server-local-content p')).toHaveCount(1);
+  await expect(page.locator('.local-install')).toHaveCount(0);
+  await expect(page.locator('#server-local-content iframe')).toHaveCount(0);
+  await page.click('#modal-close-btn');
+  await page.click('#add-server-btn');
+  await expect(page.locator('#modal-transport-tab-direct')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#server-name')).toBeFocused();
+});
+
+test('anonymous deployments keep an opt-in setup without passing credentials or URL parameters', async ({ page }) => {
+  const requests: string[] = [];
+  await page.route(local, route => { requests.push(route.request().url()); return route.abort(); });
+  await mockAnonymousSession(page);
+  await page.goto('/?local=1');
+  await page.fill('#host', '192.168.20.45');
+  await page.fill('#username', 'local-test');
+  await page.fill('#password', 'not-a-real-secret');
+  expect(requests).toEqual([]);
+  await page.click('#local-anonymous-btn');
+  const dialog = page.locator('dialog[open][aria-labelledby="local-title"]');
+  await expect(dialog.locator('.local-install')).toBeVisible();
+  expect(requests).toEqual([local]);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
 });

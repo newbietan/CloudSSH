@@ -133,6 +133,8 @@ export class ConnectionForm {
     this.render();
     if (LOCAL_APP) {
       document.getElementById('anon-region')?.parentElement?.remove();
+      document.getElementById('status-text')?.parentElement?.remove();
+      (document.getElementById('host') as HTMLInputElement).placeholder = '192.168.1.10 / fd00::10';
       const remember = document.getElementById('remember-me') as HTMLInputElement;
       remember.disabled = true;
       remember.parentElement!.style.display = 'none';
@@ -149,7 +151,7 @@ export class ConnectionForm {
     }
 
     // Access owns its external login flow; preserve the existing SSH CA form behavior.
-    if (config.authMode === 'cf_access') return;
+    if (LOCAL_APP || config.authMode === 'cf_access') return;
     if (this.turnstileEnabled && this.turnstileSitekey) this.renderTurnstile();
     this.renderLoginButtons(config.githubAuthEnabled);
     // GitHub deployments keep the existing #password-setup-only generator entry.

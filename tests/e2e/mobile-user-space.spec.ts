@@ -43,6 +43,27 @@ test.beforeEach(async ({ page }) => {
   );
 });
 
+test('移动端隐藏本地设备，且不尝试探测回环服务', async ({ page }) => {
+  const requests: string[] = [];
+  await page.route('http://127.0.0.1:37629/**', route => {
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto('/?lang=zh-CN');
+  await page.click('#add-server-btn');
+  await expect(page.locator('#modal-transport-tab-tunnel')).toBeVisible();
+  await expect(page.locator('#modal-transport-tab-local')).toBeHidden();
+  await expect(page.locator('#local-anonymous-btn')).toHaveCount(0);
+  await page.locator('#modal-transport-tab-local').dispatchEvent('click');
+  await expect(page.locator('#server-local-device')).toBeHidden();
+  await expect(page.locator('#server-submit-btn')).toBeVisible();
+  await page.route('**/api/auth/me', route => route.fulfill({ status: 401, json: {} }));
+  await page.reload();
+  await expect(page.locator('#connection-form')).toBeVisible();
+  await expect(page.locator('#local-anonymous-btn')).toHaveCount(0);
+  expect(requests).toEqual([]);
+});
+
 async function resumeList(page: Page) {
   await page.evaluate(() => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });

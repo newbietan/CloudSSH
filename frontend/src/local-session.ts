@@ -1,7 +1,8 @@
 import { LOCAL_ORIGIN, type LocalEvent, type LocalRequest } from '../../src/local-protocol';
 import { exportDevicePublicKeySpki, signLocalDestination } from './device-identity';
-import { t } from './i18n';
+import { setLocale, t } from './i18n';
 import { confirmAction, notify, requestText } from './ui-feedback';
+import { applyBuiltInTheme, isBuiltInTheme } from './theme';
 
 // Defined only by the companion build. A URL, fragment or server config cannot switch modes.
 declare const __CLOUDSSH_LOCAL__: boolean;
@@ -17,6 +18,40 @@ export interface SessionSocket {
   send(data: string | ArrayBuffer | ArrayBufferView): void;
   close(code?: number, reason?: string): void;
   openSftp?: () => SessionSocket;
+}
+
+/** Only the separately installed workspace can be framed, and only by the site
+ * explicitly authorized by the installer and enforced by the component's CSP.
+ * Form values, profile information, input and terminal data stay in this document. */
+export function initLocalFrame(): void {
+  if (!LOCAL_APP || window.parent === window || location.origin !== LOCAL_ORIGIN) return;
+  const site = new URL(document.referrer).origin;
+  if (!site.startsWith('https://')) throw new Error('Missing authorized site');
+  document.documentElement.classList.add('local-embedded');
+  const report = () => {
+    const terminal = document.body.classList.contains('terminal-active');
+    const formHeight = document.querySelector('#auth-section main')?.getBoundingClientRect().height || 400;
+    const height = document.querySelector('dialog[open]') ? Math.max(formHeight, 430) : formHeight;
+    window.parent.postMessage({ type: 'cloudssh-local-layout', terminal, height }, site);
+  };
+  const layout = new ResizeObserver(report);
+  layout.observe(document.querySelector('#auth-section main')!);
+  new MutationObserver(report).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  new MutationObserver(report).observe(document.body, {
+    subtree: true, attributes: true, attributeFilter: ['open'],
+  });
+  window.addEventListener('message', event => {
+    if (event.source !== window.parent || event.origin !== site ||
+        event.data?.type !== 'cloudssh-local-display') return;
+    const theme = event.data.theme;
+    if (typeof theme === 'string' && isBuiltInTheme(theme)) applyBuiltInTheme(theme);
+    const locale = event.data.locale;
+    if (locale === 'zh-CN' || locale === 'zh-TW' || locale === 'en-US') {
+      setLocale(locale, { persist: false });
+    }
+    report();
+  });
+  report();
 }
 
 export async function pairLocalBrowser(): Promise<boolean> {

@@ -103,7 +103,7 @@ pnpm install --frozen-lockfile   # 安装根目录与 frontend 工作区依赖
 pnpm run dev                     # 构建内联前端并启动本地 Wrangler (http://localhost:8787)
 pnpm --dir frontend run dev      # 可选：前端 Vite 热更新（代理 /api 到 localhost:8787）
 pnpm run build:frontend          # 构建并内联前端至 src/worker/html.ts（部署前必需）
-node scripts/build-local.mjs     # 另行生成六套本机直连包至 dist/local；--web 仅生成离线 UI
+node scripts/build-local.mjs     # 另行生成六套本地设备包至 dist/local；--web 仅生成离线 UI
 node tests/local-ssh.mjs --webkit # 构建离线 UI 后，临时 OpenSSH + Chromium/WebKit 本机联调
 pnpm run sync:theme-editor       # 同步内置主题与字体到 docs/theme-editor/
 pnpm run hash-password           # CLI 生成 ADMIN_PASSWORD_HASH
@@ -211,7 +211,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 - **跳板链、Tunnel 与 SSRF**：跳板链最多 3 跳且不可成环/删除被引用节点；公网 SSRF 与 DoH DNS 防重绑定（`dns-check.ts`）作用于最外层直连目标与 AI `base_url`；`DirectTcpipStream` 正常 EOF/CLOSE 须先排空缓冲区。Tunnel `TunnelWebSocketStream` 必须在 **SSH 加密后**限制单条 WS 二进制消息 ≤16KiB，出站握手 `redirect: 'manual'`，且禁用自动 IPinfo 推断（跳板下游同样禁止 IPinfo 查询）。
 - **背压与解析有界性**：SSH 前导 ≤64KiB、单行 ≤255B；GCM/CTR 解密错误立即断开并标 `packet_error`（前端不自动重连）。`TerminalOutputGuard` 限制已连接终端未确认输出 ≤4MiB 且 60s 无 ACK 进展时正常关闭（不自动重连）；保活每会话最多 1 个在途探针、按真实出站序号匹配 `81/82/UNIMPLEMENTED`。
 - **SFTP**：共享前后端策略（`sftp-upload-policy.ts` / `sftp-download-policy.ts` / `sftp-drop-policy.ts`）；流式 SHA-256 校验与断点续传、下载/上传 500MiB 上限、流式 ZIP 打包与有界递归删除（`SFTPDeleteBudget`）、按需软链接 `STAT`（删除链接本身绝不递归）、混合拖放先扫描后父级优先创建、CodeMirror 在线编辑（≤2MB、冲突检测、UTF-8 可存 / GB18030 只读）。
-- **本机直连**：云端仅打开固定的回环根地址，不传参数/凭据。禁止用 URL 或配置切换本地构建模式；本地 UI 无第三方脚本、不走云端 API，按签名目标限制私有 IP、校验 Host/Origin 与 SSH 标识，首次指纹需在认证前确认。test CI 仅注入本次构建的 GitHub Artifact 数字 ID，不将本地引擎或各平台程序打入 Worker。
+- **本地设备**：桌面端仅由用户选择后对固定回环根地址发起无凭据 HEAD 检测；安装时显式授权的精确 HTTPS 站点才可通过 CSP 嵌入，云端不传连接参数/凭据。跨帧仅同步白名单语言、内置主题与布局；控制接口和 WS 仍严格同源。禁止用 URL 或配置切换本地构建模式；本地 UI 无第三方脚本、不走云端 API，按签名目标限制私有 IP、校验 Host/Origin 与 SSH 标识，首次指纹需在认证前确认。test CI 仅注入本次构建的 GitHub Artifact 数字 ID，不将本地引擎或各平台程序打入 Worker。
 - **一次性分享**：必须先完成目标及全部跳板指纹验证；禁用 Agent/OS 检测/换信/交互认证/完整重连；仅允许绑定非可导出 P-256 设备公钥的接收端在 60s 宽限期内挑战签名恢复；撤销/到期须同时终止 `detachedSessions`；审计上限 5MiB/5000 条，写满或写失败即停会话，支持终态手动或按保留期自动清理并记录墓碑。
 
 ### 4. AI Agent 与外部 MCP

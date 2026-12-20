@@ -1,0 +1,129 @@
+/* The transport selector stays in the server editor. Only the loopback origin
+   owns the live SSH form, and the frame stays mounted during terminal resize. */
+#server-modal.local-device-mode .server-modal-actions,
+#server-transport-selector [hidden],
+#server-local-device[hidden],
+.local-device [hidden] { display: none; }
+
+.local-device {
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.local-device-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--on-surface);
+  font-weight: 600;
+  margin: 14px 0 10px;
+}
+.local-device-status.is-online > span::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.local-device-status > button { flex-shrink: 0; }
+.local-device p { color: var(--text-muted, var(--on-surface)); font-size: 12px; }
+.local-install {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  margin-top: 16px;
+  padding-top: 16px;
+}
+.local-install h3 { font-weight: 600; }
+.local-install select { font-size: 13px; }
+.local-device-open { display: inline-block; margin-top: 12px; font-size: 12px; }
+.local-device-frame { display: block; width: 100%; border: 0; border-radius: 8px; }
+
+/* The SSH session remains inside its original isolated document. */
+#server-modal.local-device-session,
+dialog.app-modal.local-device-session {
+  width: 100%;
+  max-height: 100dvh;
+  height: var(--visual-viewport-height, 100dvh);
+  padding: 0;
+}
+#server-modal.local-device-session .server-modal-panel,
+dialog.app-modal.local-device-session .app-modal__panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border-radius: 0;
+}
+.local-device-session #server-kind-switch,
+.local-device-session #server-transport-selector,
+.local-device-session .local-device-status,
+.local-device-session .local-device-open { display: none; }
+#server-modal.local-device-session .server-modal-header { margin: 0; padding: 4px 12px; }
+#server-modal.local-device-session .server-modal-fields,
+.local-device-session #server-local-device,
+.local-device-session .local-device,
+.local-device-session .local-device > div:not(.local-device-status) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  min-height: 0;
+}
+.local-device-session .local-device-frame { flex: 1; min-height: 0; border-radius: 0; }
+
+/* Compact form in the local document. Keep it usable independently at /. */
+html.local-embedded #auth-section {
+  min-height: 0;
+  height: auto;
+  padding: 0;
+  align-items: flex-start;
+  overflow: visible;
+}
+html.local-embedded #auth-section main { max-width: none; }
+html.local-embedded #auth-section main > div:not(.cyber-box),
+html.local-embedded #auth-section .auth-connection-header,
+html.local-embedded #auth-section .theme-accent-line,
+html.local-embedded #auth-section > div { display: none; }
+html.local-embedded #auth-section .cyber-box { margin: 0; padding: 14px; box-shadow: none; }
+html.local-embedded #connection-form > :not([hidden]) ~ :not([hidden]) { margin-top: 14px; }
+html.local-embedded #auth-section .ssh-endpoint-fields { grid-template-columns: minmax(0, 1fr) 94px; }
+html.local-embedded #app-loading { padding: 8px; }
+@media (min-width: 780px) {
+  html.local-embedded #connection-form {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 28px;
+    row-gap: 18px;
+    align-items: start;
+  }
+  html.local-embedded #connection-form > :not([hidden]) ~ :not([hidden]) { margin-top: 0; }
+  html.local-embedded #connection-form > :has(> #auth-password-section) {
+    grid-row: 1 / 3;
+    grid-column: 2;
+    padding-inline-start: 24px;
+    border-inline-start: 1px solid var(--border);
+  }
+  html.local-embedded #connection-form > :has(> #connect-btn),
+  html.local-embedded #recent-connections-section { grid-column: span 2; }
+  html.local-embedded #connection-form > :has(> #connect-btn) { padding-top: 4px; }
+}
+@media (min-width: 900px) {
+  #server-modal .local-install {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 22px;
+    align-items: center;
+  }
+  #server-modal .local-install > :not(select, a) { grid-column: span 2; }
+}

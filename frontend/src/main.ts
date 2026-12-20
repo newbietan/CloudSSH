@@ -7,7 +7,7 @@ import { ConnectionForm } from './auth-form';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
-import { LOCAL_APP, pairLocalBrowser } from './local-session';
+import { initLocalFrame, LOCAL_APP, pairLocalBrowser } from './local-session';
 import { initLocalSetup } from './local-setup';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
@@ -1096,6 +1096,7 @@ async function init(): Promise<void> {
 
   if (LOCAL_APP) {
     // No cloud auth, route parsing, service worker, deep links or credential import on loopback.
+    initLocalFrame();
     const error = document.getElementById('app-loading-error')!;
     const retry = document.getElementById('app-loading-retry') as HTMLButtonElement;
     const pair = async () => {

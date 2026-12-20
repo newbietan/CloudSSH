@@ -127,11 +127,19 @@ func pair(dir string) error {
 	if err := save(dir, "pair", digest(code)); err != nil {
 		return err
 	}
-	fmt.Printf("Open %s/ in your browser.\nOne-time pairing code (5 minutes, replaces the previous browser):\n%s\nKeep this private. To remove: %s uninstall\n", origin, code, program)
+	if site, err := os.ReadFile(filepath.Join(dir, "site")); err == nil && validSite(string(site)) {
+		fmt.Printf("Authorized CloudSSH site: %s. Select Local Devices there, or open %s/ for standalone use.\n", site, origin)
+	} else {
+		fmt.Printf("Open %s/ in your browser.\n", origin)
+	}
+	fmt.Printf("One-time pairing code (5 minutes, replaces the previous browser):\n%s\nKeep this private. To remove: %s uninstall\n", code, program)
 	return nil
 }
 
-func run(cmd string) error {
+func run(cmd, site string) error {
+	if site != "" && (cmd != "install" || !validSite(site)) {
+		return errors.New("expected a single HTTPS site origin without a path")
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -158,6 +166,9 @@ func run(cmd string) error {
 			return err
 		}
 		if err := copyProgram(dir); err != nil {
+			return err
+		}
+		if err := save(dir, "site", []byte(site)); err != nil {
 			return err
 		}
 		if err := enable(dir); err != nil {
@@ -188,7 +199,7 @@ func run(cmd string) error {
 		if err := stopServer(dir); err != nil {
 			return err
 		}
-		for _, name := range []string{"running", "control", "pair", "browser", filepath.Base(executable(dir))} {
+		for _, name := range []string{"running", "control", "pair", "browser", "site", filepath.Base(executable(dir))} {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 				return err
 			}
@@ -207,11 +218,14 @@ func run(cmd string) error {
 }
 
 func main() {
-	if len(os.Args) != 2 || !strings.Contains(" install pair status uninstall serve start ", " "+os.Args[1]+" ") {
-		fmt.Println("CloudSSH Local | install (enable at login) | status | pair (replace browser) | uninstall")
+	site := ""
+	if len(os.Args) == 3 && os.Args[1] == "install" {
+		site = os.Args[2]
+	} else if len(os.Args) != 2 || !strings.Contains(" install pair status uninstall serve start ", " "+os.Args[1]+" ") {
+		fmt.Println("CloudSSH Local | install [https://site] (enable at login) | status | pair (replace browser) | uninstall")
 		return
 	}
-	if err := run(os.Args[1]); err != nil {
+	if err := run(os.Args[1], site); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

@@ -20,6 +20,8 @@ import { type AppConfig, isInitialUser } from './app-bootstrap';
 import { copyTextToClipboard } from './clipboard';
 import { isValidTunnelHostname, maskIPAddress } from './host-display';
 import { getLocale, onLocaleChange, t } from './i18n';
+import { confirmLocalClose, mountLocalDevice } from './local-setup';
+import { supportsLocalDevice } from './local-platform';
 import { osDisplayName, osIconSvg } from './os-icons';
 import { parsePort } from './port';
 import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
@@ -221,6 +223,7 @@ export class ServerList {
   private readonly modalEvents = new AbortController();
   private disposed = false;
   private modalKind: 'ssh' | 'rdp' = 'ssh';
+  private unmountDevice: (() => void) | null = null;
   private rdpSaving = false;
   private sshSaving = false;
   private savedSshForm: string | null = null;
@@ -519,12 +522,18 @@ export class ServerList {
     }, events);
 
     // Modal 关闭
-    document.getElementById('modal-close-btn')?.addEventListener('click', () => this.hideModal(), events);
-    document.getElementById('modal-backdrop')?.addEventListener('click', () => this.hideModal(), events);
+    const dismiss = async () => {
+      const generation = this.modalGeneration;
+      if (document.getElementById('server-modal')?.classList.contains('local-device-session') &&
+          !await confirmLocalClose()) return;
+      if (this.modalGeneration === generation) this.hideModal();
+    };
+    document.getElementById('modal-close-btn')?.addEventListener('click', dismiss, events);
+    document.getElementById('modal-backdrop')?.addEventListener('click', dismiss, events);
     document.getElementById('server-modal')?.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        this.hideModal();
+        void dismiss();
       }
     }, events);
 
@@ -535,7 +544,7 @@ export class ServerList {
     }, events);
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
-      if (this.disposed) return;
+      if (this.disposed || this.unmountDevice) return;
       if (this.modalKind === 'rdp') void this.saveRdp();
       else void this.handleSubmit();
     }, events);
@@ -543,7 +552,9 @@ export class ServerList {
       const button = document.getElementById(id);
       button?.addEventListener('click', () => {
         const submit = document.querySelector<HTMLButtonElement>('#server-submit-btn');
-        if (this.rdp && !submit?.disabled && !this.disposed) this.setModalKind(kind);
+        if (this.rdp && (!submit?.disabled || this.unmountDevice) && !this.disposed && this.modalKind !== kind) {
+          this.setModalKind(kind);
+        }
       }, events);
     }
 
@@ -595,6 +606,9 @@ export class ServerList {
     document
       .getElementById('modal-transport-tab-tunnel')
       ?.addEventListener('click', () => this.setModalTransportMode('cf_tunnel'), events);
+    document.getElementById('modal-transport-tab-local')?.addEventListener('click', () => {
+      this.openLocalDevice();
+    }, events);
     document
       .getElementById('server-jump-host')
       ?.addEventListener('change', () => this.updateRegionControls(), events);
@@ -1417,6 +1431,7 @@ export class ServerList {
 
   private setModalKind(kind: 'ssh' | 'rdp', focus = true): void {
     this.resetKeyPicker?.();
+    this.closeLocalDevice();
     this.modalKind = kind;
     const ssh = document.querySelector<HTMLFieldSetElement>('#server-ssh-fields');
     const rdp = document.querySelector<HTMLFieldSetElement>('#server-rdp-fields');
@@ -1478,7 +1493,7 @@ export class ServerList {
     const submit = document.querySelector<HTMLButtonElement>('#server-submit-btn');
     if (submit) submit.disabled = this.modalKind === 'rdp'
       ? this.rdpSaving || !this.rdp?.canSubmit
-      : this.sshSaving || !this.hasSshChanges();
+      : Boolean(this.unmountDevice) || this.sshSaving || !this.hasSshChanges();
   }
 
   private async saveRdp(): Promise<void> {
@@ -1515,6 +1530,8 @@ export class ServerList {
     this.savedSshForm = null;
     this.rdp?.reset();
     this.setModalKind('ssh', false);
+    document.getElementById('modal-transport-tab-local')?.toggleAttribute('hidden',
+      mode !== 'add' || !supportsLocalDevice());
     document.getElementById('server-kind-switch')?.classList.toggle('hidden', !this.rdp || mode !== 'add');
     this.editingServerId = mode === 'edit' && server ? server.id : null;
     this.editingOriginalAuthMethod = mode === 'edit' && server ? server.auth_method : null;
@@ -1672,6 +1689,7 @@ export class ServerList {
   }
 
   hideModal(): void {
+    this.closeLocalDevice();
     this.modalGeneration++;
     this.resetKeyPicker?.();
     for (const input of document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
@@ -1696,10 +1714,55 @@ export class ServerList {
     this.modalFallbackCredentialName = null;
   }
 
+  private selectTransportTab(mode: 'direct' | 'cf_tunnel' | 'local'): void {
+    for (const [id, transport] of [['direct', 'direct'], ['tunnel', 'cf_tunnel'], ['local', 'local']]) {
+      const button = document.getElementById('modal-transport-tab-' + id);
+      button?.classList.toggle('auth-tab-active', transport === mode);
+      button?.setAttribute('aria-pressed', String(transport === mode));
+    }
+  }
+
+  private openLocalDevice(): void {
+    const tab = document.getElementById('modal-transport-tab-local');
+    if (!tab || tab.hidden || !supportsLocalDevice() || this.unmountDevice || this.disposed || this.sshSaving ||
+        this.modalKind !== 'ssh' || this.editingServerId !== null) return;
+    const modal = document.getElementById('server-modal')!;
+    const ssh = document.querySelector<HTMLFieldSetElement>('#server-ssh-fields')!;
+    const local = document.getElementById('server-local-device')!;
+    // Only the tab strip changes parents. The cloud draft stays in a disabled fieldset; the
+    // local device owns a separate form, credential fields and submit handler.
+    this.resetKeyPicker?.();
+    local.prepend(document.getElementById('server-transport-selector')!);
+    local.hidden = false;
+    ssh.disabled = true;
+    ssh.classList.add('hidden');
+    modal.classList.add('local-device-mode');
+    modal.querySelector<HTMLElement>('.server-modal-fields')!.scrollTop = 0;
+    this.selectTransportTab('local');
+    this.unmountDevice = mountLocalDevice(document.getElementById('server-local-content')!, modal);
+    this.syncModalSubmit();
+    tab.focus({ preventScroll: true });
+  }
+
+  private closeLocalDevice(): void {
+    if (!this.unmountDevice) return;
+    this.unmountDevice();
+    this.unmountDevice = null;
+    const ssh = document.querySelector<HTMLFieldSetElement>('#server-ssh-fields')!;
+    ssh.querySelector('[aria-labelledby="server-transport-label"]')!.prepend(
+      document.getElementById('server-transport-selector')!
+    );
+    document.getElementById('server-local-device')!.hidden = true;
+    document.getElementById('server-modal')!.classList.remove('local-device-mode');
+    ssh.classList.remove('hidden');
+    ssh.disabled = false;
+    this.selectTransportTab(this.modalTransportMode);
+  }
+
   private setModalTransportMode(mode: 'direct' | 'cf_tunnel'): void {
+    this.closeLocalDevice();
     this.modalTransportMode = mode;
-    const directTab = document.getElementById('modal-transport-tab-direct');
-    const tunnelTab = document.getElementById('modal-transport-tab-tunnel');
+    this.selectTransportTab(mode);
     const jumpSection = document.getElementById('server-jump-host-section');
     const regionSection = document.getElementById('server-region-section');
     const cfAccessSection = document.getElementById('server-cf-access-section');
@@ -1708,9 +1771,6 @@ export class ServerList {
     const hostField = document.getElementById('server-host-field');
     const portField = document.getElementById('server-port-field');
     const portInput = document.getElementById('server-port') as HTMLInputElement | null;
-
-    directTab?.classList.toggle('auth-tab-active', mode === 'direct');
-    tunnelTab?.classList.toggle('auth-tab-active', mode === 'cf_tunnel');
 
     const isTunnel = mode === 'cf_tunnel';
     if (isTunnel) {
@@ -2036,6 +2096,7 @@ export class ServerList {
   }
 
   private async handleSubmit(): Promise<void> {
+    if (this.unmountDevice) return;
     if (this.listAccessDenied) return;
     const generation = this.modalGeneration;
     const editingServerId = this.editingServerId;

@@ -1,4 +1,4 @@
-// Explicit browser interop: node scripts/build-local.mjs --web && node tests/local-ssh.mjs
+// Explicit browser interop: pnpm run build:frontend && node scripts/build-local.mjs --web && node tests/local-ssh.mjs
 // No login item is installed. Both listeners and the generated OpenSSH account keys are temporary.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -9,6 +9,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, webkit } from '@playwright/test';
+import { installCloudPage, openEmbedded } from './local-embed.mjs';
 
 const temp = mkdtempSync(join(tmpdir(), 'cloudssh-local-'));
 const code = randomBytes(32).toString('base64url');
@@ -41,7 +42,9 @@ try {
   ].join('\n') + '\n');
   execFileSync('go', ['test', '-c', '-o', join(temp, 'fixture')], { cwd: go });
   server = spawn(sshd, ['-D', '-e', '-f', join(temp, 'sshd_config')], { stdio: 'ignore' });
-  for (const engine of process.argv.includes('--webkit') ? [chromium, webkit] : [chromium]) {
+  const cases = [[chromium, false], [chromium, true]];
+  if (process.argv.includes('--webkit')) cases.push([webkit, false]);
+  for (const [engine, embedded] of cases) {
     fixture = spawn(join(temp, 'fixture'), ['-test.v', '-test.run=^TestBrowserFixture$'], {
       env: { ...process.env, CLOUDSSH_LOCAL_TEST_PAIR: code, CLOUDSSH_LOCAL_TEST_PORT: String(port) },
     });
@@ -51,19 +54,25 @@ try {
       fixture.stdout.on('data', b => { if (b.toString().includes('fixture-listening')) { clearTimeout(timer); ready(); } });
     });
     browser = await engine.launch();
-    const page = await browser.newPage({ locale: 'en-US' });
+    const root = await browser.newPage({ locale: 'en-US', serviceWorkers: 'block' });
+    if (embedded) await installCloudPage(root);
+    let page = root;
     page.setDefaultTimeout(10000);
     const errors = [];
     page.on('pageerror', err => errors.push(err.message));
     const endpoints = new Set();
-    page.on('request', req => endpoints.add(req.url().split('?')[0]));
+    page.on('request', req => {
+      if (!embedded || req.url().startsWith('http:')) endpoints.add(req.url().split('?')[0]);
+    });
     page.on('websocket', ws => endpoints.add(ws.url()));
     try {
-      await page.goto(url);
+      if (embedded) page = await openEmbedded(root);
+      else await page.goto(url);
       await page.fill('.app-dialog__input', code);
       await page.click('.app-dialog__button--confirm');
       await page.waitForSelector('#host');
-      await page.reload();
+      if (embedded) page = await openEmbedded(root);
+      else await page.reload();
       await page.fill('#host', '127.0.0.1');
       await page.fill('#username', username);
       await page.fill('#password', 'not-a-real-password');
@@ -80,7 +89,8 @@ try {
       assert.ok((await page.locator('dialog[open]').innerText()).includes(fingerprint));
       await page.click('.app-dialog__button--cancel');
       await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
-      await page.reload();
+      if (embedded) page = await openEmbedded(root);
+      else await page.reload();
       await page.fill('#host', '192.168.1.77');
       await page.fill('#username', username);
       await page.click('#auth-tab-key');
@@ -93,8 +103,8 @@ try {
       await page.dblclick('[data-name="local-ssh-proof.txt"]');
       await page.getByText('CloudSSH local SFTP interop', { exact: true }).first().waitFor();
       await page.locator('.cm-content').click();
-      await page.keyboard.press('ControlOrMeta+a');
-      await page.keyboard.insertText('CloudSSH local write OK');
+      await root.keyboard.press('ControlOrMeta+a');
+      await root.keyboard.insertText('CloudSSH local write OK');
       await page.click('.remote-editor__button--save');
       for (let retry = 0; retry < 50; retry++) {
         if (readFileSync(join(temp, 'local-ssh-proof.txt'), 'utf8').includes('write OK')) break;
@@ -105,7 +115,7 @@ try {
       assert.deepEqual(errors, []);
       for (const endpoint of endpoints) assert.ok(endpoint.startsWith(url + '/') && !endpoint.includes('/api/') || endpoint === 'ws://127.0.0.1:37629/ssh', 'Unexpected network endpoint');
       assert.equal(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections')?.includes('encryptedCred')), false);
-      console.log(`${engine.name()}: paired browser, reload, private-only routing, rejected then accepted host, shell, SFTP read/write OK`);
+      console.log(`${engine.name()}${embedded ? ' embedded' : ''}: paired browser, reload, private-only routing, rejected then accepted host, shell, SFTP read/write OK`);
     } catch (error) {
       console.error({ errors, endpoints: [...endpoints].map(endpoint => new URL(endpoint).pathname),
         ui: await page.locator('.app-toast__message, [data-sftp-status-text], #status-text, #app-loading-error:visible').allTextContents() });

@@ -1,5 +1,6 @@
 @import './assets/fonts/fonts.css';
 @import './app-modal.css';
+@import './local-device.css';
 
 @tailwind base;
 @tailwind components;

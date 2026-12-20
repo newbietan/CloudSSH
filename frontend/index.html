@@ -695,7 +695,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             </div>
             <div class="server-settings-columns">
             <section class="server-settings-section" aria-labelledby="server-transport-label">
-            <div>
+            <div id="server-transport-selector">
               <label
                 id="server-transport-label"
                 class="block text-xs font-bold tracking-[0.1em] text-muted mb-2"
@@ -719,6 +719,15 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 >
                   Cloudflare 隧道
                 </button>
+                <button
+                  type="button"
+                  id="modal-transport-tab-local"
+                  class="auth-tab px-3 py-1 text-[11px] font-bold tracking-[0.1em] cursor-pointer transition-all"
+                  aria-controls="server-local-device"
+                  aria-pressed="false"
+                  data-i18n="local.title"
+                  hidden
+                >本地设备</button>
               </div>
             </div>
             <div class="ssh-endpoint-fields">
@@ -1052,6 +1061,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
             </div>
             <div id="server-ssh-expiry-section"></div>
             </fieldset>
+            <div id="server-local-device" hidden>
+              <div id="server-local-content"></div>
+            </div>
             <fieldset id="server-rdp-fields" class="server-kind-fields hidden" disabled></fieldset>
             </div>
             <div class="server-modal-actions">

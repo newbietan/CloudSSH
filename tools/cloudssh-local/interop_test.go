@@ -23,6 +23,9 @@ func TestBrowserFixture(t *testing.T) {
 	}
 	b := newBridge(t.TempDir(), func() {})
 	defer b.revoke()
+	if err := save(b.dir, "site", []byte("https://cloudssh.test")); err != nil {
+		t.Fatal(err)
+	}
 	if err := save(b.dir, "pair", digest(code)); err != nil {
 		t.Fatal(err)
 	}

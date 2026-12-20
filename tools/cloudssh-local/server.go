@@ -121,6 +121,7 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws://"+address+"; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'")
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	h.Set("Cross-Origin-Embedder-Policy", "require-corp")
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	// WebKit sends Origin: null on same-origin POST under no-referrer.
 	h.Set("Referrer-Policy", "same-origin")
@@ -130,7 +131,12 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
+	if r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		b.probe(w, r)
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Path != "/ssh" {
+		b.frameHeaders(h, r)
 		serveAsset(w, r.URL.Path)
 		return
 	}
