@@ -13,6 +13,10 @@ export default defineConfig(({ mode }) => {
     esbuild: {
       minifySyntax: false,
     },
+    define: {
+      __CLOUDSSH_LOCAL__: JSON.stringify(mode === 'local-ssh'),
+      __LOCAL_ARTIFACTS__: JSON.stringify(process.env.CLOUDSSH_LOCAL_ARTIFACTS ?? ''),
+    },
     plugins: isE2E ? [e2eApiIsolation()] : [],
     server: {
       // 本地全栈开发代理到 wrangler；E2E 不启动后端，API 由自动 fixture 拦截。

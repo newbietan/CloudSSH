@@ -1,0 +1,209 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+func device(t *testing.T) (*ecdsa.PrivateKey, string) {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(k.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k, base64.RawURLEncoding.EncodeToString(der)
+}
+
+func TestEndpointPolicy(t *testing.T) {
+	for _, host := range []string{"10.1.2.3", "192.168.100.2", "172.16.1.1", "172.31.255.254", "fd00:1::ff"} {
+		if _, ok := destination(host, 22); !ok {
+			t.Error(host)
+		}
+	}
+	for _, host := range []string{"localhost", "127.0.0.1", "::1", "169.254.169.254", "192.168.1.1:22", "192.168.01.1", "172.32.0.1", "172.15.0.1", "8.8.8.8", "::ffff:10.1.2.3", "fd00::1%en0", "fe80::1", "100.64.1.1", "0.0.0.0", "example.test", "::", "ff02::1"} {
+		if _, ok := destination(host, 22); ok {
+			t.Error(host)
+		}
+	}
+	for _, port := range []int{-1, 0, 65536, 23, 80, 443, 25, 465, 587, 110, 143, 993, 995, 3306, 5432, 6379, 9200, 11211, 27017, 5060} {
+		if _, ok := destination("10.0.0.1", port); ok {
+			t.Error(port)
+		}
+	}
+}
+
+func TestPairingAndHTTPBoundary(t *testing.T) {
+	b := newBridge(t.TempDir(), func() { t.Error("untrusted shutdown") })
+	defer func() { b.revoke() }()
+	post := func(host, source, path, key string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", path, strings.NewReader(key))
+		r.Host = host
+		if source != "" {
+			r.Header.Set("Origin", source)
+		}
+		r.Header.Set("Content-Type", "application/octet-stream")
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, r)
+		return w
+	}
+	code := secret()
+	if err := save(b.dir, "pair", digest(code)); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range [][3]string{{"evil.invalid", origin, "/pair"}, {address, "null", "/pair"}, {address, "", "/pair"}, {address, "https://evil.invalid", "/pair"}, {address, origin, "/pair?a=1"}, {address, origin, "/stop"}} {
+		w := post(test[0], test[1], test[2], code)
+		if w.Code != 403 || w.Header().Get("Access-Control-Allow-Origin") != "" || w.Header().Get("X-Frame-Options") != "DENY" {
+			t.Fatal(test, w.Code)
+		}
+	}
+	if post(address, origin, "/pair", secret()).Code != 403 {
+		t.Fatal("wrong code")
+	}
+	_, key := device(t)
+	payload := code + "\n" + key
+	w := post(address, origin, "/pair", payload)
+	if w.Code != 204 || post(address, origin, "/check", key).Code != 204 {
+		t.Fatal("pair failure")
+	}
+	if post(address, origin, "/pair", payload).Code != 403 {
+		t.Fatal("pair replay")
+	}
+	if err := save(b.dir, "pair", digest(code)); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-pairTTL - time.Minute)
+	if err := os.Chtimes(filepath.Join(b.dir, "pair"), past, past); err != nil {
+		t.Fatal(err)
+	}
+	if b.pair(payload) {
+		t.Fatal("expired pair")
+	}
+	if err := save(b.dir, "pair", digest(code)); err != nil {
+		t.Fatal(err)
+	}
+	previous := b.paired
+	_, newKey := device(t)
+	if !b.pair(code+"\n"+newKey) || previous.Err() == nil || post(address, origin, "/check", key).Code != 200 {
+		t.Fatal("rotation")
+	}
+}
+
+func TestBanner(t *testing.T) {
+	for _, s := range []string{"HTTP/1.0 200 OK\r\n", "SSH-1.5-bad\n", strings.Repeat("a", 256) + "\nSSH-2.0-OK\n", strings.Repeat("x\n", 32768) + "SSH-2.0-OK\n"} {
+		if _, ok := sshBanner(bufio.NewReader(strings.NewReader(s))); ok {
+			t.Error("invalid banner accepted")
+		}
+	}
+}
+
+func TestPairedRelay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b := newBridge(t.TempDir(), cancel)
+	defer b.revoke()
+	signer, key := device(t)
+	if err := save(b.dir, "browser", []byte(key)); err != nil {
+		t.Fatal(err)
+	}
+	server, client := net.Pipe()
+	defer server.Close()
+	b.dial = func(_ context.Context, network, addr string) (net.Conn, error) {
+		if network != "tcp" || addr != "10.2.3.4:2222" {
+			t.Error("unexpected destination", addr)
+		}
+		return client, nil
+	}
+	ts := httptest.NewServer(b)
+	defer ts.Close()
+	dial := func(source string) (*websocket.Conn, error) {
+		c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/ssh", &websocket.DialOptions{Host: address, HTTPHeader: http.Header{"Origin": []string{source}}})
+		return c, err
+	}
+	if c, err := dial("https://evil.invalid"); err == nil {
+		c.CloseNow()
+		t.Fatal("cross-origin upgrade")
+	}
+	for _, tc := range [][2]string{{secret(), "10.2.3.4"}, {key, "127.0.0.1"}, {key, "10.2.3.4"}} {
+		c, err := dial(origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.CloseNow()
+		_, nonce, err := c.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := digest("cloudssh-local-v1\n" + string(nonce) + "\n" + tc[1] + "\n2222")
+		r, s, err := ecdsa.Sign(rand.Reader, signer, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof := base64.RawURLEncoding.EncodeToString(append(r.FillBytes(make([]byte, 32)), s.FillBytes(make([]byte, 32))...))
+		if tc[0] != key {
+			proof = secret()
+		}
+		if verify(b.dir, secret(), tc[1], 2222, proof) || verify(b.dir, string(nonce), tc[1], 22, proof) {
+			t.Fatal("replay or target substitution")
+		}
+		payload, _ := json.Marshal(map[string]any{"host": tc[1], "proof": proof, "port": 2222})
+		if err = c.Write(ctx, websocket.MessageText, payload); err != nil {
+			t.Fatal(err)
+		}
+		_, msg, err := c.Read(ctx)
+		if tc[0] != key || tc[1] == "127.0.0.1" {
+			if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Fatal("upgrade not rejected", err)
+			}
+			continue
+		}
+		if err != nil || string(msg) != "open" {
+			t.Fatal(err)
+		}
+		if err := c.Write(ctx, websocket.MessageBinary, []byte(clientHello)); err != nil {
+			t.Fatal(err)
+		}
+		server.SetDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, len(clientHello))
+		if _, err = io.ReadFull(server, buf); err != nil || string(buf) != clientHello {
+			t.Fatal("unexpected bytes", err)
+		}
+		if _, err = io.WriteString(server, "welcome\nSSH-2.0-test\r\nnext"); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"SSH-2.0-test\r\n", "next"} {
+			k, v, err := c.Read(ctx)
+			if err != nil || k != websocket.MessageBinary || string(v) != want {
+				t.Fatal("wrong data", err)
+			}
+			if err = c.Write(ctx, websocket.MessageText, []byte("ack")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = c.Write(ctx, websocket.MessageBinary, []byte("abc")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.ReadFull(server, buf[:3]); err != nil || string(buf[:3]) != "abc" {
+			t.Fatal("wrong data", err)
+		}
+	}
+}

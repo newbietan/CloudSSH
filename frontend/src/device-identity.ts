@@ -90,6 +90,18 @@ function bufferToBase64Url(buffer: ArrayBuffer): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
+/** Local app runs on its own loopback origin and has an independent IndexedDB. */
+export async function signLocalDestination(nonce: string, host: string, port: number): Promise<string> {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(nonce) || !/^[0-9a-fA-F:.]+$/.test(host)) {
+    throw new Error('Invalid local connection challenge');
+  }
+  const { privateKey } = await loadOrCreateKeyPair();
+  const message = `cloudssh-local-v1\n${nonce}\n${host}\n${port}`;
+  return bufferToBase64Url(await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, privateKey, new TextEncoder().encode(message)
+  ));
+}
+
 function randomNonce(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   let hex = '';

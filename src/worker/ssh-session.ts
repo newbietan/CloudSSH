@@ -147,6 +147,8 @@ interface ReceiveKeys {
 export type SSHSessionClient = Pick<WebSocket, 'send' | 'close' | 'readyState'>;
 
 export interface SSHSessionOptions {
+  /** Optional first-contact gate, after signature verification but before user authentication. */
+  confirmFirstHostKey?: (fingerprint: string, keyType: string) => Promise<boolean>;
   /** Tunnel hops authenticate without allocating a PTY, Shell, SFTP, or Agent. */
   openShellOnAuth?: boolean;
   /** Only the final nested session owns the browser WebSocket lifecycle. */
@@ -174,7 +176,8 @@ export class SSHSession {
   private readonly terminalContextDecoder = new TextDecoder();
   private ws: SSHSessionClient;
   private mcpContextExpiresAt = 0;
-  private sftpWs: WebSocket | null = null;
+  private sftpWs: SSHSessionClient | null = null;
+  private readonly confirmFirstHostKey?: SSHSessionOptions['confirmFirstHostKey'];
   private socket: any;
   private config: SSHConnectionConfig;
   private sftpAttachUrl?: string;
@@ -372,6 +375,7 @@ export class SSHSession {
     this.githubId = githubId || null;
     this.openShellOnAuth = options.openShellOnAuth !== false;
     this.ownsWebSocket = options.ownsWebSocket !== false;
+    this.confirmFirstHostKey = options.confirmFirstHostKey;
     this.allowKeyboardInteractive = options.allowKeyboardInteractive !== false;
     this.allowHostKeyMutation = options.allowHostKeyMutation !== false &&
       config.sessionPolicy?.allowHostKeyMutation !== false;
@@ -510,7 +514,7 @@ export class SSHSession {
     return opened;
   }
 
-  attachSFTPWebSocket(ws: WebSocket): void {
+  attachSFTPWebSocket(ws: SSHSessionClient): void {
     if (this.sftpWs && this.sftpWs !== ws) {
       try {
         this.sftpWs.close(1000, 'Replaced by new SFTP WebSocket');
@@ -526,7 +530,7 @@ export class SSHSession {
     }
   }
 
-  detachSFTPWebSocket(ws: WebSocket, closeChannel: boolean = true): void {
+  detachSFTPWebSocket(ws: SSHSessionClient, closeChannel: boolean = true): void {
     if (this.sftpWs === ws) {
       this.sftpWs = null;
       if (closeChannel) {
@@ -1346,6 +1350,12 @@ export class SSHSession {
       }
       this.hostKeyType = presentedKey.keyType;
       this.hostKeyFingerprint = await fingerprintHostKey(presentedKey.publicKeyBlob);
+      if (!this.closed && !this.isRekeying && !this.config.expectedFingerprint &&
+          this.confirmFirstHostKey &&
+          !(await this.confirmFirstHostKey(this.hostKeyFingerprint, this.hostKeyType))) {
+        this.close(true);
+        return;
+      }
       if (this.closed || !this.finalizeHostKeyTrust()) return;
       this.acceptedHostKeyFingerprint ??= this.hostKeyFingerprint;
       this.sendDebug(`Host key fingerprint: ${this.hostKeyFingerprint} (${this.hostKeyType})`);

@@ -120,7 +120,9 @@ export async function saveKnownHost(
 }
 
 /** Prefer the authenticated cloud record; old local string pins still carry full trust. */
-export async function loadKnownHost(host: string, port: number): Promise<KnownHostRecord | null> {
+export async function loadKnownHost(host: string, port: number, localOnly = false): Promise<KnownHostRecord | null> {
+  // Never disclose a loopback workspace target to a server API. Corrupt pins must fail closed.
+  if (localOnly) return readLocalRecord(localRecords(), `${host}:${port}`);
   try {
     const response = await fetch(`/api/known-hosts?host=${encodeURIComponent(host)}&port=${port}`);
     if (response.ok) {

@@ -3,6 +3,7 @@ import { copyTextToClipboard } from './clipboard';
 import { maskIPAddress } from './host-display';
 import { t } from './i18n';
 import { getNetworkQuality } from './network-quality';
+import { LOCAL_APP } from './local-session';
 import { SFTPPanel } from './sftp-panel';
 import { SSHTerminal, type SSHHostInfo, type TerminalSelectionAnchor } from './terminal';
 import { notify } from './ui-feedback';
@@ -837,11 +838,12 @@ export class TabManager {
         const latencyItems: { label: string; quality: string }[] = [];
         if (tab.cfLatency !== undefined) {
           latencyItems.push({
-            label: `CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
+            label: LOCAL_APP ? `${t('local.title')}: ${tab.cfLatency}ms` :
+              `CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
             quality: getNetworkQuality(tab.cfLatency, 'cf'),
           });
         }
-        if (tab.wsLatency !== undefined) {
+        if (!LOCAL_APP && tab.wsLatency !== undefined) {
           latencyItems.push({
             label: `RTT: ${tab.wsLatency}ms`,
             quality: getNetworkQuality(tab.wsLatency, 'ws'),

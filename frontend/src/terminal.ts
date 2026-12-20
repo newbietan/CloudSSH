@@ -1,4 +1,5 @@
 import { FitAddon } from '@xterm/addon-fit';
+import { LOCAL_APP, localSocket, type SessionSocket } from './local-session';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
@@ -157,7 +158,7 @@ export class SSHTerminal {
   private webglAddon: WebglAddon | null = null;
   private webglUnavailable = false;
   private searchAddon: SearchAddon;
-  private ws: WebSocket | null = null;
+  private ws: SessionSocket | null = null;
   private authChallengeDialog: AuthChallengeDialog | null = null;
   private container: HTMLElement;
   private disposables: { dispose(): void }[] = [];
@@ -217,7 +218,7 @@ export class SSHTerminal {
   private imeConfirmEnter = false;
   private viewportRestoreFrame: number | null = null;
   private readonly mobileConnectionRecoveryEnabled: boolean;
-  private pendingHostKeyChangeSocket: WebSocket | null = null;
+  private pendingHostKeyChangeSocket: SessionSocket | null = null;
   private activeSessionId: string | null = null;
   private activeResumeToken: string | null = null;
   /** 分享会话专用：断线后只走秒级恢复路径，失败则宣告分享结束。 */
@@ -593,7 +594,8 @@ export class SSHTerminal {
     return { session: this.activeSessionId, serverId: this.lastHostInfo.serverId };
   }
 
-  getSFTPWebSocketUrl(): string | null {
+  getSFTPWebSocketUrl(): string | (() => SessionSocket) | null {
+    if (LOCAL_APP) return this.sessionReady ? this.ws?.openSftp ?? null : null;
     return this.sftpAttachUrl;
   }
 
@@ -729,7 +731,7 @@ export class SSHTerminal {
     else this.remoteCopy?.suspend();
   }
 
-  private enableRemoteCopy(socket: WebSocket): void {
+  private enableRemoteCopy(socket: SessionSocket): void {
     if (!this.allowRemoteCopy || this.resumeOnlyMode || this.remoteCopy) return;
     // Sibling of xterm: clicking the action doesn't trigger terminal selection/input.
     this.remoteCopy = new TerminalRemoteCopy(
@@ -912,7 +914,7 @@ export class SSHTerminal {
     }
   }
 
-  private async handleChangedHostKey(socket: WebSocket, message: unknown): Promise<void> {
+  private async handleChangedHostKey(socket: SessionSocket, message: unknown): Promise<void> {
     const hostKey = normalizeChangedHostKeyMessage(message);
     if (!hostKey || this.resumeOnlyMode || socket !== this.ws || this.pendingHostKeyChangeSocket === socket) return;
 
@@ -982,7 +984,7 @@ export class SSHTerminal {
   }
 
   private async reconnectAfterHostKeyDecision(
-    previousSocket: WebSocket, hostKey: ChangedHostKeyMessage, verifyLegacyRsa = false
+    previousSocket: SessionSocket, hostKey: ChangedHostKeyMessage, verifyLegacyRsa = false
   ): Promise<void> {
     if (this.ws !== previousSocket) return;
     this.reconnectAttempts = 0;
@@ -1045,14 +1047,16 @@ export class SSHTerminal {
     }
 
     return new Promise((resolve, reject) => {
-      const socket = new WebSocket(wsUrl.toString());
+      const socket: SessionSocket = LOCAL_APP
+        ? localSocket(config.host, config.port)
+        : new WebSocket(wsUrl.toString());
       this.ws = socket;
       socket.binaryType = 'arraybuffer';
 
       socket.onopen = () => {
         socket.onopen = null;
         if (socket !== this.ws) return;
-        this.terminal.writeln(`\x1b[32m[+] ${t('terminal.wsSendingCredentials')}\x1b[0m`);
+        this.terminal.writeln(`\x1b[32m[+] ${t(LOCAL_APP ? 'local.title' : 'terminal.wsSendingCredentials')}\x1b[0m`);
         socket.send(
           JSON.stringify({
             host: config.host,
@@ -1356,7 +1360,7 @@ export class SSHTerminal {
     );
   }
 
-  private handleAuthChallenge(socket: WebSocket, payload: unknown): void {
+  private handleAuthChallenge(socket: SessionSocket, payload: unknown): void {
     if (socket !== this.ws) return;
 
     const challengeTarget =
@@ -1401,7 +1405,7 @@ export class SSHTerminal {
     }
   }
 
-  private rejectAuthChallenge(socket: WebSocket, payload: unknown): void {
+  private rejectAuthChallenge(socket: SessionSocket, payload: unknown): void {
     if (socket !== this.ws) return;
     this.canReconnect = false;
     this.clearReconnectTimeout();
@@ -1655,7 +1659,7 @@ export class SSHTerminal {
     }
   }
 
-  private recoverUnresponsiveConnection(socket: WebSocket): void {
+  private recoverUnresponsiveConnection(socket: SessionSocket): void {
     if (socket !== this.ws) return;
     this.terminal.writeln(`\x1b[31m[!] ${t('terminal.resumeStale')}\x1b[0m`);
     const event = new CloseEvent('close', {
@@ -1803,7 +1807,7 @@ export class SSHTerminal {
   }
 
   private async tryResumeSession(): Promise<boolean> {
-    if (!this.activeSessionId || !this.activeResumeToken) return false;
+    if (LOCAL_APP || !this.activeSessionId || !this.activeResumeToken) return false;
     try {
       const params = new URLSearchParams({
         session: this.activeSessionId,

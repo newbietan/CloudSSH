@@ -3,6 +3,9 @@ import type { AppConfig } from './app-bootstrap';
 import { onLocaleChange, t, translateDocument } from './i18n';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { loadKnownHost } from './known-hosts';
+import { LOCAL_APP } from './local-session';
+import { localAddress } from '../../src/local-protocol';
+import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
 import { parsePort } from './port';
 import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
 import { stretchAdminPassword } from './password-stretch';
@@ -128,6 +131,12 @@ export class ConnectionForm {
     }
 
     this.render();
+    if (LOCAL_APP) {
+      document.getElementById('anon-region')?.parentElement?.remove();
+      const remember = document.getElementById('remember-me') as HTMLInputElement;
+      remember.disabled = true;
+      remember.parentElement!.style.display = 'none';
+    }
     this.applyCfSshCaAvailability();
     void this.loadSavedCredentials();
     if (this.cfSshCaEnabled && config.cfAccessEmail) {
@@ -854,7 +863,8 @@ export class ConnectionForm {
     const connectButton = document.getElementById('connect-btn') as HTMLButtonElement;
     if (connectButton.disabled) return;
     const hostInput = (document.getElementById('host') as HTMLInputElement).value;
-    const host = hostInput.replace(/^\[|\]$/g, '').trim();
+    const address = hostInput.replace(/^\[|\]$/g, '').trim();
+    const host = LOCAL_APP ? localAddress(address) ?? '' : address;
     const portInput = document.getElementById('port') as HTMLInputElement;
     const port = parsePort(portInput.value);
     const username = (document.getElementById('username') as HTMLInputElement).value;
@@ -865,7 +875,11 @@ export class ConnectionForm {
     const authMethod = this.authMode === 'password' ? 'password' : this.authMode === 'none' ? 'none' : 'publickey';
     let certificate: string | undefined;
 
-    let remember = (document.getElementById('remember-me') as HTMLInputElement).checked;
+    if (LOCAL_APP && (!host || (port !== null && isRestrictedTcpPort(port)))) {
+      notify(t('local.target'), { variant: 'warning' });
+      return;
+    }
+    let remember = !LOCAL_APP && (document.getElementById('remember-me') as HTMLInputElement).checked;
     // 匿名路径区域选择（仅作为 manual override；系统不会对此路径自动推断）
     const anonRegionSelect = document.getElementById('anon-region') as HTMLSelectElement | null;
     const regionValue = anonRegionSelect ? anonRegionSelect.value : '';
@@ -1038,7 +1052,7 @@ export class ConnectionForm {
 
     try {
       // 加载已知主机指纹（TOFU 验证）
-      const knownHost = await loadKnownHost(host, port);
+      const knownHost = await loadKnownHost(host, port, LOCAL_APP);
       if (!tab.containerEl.isConnected) return;
 
       await tab.terminal.connect({

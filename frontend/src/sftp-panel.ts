@@ -1,5 +1,6 @@
 import { buildArchiveFilename, SFTP_ARCHIVE_POLICY } from '../../src/sftp-download-policy';
 import { getSFTPUploadPolicy } from '../../src/sftp-upload-policy';
+import type { SessionSocket } from './local-session';
 import {
   type ActiveEditorSession,
   type EditReadErrorCode,
@@ -43,7 +44,7 @@ export interface SFTPFileEntry {
   isLink: boolean;
 }
 
-export type GetSFTPWebSocketUrlFn = () => string | null;
+export type GetSFTPWebSocketUrlFn = () => string | (() => SessionSocket) | null;
 
 const DOWNLOAD_URL_REVOKE_DELAY_MS = 1000;
 const SFTP_HEARTBEAT_INTERVAL_MS = 30000;
@@ -94,7 +95,7 @@ export class SFTPPanel {
   private readonly layoutChanged = () => { if (!this.mobileLayout.matches) this.setMultiSelect(false); };
   private pendingDeleteCount = 0;
   private getWebSocketUrl: GetSFTPWebSocketUrlFn;
-  private ws: WebSocket | null = null;
+  private ws: SessionSocket | null = null;
   private connectingPromise: Promise<void> | null = null;
   private sftpWsRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingSends: (string | ArrayBuffer | Uint8Array)[] = [];
@@ -661,7 +662,7 @@ export class SFTPPanel {
     }
 
     this.connectingPromise = new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
+      const ws = typeof wsUrl === 'function' ? wsUrl() : new WebSocket(wsUrl);
       this.ws = ws;
       ws.binaryType = 'arraybuffer';
 

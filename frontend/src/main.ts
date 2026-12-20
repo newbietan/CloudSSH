@@ -7,6 +7,8 @@ import { ConnectionForm } from './auth-form';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
+import { LOCAL_APP, pairLocalBrowser } from './local-session';
+import { initLocalSetup } from './local-setup';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
 import { ServerList } from './server-list';
@@ -318,6 +320,8 @@ function showAuthSection(): boolean {
   document.getElementById('server-modal')!.classList.add('hidden');
   document.getElementById('server-modal')!.classList.remove('flex');
 
+  document.getElementById('local-anonymous-btn')?.classList.toggle('hidden',
+    appConfig.githubAuthRequired || appConfig.authMode === 'password');
   // 匿名模式/退出登录：隐藏 AI Agent 按钮（桌面分段条与移动端菜单）
   document.getElementById('agent-toggle-btn')?.classList.add('hidden');
   document.getElementById('mobile-agent-btn')?.classList.add('hidden');
@@ -1090,6 +1094,40 @@ async function init(): Promise<void> {
     copyrightYearSpan.textContent = new Date().getFullYear().toString();
   }
 
+  if (LOCAL_APP) {
+    // No cloud auth, route parsing, service worker, deep links or credential import on loopback.
+    const error = document.getElementById('app-loading-error')!;
+    const retry = document.getElementById('app-loading-retry') as HTMLButtonElement;
+    const pair = async () => {
+      retry.disabled = true;
+      try {
+        if (await pairLocalBrowser()) {
+          appConfig = { authMode: 'anonymous', githubAuthEnabled: false,
+            githubAuthRequired: false, turnstileEnabled: false };
+          showAuthSection();
+          const title = document.querySelector<HTMLElement>('.auth-connection-title')!;
+          title.dataset.i18n = 'local.title';
+          title.textContent = t('local.title');
+          const note = document.createElement('p');
+          note.className = 'text-muted text-xs leading-relaxed mb-4';
+          note.dataset.i18n = 'local.scope';
+          note.textContent = t('local.scope');
+          document.getElementById('connection-form-container')!.before(note);
+          document.title = 'CloudSSH Local';
+          finishAppLoading();
+          return;
+        }
+      } catch { /* Storage or pairing unavailable: never fall through to cloud mode. */ }
+      document.getElementById('app-loading-status')!.classList.add('hidden');
+      error.querySelector('p')!.textContent = t('local.pairFailed');
+      error.classList.remove('hidden');
+      retry.disabled = false;
+    };
+    retry.addEventListener('click', () => void pair());
+    await pair();
+    return;
+  }
+
   const shareToken = takeShareTokenFromLocation();
   if (shareToken) {
     renderShareLanding(shareToken, showSharedTerminal);
@@ -1116,6 +1154,7 @@ async function init(): Promise<void> {
   consumeAdminSetupRoute();
   window.addEventListener('hashchange', consumeAdminSetupRoute);
 
+  initLocalSetup();
   const loadingStatus = document.getElementById('app-loading-status')!;
   const loadingError = document.getElementById('app-loading-error')!;
   const retryButton = document.getElementById('app-loading-retry') as HTMLButtonElement;
