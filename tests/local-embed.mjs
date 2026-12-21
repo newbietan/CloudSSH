@@ -59,7 +59,12 @@ export async function checkInventory(page, phrase) {
   await preview.locator('#device-edit-dialog button[type="submit"]').click();
   await preview.locator('.device-card .server-card-title').getByText('Lab Renamed', { exact: true }).waitFor();
   await preview.locator('.device-card .device-tags').getByText('#edited', { exact: true }).waitFor();
-  // Direct connect from /devices promotes to full-viewport terminal overlay and reaches real shell.
+  // Wrong passphrase does not dial or open a session; valid passphrase promotes to full-viewport terminal.
+  await preview.locator('.device-card .local-saved-connect').click();
+  await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
+  await preview.locator('#app-dialog-input').fill('incorrect passphrase');
+  await preview.locator('#app-dialog-input').press('Enter');
+  await preview.locator('[role="alert"] .app-toast__message').waitFor({ state: 'visible' });
   await preview.locator('.device-card .local-saved-connect').click();
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
   await preview.locator('#app-dialog-input').fill(phrase);
@@ -68,6 +73,10 @@ export async function checkInventory(page, phrase) {
   await preview.locator('.tab-dot-connected').waitFor({ state: 'attached' });
   await preview.locator('#disconnect-btn').click();
   await page.waitForFunction(() => !document.querySelector('#server-local-cards')?.classList.contains('local-device-session'));
+  await preview.locator('.device-card .local-saved-remove').click();
+  await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
+  await preview.locator('dialog[open] .app-dialog__button--confirm').click();
+  await preview.locator('[data-i18n="local.noLan"]').waitFor();
   await page.uncheck('#show-local-devices');
   await panel.waitFor({ state: 'detached' });
 }
@@ -75,10 +84,13 @@ export async function checkInventory(page, phrase) {
 export async function checkRememberLabel(page, device) {
   const label = device.locator('label[for="remember-me"]');
   const remember = device.locator('#remember-me');
-  for (const [locale, title, explanation] of [
-    ['zh-CN', '记住设备', '（同一浏览器中使用此站点的人也可连接，请只在个人设备上保存。）'],
-    ['zh-TW', '記住裝置', '（使用同一瀏覽器開啟此網站的其他人也能連線，請只在個人裝置上儲存。）'],
-    ['en-US', 'Remember device', ' (Others using this site in the same browser can also connect. Save only on a personal device.)'],
+  const submit = device.locator('#connect-btn [data-i18n]');
+  assert.equal(await device.locator('#device-remember-name').isVisible(), true);
+  assert.equal(await device.locator('#device-remember-tags').isVisible(), true);
+  for (const [locale, title, explanation, connectText, saveConnectText] of [
+    ['zh-CN', '记住设备', '（同一浏览器中使用此站点的人也可连接，请只在个人设备上保存。）', '建立连接', '保存设备并连接'],
+    ['zh-TW', '記住裝置', '（使用同一瀏覽器開啟此網站的其他人也能連線，請只在個人裝置上儲存。）', '建立連線', '儲存裝置並連線'],
+    ['en-US', 'Remember device', ' (Others using this site in the same browser can also connect. Save only on a personal device.)', 'Connect', 'Save device & connect'],
   ]) {
     await page.locator('.local-device-frame').evaluate((node, locale) => {
       node.contentWindow.postMessage({ type: 'cloudssh-local-display', locale }, 'http://127.0.0.1:37629');
@@ -88,14 +100,17 @@ export async function checkRememberLabel(page, device) {
       await device.click('#auth-tab-' + mode);
       assert.equal(await remember.isChecked(), false);
       assert.equal(await label.innerText(), title);
+      assert.equal(await submit.textContent(), connectText);
       await label.click();
       assert.equal(await remember.isChecked(), true);
       assert.equal(await label.innerText(), title + explanation);
+      assert.equal(await submit.textContent(), saveConnectText);
       assert.equal(await label.evaluate(el => el.scrollWidth <= el.clientWidth), true);
     }
   }
   await remember.uncheck();
   assert.equal(await label.innerText(), 'Remember device');
+  assert.equal(await submit.textContent(), 'Connect');
 }
 
 export async function openEmbedded(page, index = 0) {

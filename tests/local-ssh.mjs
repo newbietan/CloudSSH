@@ -140,48 +140,44 @@ try {
       assert.equal(approvals, 2);
       {
         await page.waitForSelector('#local-saved .local-saved-use', { state: 'attached' });
-        if (embedded) page = await openEmbedded(root, 1);
-        else await page.reload();
-        await page.click('#local-saved .local-saved-use');
-        assert.equal(await page.inputValue('#private-key'), '');
         if (embedded) {
-          await page.click('#connect-btn');
-          await enter('incorrect passphrase');
-          await page.waitForFunction(() => !document.querySelector('#connect-btn').disabled);
-          assert.equal(approvals, 2);
-        }
-        await page.click('.local-saved-connect');
-        if (embedded) await enter(phrase);
-        await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
-        assert.equal(approvals, 3);
-        if (embedded) await checkInventory(root, phrase);
-        assert.equal(approvals, embedded ? 4 : 3);
-        if (embedded) page = await openEmbedded(root, 1);
-        else await page.reload();
-        if (embedded) {
-          assert.equal(await page.locator('#local-saved .server-card-title').innerText(), 'Lab Renamed');
-        }
-        if (engine === chromium && !embedded) {
-          // Simulate a different machine previously occupying this LAN address.
-          // Using a remembered credential must not bypass a changed host pin.
-          const previous = execFileSync('ssh-keygen', ['-lf', join(temp, 'client.pub')], { encoding: 'utf8' }).split(' ')[1];
-          const pin = () => page.evaluate(() =>
-            JSON.parse(localStorage.getItem('cloudssh_known_hosts'))['192.168.1.77:22']);
-          assert.equal(await pin(), fingerprint);
-          await page.evaluate(old => {
-            localStorage.setItem('cloudssh_known_hosts', JSON.stringify({ '192.168.1.77:22': old }));
-          }, previous);
-          await page.click('.local-saved-connect');
-          const warning = await page.locator('dialog[open]').innerText();
-          assert.ok(warning.includes(previous) && warning.includes(fingerprint));
-          await page.click('dialog[open] .app-dialog__button--cancel');
-          await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
-          assert.equal(await pin(), previous);
+          // Local terminal inside Add Server hides the outer modal header bar.
+          assert.equal(await root.locator('#server-modal .server-modal-header').isVisible(), false);
+          // Re-opening Add Server -> Local Devices keeps saved cards hidden; User Space switch owns them.
+          page = await openEmbedded(root, 1);
+          assert.equal(await page.locator('#local-saved').isVisible(), false);
+          await checkInventory(root, phrase);
+          assert.equal(approvals, 3);
+        } else {
           await page.reload();
+          await page.click('#local-saved .local-saved-use');
+          assert.equal(await page.inputValue('#private-key'), '');
+          await page.click('.local-saved-connect');
+          await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
+          assert.equal(approvals, 3);
+          await page.reload();
+          if (engine === chromium) {
+            // Simulate a different machine previously occupying this LAN address.
+            // Using a remembered credential must not bypass a changed host pin.
+            const previous = execFileSync('ssh-keygen', ['-lf', join(temp, 'client.pub')], { encoding: 'utf8' }).split(' ')[1];
+            const pin = () => page.evaluate(() =>
+              JSON.parse(localStorage.getItem('cloudssh_known_hosts'))['192.168.1.77:22']);
+            assert.equal(await pin(), fingerprint);
+            await page.evaluate(old => {
+              localStorage.setItem('cloudssh_known_hosts', JSON.stringify({ '192.168.1.77:22': old }));
+            }, previous);
+            await page.click('.local-saved-connect');
+            const warning = await page.locator('dialog[open]').innerText();
+            assert.ok(warning.includes(previous) && warning.includes(fingerprint));
+            await page.click('dialog[open] .app-dialog__button--cancel');
+            await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
+            assert.equal(await pin(), previous);
+            await page.reload();
+          }
+          await page.click('.local-saved-remove');
+          await page.click('dialog[open] .app-dialog__button--confirm');
+          await page.waitForSelector('.local-saved-use', { state: 'detached' });
         }
-        await page.click('.local-saved-remove');
-        await page.click('dialog[open] .app-dialog__button--confirm');
-        await page.waitForSelector('.local-saved-use', { state: 'detached' });
         assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('PRIVATE KEY')), false);
       }
       if (engine === chromium && !embedded) {

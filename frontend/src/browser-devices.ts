@@ -28,7 +28,7 @@ export class BrowserDevices {
           const content = document.createElement('div');
           this.host.replaceChildren(content);
           this.host.hidden = false;
-          this.unmount = mountLocalDevice(content, this.host, true);
+          this.unmount = mountLocalDevice(content, this.host, 'cards');
         }
       }
       this.render();

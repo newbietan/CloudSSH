@@ -11,6 +11,7 @@ export const zhTW = {
   'local.download': '下載 {name}',
   'local.find': '在最近成功的建置中下載 {name}',
   'local.rememberDevice': '記住裝置',
+  'local.saveAndConnect': '儲存裝置並連線',
   'local.useNew': '已選加密憑證 · 改為手動輸入',
   'local.saved': '已儲存的本機裝置',
   'local.savedOk': '已儲存到此瀏覽器',

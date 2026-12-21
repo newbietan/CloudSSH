@@ -13,17 +13,23 @@ export function deviceFields(prefix: string) {
   function field(kind: 'name' | 'tags', max: number) {
     const label = document.createElement('label');
     label.className = 'block text-xs text-muted min-w-0';
+    const caption = document.createElement('span');
+    caption.className = 'block mb-2';
+    const title = localizedElement('span', kind === 'name' ? 'server.name' : 'server.tags');
+    title.className = 'font-bold tracking-[0.1em]';
+    const optional = localizedElement('span', 'common.optional');
+    optional.className = 'text-[10px] opacity-70';
+    caption.append(title, ' · ', optional);
     const input = document.createElement('input');
     input.type = 'text';
     input.autocomplete = 'off';
     input.maxLength = max;
-    input.className = 'terminal-input block text-[13px] w-full mt-2';
+    input.className = 'terminal-input block text-[13px] w-full';
     input.id = prefix + '-' + kind;
     const placeholder = kind === 'name' ? 'server.namePlaceholder' : 'server.tagsPlaceholder';
     input.dataset.i18nPlaceholder = placeholder;
     input.placeholder = t(placeholder);
-    label.append(localizedElement('span', kind === 'name' ? 'server.name' : 'server.tags'), ' · ',
-      localizedElement('span', 'common.optional'), input);
+    label.append(caption, input);
     fields.append(label);
     return input;
   }

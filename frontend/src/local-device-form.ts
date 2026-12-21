@@ -117,9 +117,10 @@ export class BrowserDeviceForm {
     label.replaceChildren(localizedElement('span', 'local.rememberDevice'), hint);
     this.useNew.type = 'button';
     this.useNew.className = 'local-use-new text-xs text-primary underline';
-    this.remember.parentElement!.after(this.useNew, this.details.fields);
+    this.remember.form!.prepend(this.details.fields);
+    this.remember.parentElement!.after(this.useNew);
     this.useNew.addEventListener('click', () => this.clear());
-    this.remember.addEventListener('change', () => this.syncDetails());
+    this.remember.addEventListener('change', () => this.syncSaveState());
     for (const id of ['host', 'port', 'username']) {
       document.getElementById(id)!.addEventListener('input', () => {
         if (this.selected || this.chosenName) this.details.fill({});
@@ -133,9 +134,16 @@ export class BrowserDeviceForm {
 
   get usingSaved(): boolean { return !!this.selected; }
 
-  private syncDetails(): void {
-    const show = !this.selected && this.remember.checked && !this.remember.parentElement!.hidden;
-    this.details.fields.hidden = !show;
+  private syncSaveState(): void {
+    const rememberHidden = this.remember.parentElement!.hidden;
+    this.details.fields.hidden = rememberHidden;
+    const willSave = !this.selected && this.remember.checked && !rememberHidden;
+    const connectLabel = document.querySelector<HTMLElement>('#connect-btn [data-i18n]');
+    if (connectLabel) {
+      const key = willSave ? 'local.saveAndConnect' : 'auth.execute';
+      connectLabel.dataset.i18n = key;
+      connectLabel.textContent = t(key);
+    }
   }
 
   private clear(): void {
@@ -146,14 +154,13 @@ export class BrowserDeviceForm {
     for (const id of ['auth-password-section', 'auth-key-section']) {
       document.getElementById(id)!.hidden = false;
     }
-    this.syncDetails();
+    this.syncSaveState();
   }
 
   reset(): void {
     this.clear();
     this.remember.checked = false;
-    this.details.fill({});
-    this.syncDetails();
+    this.syncSaveState();
   }
 
   async refresh(): Promise<void> {
@@ -184,11 +191,11 @@ export class BrowserDeviceForm {
         this.details.fill(row);
         this.chosenName = row.name;
         if (!row.secret) {
-          this.syncDetails();
+          this.syncSaveState();
           return;
         }
         if (legacy) {
-          this.syncDetails();
+          this.syncSaveState();
           // Only restore the endpoint. New authorization to save is opt-in.
           notify(t('local.reenter'), { variant: 'info' });
           document.getElementById(row.authMethod === 'password' ? 'password' : 'private-key')?.focus();
@@ -197,7 +204,7 @@ export class BrowserDeviceForm {
         this.selected = { id: row.id, savedAt: row.savedAt, name: row.name };
         this.remember.parentElement!.style.display = 'none';
         this.useNew.hidden = false;
-        this.details.fields.hidden = true;
+        this.syncSaveState();
         document.getElementById('auth-password-section')!.hidden = true;
         document.getElementById('auth-key-section')!.hidden = true;
         document.getElementById('connect-btn')!.focus();
@@ -233,9 +240,9 @@ export class BrowserDeviceForm {
   async prepare(target: LocalTarget, entered: string): Promise<LocalLogin | null> {
     const selected = this.selected;
     const save = !selected && this.remember.checked;
-    const details = save ? this.details.read() : undefined;
+    const details = this.details.read();
     const detailsKey = save ? JSON.stringify(details) : '';
-    const label = selected?.name || details?.name || this.chosenName;
+    const label = selected?.name || details.name || this.chosenName;
     const site = localSite();
     try {
       let value = entered;

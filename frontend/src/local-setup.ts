@@ -45,8 +45,16 @@ function installation(): HTMLElement {
   return body;
 }
 
+export type LocalMountMode = 'dialog' | 'add' | 'cards';
+
 /** Invoked only after an explicit click. No cloud API or SSH fields are involved. */
-export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, cards = false): () => void {
+export function mountLocalDevice(
+  container: HTMLElement,
+  modal: HTMLElement,
+  mode: LocalMountMode = 'dialog'
+): () => void {
+  const cards = mode === 'cards';
+  const hideSaved = mode === 'add';
   if (!supportsLocalDevice()) return () => {};
   const events = new AbortController();
   const bar = document.createElement('div');
@@ -128,15 +136,20 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, car
     modal.classList.toggle('local-device-dialog', overlayDialog);
     if (data.terminal || overlayDialog) {
       frame.style.removeProperty('height');
+      frame.style.removeProperty('min-height');
+    } else if (cards) {
+      frame.style.removeProperty('height');
+      frame.style.minHeight = `${Math.max(32, Math.min(1400, Math.ceil(data.height)))}px`;
     } else {
-      frame.style.height = `${Math.max(cards ? 32 : 240, Math.min(1400, Math.ceil(data.height)))}px`;
+      frame.style.removeProperty('min-height');
+      frame.style.height = `${Math.max(240, Math.min(1400, Math.ceil(data.height)))}px`;
     }
     if (cards && [1, 2, 3].includes(data.span)) {
       modal.style.setProperty('--card-span', String(data.span));
     }
     if (cards) return;
     const heading = modal.querySelector<HTMLElement>('#modal-title');
-    if (heading) heading.textContent = t(data.terminal ? 'local.title' : 'server.add');
+    if (heading) heading.textContent = t('server.add');
   }, { signal: events.signal });
 
   async function check(): Promise<void> {
@@ -202,7 +215,7 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, car
     const columns = window.innerWidth >= 1024 ? 3 : window.innerWidth >= 768 ? 2 : 1;
     frame.contentWindow?.postMessage({
       type: 'cloudssh-local-display', locale: getLocale(), theme: isBuiltInTheme(theme) ? theme : null,
-      ...(cards ? { columns } : {}),
+      ...(cards ? { columns } : { hideSaved }),
     }, LOCAL_ORIGIN);
   }
   if (cards) {

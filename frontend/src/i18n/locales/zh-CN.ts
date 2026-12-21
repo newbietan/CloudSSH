@@ -11,6 +11,7 @@ export const zhCN = {
   'local.download': '下载 {name}',
   'local.find': '在最近成功的构建中下载 {name}',
   'local.rememberDevice': '记住设备',
+  'local.saveAndConnect': '保存设备并连接',
   'local.useNew': '已选加密凭据 · 改为手动输入',
   'local.saved': '已保存的本地设备',
   'local.savedOk': '已保存到此浏览器',

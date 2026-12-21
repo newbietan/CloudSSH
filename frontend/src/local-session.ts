@@ -21,6 +21,44 @@ export interface SessionSocket {
   openSftp?: () => SessionSocket;
 }
 
+/** Measure intrinsic card height without feeding back the parent grid's stretch. */
+function measureCardsHeight(span: number): number {
+  const saved = document.getElementById('local-saved');
+  if (!saved) return 0;
+  let extra = 0;
+  const back = document.getElementById('back-to-terminal-from-auth-btn');
+  if (back && !back.classList.contains('hidden')) {
+    const bs = getComputedStyle(back);
+    extra += back.getBoundingClientRect().height +
+      (parseFloat(bs.marginTop) || 0) + (parseFloat(bs.marginBottom) || 0);
+  }
+  const cards = [...saved.querySelectorAll<HTMLElement>('.device-card')];
+  if (!cards.length) {
+    const empty = saved.firstElementChild;
+    return extra + (empty ? empty.getBoundingClientRect().height : 32);
+  }
+  const gridStyle = getComputedStyle(saved);
+  const gap = parseFloat(gridStyle.rowGap) || 0;
+  const padY = (parseFloat(gridStyle.paddingTop) || 0) + (parseFloat(gridStyle.paddingBottom) || 0);
+  const rows: number[] = [];
+  cards.forEach((card, index) => {
+    const cs = getComputedStyle(card);
+    const meta = card.querySelector<HTMLElement>('.device-meta');
+    const actions = card.querySelector<HTMLElement>('.server-card-actions');
+    const minH = parseFloat(cs.minHeight) || 0;
+    let intrinsic = card.getBoundingClientRect().height;
+    if (meta && actions) {
+      const ms = getComputedStyle(meta);
+      const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+      intrinsic = meta.offsetTop + meta.offsetHeight + (parseFloat(ms.marginBottom) || 0) +
+        actions.offsetHeight + (parseFloat(cs.paddingBottom) || 0) + borderY;
+    }
+    const rowIndex = Math.floor(index / Math.max(1, span));
+    rows[rowIndex] = Math.max(rows[rowIndex] ?? 0, minH, intrinsic);
+  });
+  return extra + padY + rows.reduce((sum, h) => sum + h, 0) + Math.max(0, rows.length - 1) * gap;
+}
+
 /** The parent is a display surface, not a source of connection requests.
  * Form values, profile information, input and terminal data stay in this document. */
 export function initLocalFrame(preview?: HTMLElement): void {
@@ -42,7 +80,7 @@ export function initLocalFrame(preview?: HTMLElement): void {
     const span = LOCAL_CARDS ? Math.min(columns,
       Math.max(1, document.querySelectorAll('#local-saved .device-card').length)) : 1;
     if (LOCAL_CARDS) document.documentElement.style.setProperty('--device-columns', String(span));
-    const measured = surface.getBoundingClientRect().height;
+    const measured = LOCAL_CARDS ? measureCardsHeight(span) : surface.getBoundingClientRect().height;
     if (!terminal && !dialog && !measured) return;
     const formHeight = measured || 400;
     const height = dialog ? Math.max(formHeight, 430) : formHeight;
@@ -51,7 +89,7 @@ export function initLocalFrame(preview?: HTMLElement): void {
   const layout = new ResizeObserver(report);
   layout.observe(surface);
   if (LOCAL_CARDS) new MutationObserver(report).observe(surface, { childList: true, subtree: true });
-  new MutationObserver(report).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  new MutationObserver(report).observe(document.body, { childList: true, attributes: true, attributeFilter: ['class'] });
   new MutationObserver(report).observe(document.body, {
     subtree: true, attributes: true, attributeFilter: ['open'],
   });
@@ -60,6 +98,10 @@ export function initLocalFrame(preview?: HTMLElement): void {
         event.data?.type !== 'cloudssh-local-display') return;
     if (LOCAL_CARDS && [1, 2, 3].includes(event.data.columns)) {
       columns = event.data.columns;
+      document.documentElement.classList.toggle('local-cards-compact', columns === 1);
+    }
+    if (!LOCAL_CARDS && typeof event.data.hideSaved === 'boolean') {
+      document.documentElement.classList.toggle('local-hide-saved', event.data.hideSaved);
     }
     const theme = event.data.theme;
     if (typeof theme === 'string' && isBuiltInTheme(theme)) applyBuiltInTheme(theme);

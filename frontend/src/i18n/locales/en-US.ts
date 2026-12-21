@@ -13,6 +13,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'local.download': 'Download {name}',
   'local.find': 'Find {name} in the latest successful build',
   'local.rememberDevice': 'Remember device',
+  'local.saveAndConnect': 'Save device & connect',
   'local.useNew': 'Saved credential selected · Enter manually instead',
   'local.saved': 'Saved local devices',
   'local.savedOk': 'Saved in this browser',

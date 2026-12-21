@@ -41,11 +41,25 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
   await page.fill('#username', 'guest');
   await page.fill('#password', 'browser-test-password');
   await page.fill('#port', '2201');
-  await expect(page.locator('#device-remember-name')).toBeHidden();
-  await page.check('#remember-me');
+  // Name and tags stay visible before checking Remember device, survive auth switches,
+  // and checking Remember device switches the submit label to "保存设备并连接".
   await expect(page.locator('#device-remember-name')).toBeVisible();
+  await expect(page.locator('#device-remember-tags')).toBeVisible();
+  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('建立连接');
   await page.fill('#device-remember-name', 'Edge Jump');
   await page.fill('#device-remember-tags', 'prod, edge');
+  await page.click('#auth-tab-key');
+  await page.click('#auth-tab-password');
+  await expect(page.locator('#device-remember-name')).toHaveValue('Edge Jump');
+  await expect(page.locator('#device-remember-tags')).toHaveValue('prod, edge');
+  await page.fill('#password', 'browser-test-password');
+  await page.check('#remember-me');
+  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('保存设备并连接');
+  await page.uncheck('#remember-me');
+  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('建立连接');
+  await expect(page.locator('#device-remember-name')).toHaveValue('Edge Jump');
+  await page.check('#remember-me');
+  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('保存设备并连接');
   await page.click('#connect-btn');
   await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
   await page.reload();
@@ -230,6 +244,7 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
   const frame = page.frameLocator('#server-local-cards iframe');
   await frame.locator('body#synced').waitFor({ state: 'attached' });
   await expect(host).not.toHaveClass(/local-device-(dialog|session)/);
+  await expect(page.locator('#server-local-cards iframe')).toHaveCSS('min-height', '220px');
   await frame.locator('body').evaluate(() => {
     parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, dialog: true, height: 430, span: 1 },
       new URL(document.referrer).origin);
@@ -249,6 +264,88 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
   await expect(host).not.toHaveClass(/local-device-(dialog|session)/);
 });
 
+test('all server card types in a row share identical card and action-button heights', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'Desktop multi-column row alignment check');
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await mockAnonymousSession(page);
+  await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 401, json: {} }));
+  await page.routeWebSocket('**/api/ssh*', socket => {
+    socket.onMessage(data => {
+      if (typeof data !== 'string') return;
+      const config = JSON.parse(data);
+      if (config.host) socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
+    });
+  });
+  // Save one browser device so SSH + RDP + browser device render side-by-side in one row.
+  await page.goto('/?lang=zh-CN');
+  await page.fill('#device-remember-name', '浏览器设备');
+  await page.fill('#device-remember-tags', '测试');
+  await page.fill('#host', 'saved.example');
+  await page.fill('#username', 'guest');
+  await page.fill('#password', 'secret');
+  await page.check('#remember-me');
+  await page.click('#connect-btn');
+  await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
+
+  await page.route('**/api/config', route => route.fulfill({ json: {
+    authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true, turnstileEnabled: false, rdpEnabled: true,
+  } }));
+  await page.route('**/api/auth/me', route => route.fulfill({
+    json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
+  }));
+  await page.route('**/api/servers', route => route.fulfill({ json: [{
+    id: 1, user_id: 1, name: 'LXC-HK', host: '151.242.1.1', port: 45407, username: 'root',
+    auth_method: 'password', region: null, inferred_hint: 'apac', tags: ['测试'],
+    expiry: { expires_at: '2027-01-16', auto_renew: true, renew_cycle: 'monthly' },
+    last_connected_at: Date.now() - 3600_000, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-02T00:00:00Z',
+  }] }));
+  await page.route('**/api/rdp/profiles', route => route.fulfill({ json: { profiles: [{
+    id: '12345678-1234-1234-1234-123456789abc', revision: 1, name: '测试服务器', host: '59.110.1.1',
+    port: 3389, username: 'Administrator', route: 'direct', tags: ['测试'],
+    hasLogin: true, hasAccessToken: false, fingerprint: null, last_connected_at: Date.now() - 7200_000,
+  }] } }));
+  await page.route(local, route => route.abort());
+  await page.goto('/?lang=zh-CN');
+  await page.check('#show-local-devices');
+  const cards = page.locator('#server-grid .server-card');
+  await expect(cards).toHaveCount(3);
+  const metrics = await cards.evaluateAll(async els => {
+    await document.fonts.ready;
+    await Promise.all(els.flatMap(el => el.getAnimations().map(a => a.finished.catch(() => {}))));
+    return els.map(el => {
+      const r = el.getBoundingClientRect();
+      const btn = el.querySelector('.server-connect-button')!.getBoundingClientRect();
+      return { height: Math.round(r.height), bottom: Math.round(r.bottom), btnHeight: Math.round(btn.height) };
+    });
+  });
+  expect(new Set(metrics.map(m => m.height)).size).toBe(1);
+  expect(new Set(metrics.map(m => m.bottom)).size).toBe(1);
+  expect(new Set(metrics.map(m => m.btnHeight)).size).toBe(1);
+});
+
+test('unsaved anonymous connection still uses entered name for tab label without saving credentials', async ({ page }) => {
+  await mockAnonymousSession(page);
+  await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 401, json: {} }));
+  await page.routeWebSocket('**/api/ssh*', socket => {
+    socket.onMessage(data => {
+      if (typeof data !== 'string') return;
+      if (JSON.parse(data).host) socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
+    });
+  });
+  await page.goto('/?lang=zh-CN');
+  await page.fill('#device-remember-name', '临时跳板');
+  await page.fill('#device-remember-tags', 'tmp');
+  await page.fill('#host', 'temp.example');
+  await page.fill('#username', 'alice');
+  await page.fill('#password', 'temp-secret');
+  await expect(page.locator('#remember-me')).not.toBeChecked();
+  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('建立连接');
+  await page.click('#connect-btn');
+  await expect(page.locator('#tab-bar .tab-label')).toHaveText('临时跳板');
+  await page.reload();
+  await expect(page.locator('#local-saved')).toBeHidden();
+});
+
 for (const source of ['direct', 'tunnel']) {
   test(`local switch from ${source} keeps its geometry until the frame is ready`, async ({ page }) => {
     let allowProbe!: () => void;
@@ -265,7 +362,10 @@ for (const source of ['direct', 'tunnel']) {
       }
       return route.fulfill({ contentType: 'text/html', body: `<script>
         onmessage = ({ data }) => {
-          if (data?.type === 'cloudssh-local-display') document.body.id = 'synced';
+          if (data?.type === 'cloudssh-local-display') {
+            document.body.id = 'synced';
+            document.body.dataset.hideSaved = String(data.hideSaved);
+          }
         };
       </script><body></body>` });
     });
@@ -284,6 +384,7 @@ for (const source of ['direct', 'tunnel']) {
     expect(during).toEqual(before);
     const frame = page.frameLocator('.local-device-frame');
     await frame.locator('body#synced').waitFor({ state: 'attached' });
+    await expect(frame.locator('body')).toHaveAttribute('data-hide-saved', 'true');
     const element = page.locator('.local-device-frame');
     await expect(element).toBeHidden();
     expect(await element.evaluate(el => el.getBoundingClientRect().width)).toBeGreaterThan(500);
@@ -295,6 +396,17 @@ for (const source of ['direct', 'tunnel']) {
     await expect(element).toBeVisible();
     await expect(element).toHaveCSS('height', '280px');
     await expect(page.locator('#server-local-content')).toHaveAttribute('aria-busy', 'false');
+    // Terminal mode hides the outer Add Server header bar so local and public terminals match.
+    await frame.locator('body').evaluate(() => {
+      parent.postMessage({ type: 'cloudssh-local-layout', terminal: true, height: 600 },
+        new URL(document.referrer).origin);
+    });
+    await expect(page.locator('#server-modal .server-modal-header')).toBeHidden();
+    await frame.locator('body').evaluate(() => {
+      parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, height: 280 },
+        new URL(document.referrer).origin);
+    });
+    await expect(page.locator('#server-modal .server-modal-header')).toBeVisible();
     await page.click('#modal-transport-tab-direct');
     await expect(element).toHaveCount(0);
     await expect(page.locator('#server-host')).toBeEnabled();

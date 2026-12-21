@@ -1133,11 +1133,11 @@ export class ServerList {
         ${(row.tags ?? []).length ? `<div class="flex flex-wrap gap-1 mt-3">${row.tags.map(tag => `<span class="text-[9px] text-primary border border-[var(--border-strong)] px-1.5 py-0.5">#${this.escapeHtml(tag)}</span>`).join('')}</div>` : ''}
       </div>
       <div class="server-card-actions flex gap-2 pt-3 border-t border-[var(--border)]">
-        <button type="button" id="rdp-open-${row.id}" class="server-connect-button cyber-button text-primary flex-1 min-w-0 py-1.5 px-3 text-xs flex items-center justify-center">${t(row.hasLogin ? 'rdp.open' : 'rdp.complete')}</button>
-        <button type="button" id="rdp-edit-${row.id}" class="cyber-button text-primary px-3" aria-label="${this.escapeAttr(t('rdp.edit'))}">
+        <button type="button" id="rdp-open-${row.id}" class="server-connect-button cyber-button text-primary flex-1 min-w-0 py-1.5 px-3 text-[10px] font-bold tracking-[0.1em] uppercase flex items-center justify-center gap-1">${t(row.hasLogin ? 'rdp.open' : 'rdp.complete')}</button>
+        <button type="button" id="rdp-edit-${row.id}" class="cyber-button text-primary py-1.5 px-3 text-[10px] font-bold tracking-[0.1em] flex items-center justify-center" aria-label="${this.escapeAttr(t('rdp.edit'))}">
           <span class="material-symbols-outlined" aria-hidden="true" style="font-size:14px">edit</span>
         </button>
-        <button type="button" id="rdp-delete-${row.id}" class="cyber-button text-error px-3" aria-label="${this.escapeAttr(t('rdp.remove'))}">
+        <button type="button" id="rdp-delete-${row.id}" class="cyber-button py-1.5 px-3 text-[10px] font-bold tracking-[0.1em] flex items-center justify-center text-error border-[var(--error)] hover:bg-[var(--error)] hover:text-[var(--bg)]" aria-label="${this.escapeAttr(t('rdp.remove'))}">
           <span class="material-symbols-outlined" aria-hidden="true" style="font-size:14px">delete</span>
         </button>
       </div>
@@ -1756,7 +1756,7 @@ export class ServerList {
     modal.classList.add('local-device-mode', 'local-device-pending');
     fields.scrollTop = 0;
     this.selectTransportTab('local');
-    this.unmountDevice = mountLocalDevice(document.getElementById('server-local-content')!, modal);
+    this.unmountDevice = mountLocalDevice(document.getElementById('server-local-content')!, modal, 'add');
     this.syncModalSubmit();
     tab.focus({ preventScroll: true });
   }
