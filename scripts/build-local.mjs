@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { localBuildId, localBuildOrder } from './local-build-id.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const frontend = join(root, 'frontend');
@@ -13,23 +14,28 @@ const service = join(root, 'tools/cloudssh-local');
 const embedded = join(service, 'web/dist');
 const packages = join(root, 'dist/local');
 const resolve = createRequire(join(frontend, 'package.json')).resolve;
-const { build } = await import(pathToFileURL(resolve('vite')).href);
+const { build, normalizePath } = await import(pathToFileURL(resolve('vite')).href);
 const targets = ['darwin-arm64', 'darwin-amd64', 'windows-amd64', 'windows-arm64', 'linux-amd64', 'linux-arm64'];
 const requested = process.argv.slice(2);
-for (const name of requested) if (!targets.includes(name) && name !== '--web') throw Error(`Unknown target: ${name}`);
-
-rmSync(embedded, { recursive: true, force: true });
-function emit(name, bytes) {
-  const file = join(embedded, `${name}.gz`);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, gzipSync(bytes, { level: 9 }));
+const printId = requested.length === 1 && requested[0] === '--print-build';
+if (!printId) {
+  for (const name of requested) if (!targets.includes(name) && name !== '--web') throw Error(`Unknown target: ${name}`);
 }
+const assets = new Map();
 
 // Use the normal app build, including inline fonts. Strip external bootstrap and PWA links
 // before Vite processes the page. The local service enforces a self-only CSP as well.
+// Shared code imports the site's package version for a cloud-only User-Agent.
+// That version must not change the offline bytes on a website release.
+const offlineVersion = {
+  name: 'local-only-version', enforce: 'pre',
+  load(id) {
+    if (id === normalizePath(join(root, 'package.json'))) return JSON.stringify({ version: 'local' });
+  },
+};
 const common = { root: frontend, mode: 'local-ssh', publicDir: false, logLevel: 'warn' };
 const ui = await build({ ...common, build: { write: false },
-  plugins: [{ name: 'local-only-html', transformIndexHtml: { order: 'pre', handler(html) {
+  plugins: [offlineVersion, { name: 'local-only-html', transformIndexHtml: { order: 'pre', handler(html) {
     return html.replace(/<script\b(?![^>]*type="module")[^>]*>[\s\S]*?<\/script>/gi, '')
       .replace(/<link\b(?![^>]*rel="stylesheet")[^>]*>/gi, '');
   } } }],
@@ -40,16 +46,31 @@ for (const chunk of ui.output) {
   if (name === 'index.html' && /<script(?![^>]*src="\/assets\/)|(?:src|href)="https?:\/\/(?!github.com\/)/i.test(String(chunk.source))) {
     throw Error('External or inline script in local application');
   }
-  emit(name, chunk.type === 'chunk' ? chunk.code : chunk.source);
+  assets.set(name, chunk.type === 'chunk' ? chunk.code : chunk.source);
 }
-const engine = await build({ ...common, configFile: false, build: {
+const engine = await build({ ...common, configFile: false, plugins: [offlineVersion], build: {
   write: false, target: 'es2022', minify: 'esbuild',
   rollupOptions: { input: join(root, 'src/local/engine.ts'), output: { format: 'iife', inlineDynamicImports: true } },
 } });
 if (engine.output.length !== 1 || engine.output[0].type !== 'chunk' || engine.output[0].imports.length) {
   throw Error('Expected a standalone local SSH Worker');
 }
-emit('assets/engine.js', engine.output[0].code);
+assets.set('assets/engine.js', engine.output[0].code);
+const id = localBuildId(service, assets);
+const order = localBuildOrder(process.env);
+if (printId) {
+  // The cloud build needs no Go toolchain and must not touch an existing local installation/build.
+  process.stdout.write(JSON.stringify({ id, order }));
+  process.exit(0);
+}
+rmSync(embedded, { recursive: true, force: true });
+for (const [name, bytes] of assets) {
+  const file = join(embedded, `${name}.gz`);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, gzipSync(bytes, { level: 9 }));
+}
+writeFileSync(join(embedded, 'build.txt'), `${id}\n${order}\n`);
+console.log(`CloudSSH Local build ${id}`);
 if (requested.includes('--web')) process.exit(0);
 
 // Preserve licence texts from the bundled frontend, fonts and native dependencies.
@@ -91,6 +112,7 @@ for (const name of requested.length ? requested : targets) {
   const binary = readFileSync(file);
   const digest = createHash('sha256').update(binary).digest('hex');
   writeFileSync(join(dir, 'SHA256SUMS'), `${digest}  ${basename(file)}\n`);
+  writeFileSync(join(dir, 'BUILD.txt'), `${id}\n`);
   writeFileSync(join(dir, 'LICENSE'), readFileSync(join(root, 'LICENSE')));
   writeFileSync(join(dir, 'NOTICE'), readFileSync(join(root, 'NOTICE')));
   writeFileSync(join(dir, 'THIRD-PARTY.txt'), credits);

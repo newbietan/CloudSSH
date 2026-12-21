@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { localAddress, LOCAL_ORIGIN } from '../src/local-protocol';
-import { supportsLocalDevice } from '../frontend/src/local-platform';
+import { localUpdateState, supportsLocalDevice } from '../frontend/src/local-platform';
 
 describe('Local Devices platform support', () => {
   it('hides mobile platforms, including desktop-mode iPadOS and Android tablets', () => {
@@ -20,6 +20,45 @@ describe('Local Devices platform support', () => {
     const touch = { platform: 'Win32', userAgent: 'Windows NT', maxTouchPoints: 10 };
     expect(supportsLocalDevice(touch, false)).toBe(true);
     expect(supportsLocalDevice(touch, true)).toBe(false);
+  });
+});
+
+describe('Local component updates', () => {
+  const expected = { id: 'a'.repeat(24), order: '101' };
+  function probe(id?: string, order?: string) {
+    const headers = new Headers({
+      'X-CloudSSH-Local': 'embed-v1',
+      'X-CloudSSH-Session': 'single-use',
+      'X-CloudSSH-Vault': 'v1',
+      'X-CloudSSH-Credentials': 'browser-key',
+      'X-CloudSSH-Features': 'device-cards device-edit unified-tabs early-pong',
+    });
+    if (id) headers.set('X-CloudSSH-Build', id);
+    if (order) headers.set('X-CloudSSH-Build-Order', order);
+    return headers;
+  }
+
+  it('checks capabilities before accepting even a matching or newer build', () => {
+    for (const key of ['Local', 'Session', 'Vault', 'Credentials', 'Features']) {
+      const headers = probe(expected.id, '200');
+      headers.delete('X-CloudSSH-' + key);
+      expect(localUpdateState(headers, expected)).toBe('required');
+    }
+  });
+
+  it('does not prompt for unchanged content or suggest downgrading a newer official build', () => {
+    expect(localUpdateState(probe(expected.id), expected)).toBe('current');
+    expect(localUpdateState(probe(expected.id, '1'), expected)).toBe('current');
+    expect(localUpdateState(probe('b'.repeat(24), '110'), expected)).toBe('current');
+    expect(localUpdateState(probe('b'.repeat(24), '99'), expected)).toBe('optional');
+  });
+
+  it('allows compatible legacy and self-built components, ignoring malformed order claims', () => {
+    for (const headers of [probe(), probe('c'.repeat(24)), probe('invalid', '999'),
+      probe('d'.repeat(24), '1e6'), probe('d'.repeat(24), '9999999999999999')]) {
+      expect(localUpdateState(headers, expected)).toBe('optional');
+    }
+    expect(localUpdateState(probe('b'.repeat(24), '123'), { ...expected, order: '' })).toBe('optional');
   });
 });
 

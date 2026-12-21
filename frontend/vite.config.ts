@@ -1,8 +1,19 @@
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, normalizePath } from 'vite';
 import { e2eApiIsolation } from './e2e-server';
 
 export default defineConfig(({ mode }) => {
   const isE2E = process.env.E2E_TEST === 'true' || mode === 'e2e';
+  const local = mode === 'local-ssh';
+  // Rebuild the offline inputs in memory even on a clean, shallow checkout. The
+  // nested local build must never contain the cloud's expected ID or artifact list.
+  const build = local ? null : JSON.parse(execFileSync(process.execPath,
+    ['scripts/build-local.mjs', '--print-build'], {
+      cwd: fileURLToPath(new URL('../', import.meta.url)),
+      encoding: 'utf8',
+      env: { ...process.env, NODE_ENV: 'production', E2E_TEST: 'false' },
+    }));
 
   return {
     // @xterm/xterm 6 ships pre-minified ESM. Re-running esbuild's syntax
@@ -14,8 +25,9 @@ export default defineConfig(({ mode }) => {
       minifySyntax: false,
     },
     define: {
-      __CLOUDSSH_LOCAL__: JSON.stringify(mode === 'local-ssh'),
-      __LOCAL_ARTIFACTS__: JSON.stringify(process.env.CLOUDSSH_LOCAL_ARTIFACTS ?? ''),
+      __CLOUDSSH_LOCAL__: JSON.stringify(local),
+      __LOCAL_BUILD__: JSON.stringify(build),
+      __LOCAL_ARTIFACTS__: JSON.stringify(local ? '' : process.env.CLOUDSSH_LOCAL_ARTIFACTS ?? ''),
     },
     plugins: isE2E ? [e2eApiIsolation()] : [],
     server: {

@@ -188,6 +188,16 @@ html:has(#local-saved-list), body:has(#local-saved-list) {
   background: var(--accent);
 }
 .local-device-status > button { flex-shrink: 0; }
+.local-device-status.is-online { flex-wrap: wrap; gap: 4px 12px; }
+.local-update-button {
+  min-height: 28px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.local-update-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.local-update-button[hidden],
+.server-filters:not(:has(#show-local-devices:checked)) .local-update-button { display: none; }
 .local-install {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

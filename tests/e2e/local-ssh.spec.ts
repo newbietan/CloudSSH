@@ -293,6 +293,18 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
   await frame.locator('body#synced').waitFor({ state: 'attached' });
   await expect(host).not.toHaveClass(/local-device-(dialog|session)/);
   await expect(page.locator('#server-local-cards iframe')).toHaveCSS('min-height', '220px');
+  const optionalUpdate = page.locator('.server-filters .local-update-button');
+  await expect(optionalUpdate).toHaveText('有新版本可用');
+  await optionalUpdate.click();
+  const upgrade = page.locator('dialog.local-update-dialog');
+  await expect(upgrade).toContainText('当前组件仍可正常使用');
+  await expect(upgrade.locator('select option')).toHaveCount(6);
+  await upgrade.locator('select').selectOption('windows-arm64');
+  await expect(upgrade.locator('a')).toHaveAttribute('href', /^https:\/\/github\.com\/newbietan\/CloudSSH\/actions\//);
+  await expect(upgrade.locator('code')).toHaveText('.\\cloudssh-local.exe install');
+  await page.keyboard.press('Escape');
+  await expect(upgrade).toHaveCount(0);
+  await expect(frame.locator('body#synced')).toHaveCount(1);
   await frame.locator('body').evaluate(() => {
     parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, dialog: true, height: 430, span: 1 },
       new URL(document.referrer).origin);
@@ -310,6 +322,8 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
       new URL(document.referrer).origin);
   });
   await expect(host).not.toHaveClass(/local-device-(dialog|session)/);
+  await page.uncheck('#show-local-devices');
+  await expect(optionalUpdate).toHaveCount(0);
 });
 
 test('all server card types in a row share identical card and action-button heights', async ({ page, isMobile }) => {
@@ -455,6 +469,16 @@ for (const source of ['direct', 'tunnel']) {
     await expect(element).toBeVisible();
     await expect(element).toHaveCSS('height', '280px');
     await expect(page.locator('#server-local-content')).toHaveAttribute('aria-busy', 'false');
+    // Compatible pre-versioned component: an upgrade must never replace the embedded form.
+    const optional = page.locator('#server-local-content .local-update-button');
+    await expect(optional).toBeVisible();
+    await page.fill('#server-name', 'Keep this draft');
+    await frame.locator('body').evaluate(node => { node.dataset.untouched = 'yes'; });
+    await optional.click();
+    await expect(page.locator('dialog.local-update-dialog')).toBeVisible();
+    await page.locator('dialog.local-update-dialog .app-modal__close').click();
+    await expect(frame.locator('body')).toHaveAttribute('data-untouched', 'yes');
+    await expect(page.locator('#server-name')).toHaveValue('Keep this draft');
     // Terminal mode hides the outer Add Server header bar so local and public terminals match.
     await frame.locator('body').evaluate(() => {
       parent.postMessage({ type: 'cloudssh-local-layout', terminal: true, height: 600 },

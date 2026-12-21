@@ -4,6 +4,33 @@ import { isIOSLike, type IOSNavigatorLike } from './mobile-input';
 declare const __CLOUDSSH_LOCAL__: boolean;
 export const LOCAL_APP = typeof __CLOUDSSH_LOCAL__ !== 'undefined' && __CLOUDSSH_LOCAL__;
 
+export interface LocalBuild {
+  id: string;
+  order: string;
+}
+
+// Capabilities are a hard requirement. The content ID is advisory only: it
+// cannot make an incompatible build safe, or supply a download URL.
+export function localUpdateState(headers: Pick<Headers, 'get'>, expected: LocalBuild | null) {
+  const features = new Set(headers.get('X-CloudSSH-Features')?.split(/\s+/));
+  if (headers.get('X-CloudSSH-Local') !== 'embed-v1' ||
+      headers.get('X-CloudSSH-Session') !== 'single-use' ||
+      headers.get('X-CloudSSH-Vault') !== 'v1' ||
+      headers.get('X-CloudSSH-Credentials') !== 'browser-key' ||
+      !['early-pong', 'device-cards', 'device-edit', 'unified-tabs'].every(feature => features.has(feature))) {
+    return 'required';
+  }
+  if (!expected) return 'current';
+  const id = headers.get('X-CloudSSH-Build');
+  if (id === expected.id) return 'current';
+  // Pre-versioned but compatible companions can keep running. If both builds
+  // are official, a newer component at a different site must not be downgraded.
+  const order = headers.get('X-CloudSSH-Build-Order');
+  if (id && /^[a-f0-9]{24}$/.test(id) && order && /^[1-9]\d{0,14}$/.test(order) &&
+      expected.order && Number(order) >= Number(expected.order)) return 'current';
+  return 'optional';
+}
+
 interface DeviceNavigator extends IOSNavigatorLike {
   userAgentData?: { platform?: string; mobile?: boolean };
 }

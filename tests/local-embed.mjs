@@ -45,6 +45,7 @@ export async function checkInventory(page, phrase) {
   await panel.waitFor({ state: 'visible' });
   assert.equal(await panel.evaluate(node => node.contentDocument), null);
   const preview = panel.contentFrame();
+  assert.equal(await page.locator('.server-filters .local-update-button').isVisible(), false);
   await preview.locator('.device-card').getByText('Lab Node', { exact: false }).first().waitFor();
   await preview.locator('.device-card .device-tags').getByText('#lan', { exact: true }).waitFor();
   assert.equal(await preview.locator('#connection-form').isVisible(), false);
@@ -162,6 +163,9 @@ export async function openEmbedded(page, index = 0) {
   const device = page.frame({ url: 'http://127.0.0.1:37629/' });
   assert.ok(device);
   await device.waitForSelector('#host');
+  // The CI cloud build contains run-specific download links; they must not change the offline ID.
+  await page.locator('#server-local-content [data-i18n="local.ready"]').waitFor();
+  assert.equal(await page.locator('#server-local-content .local-update-button').isVisible(), false);
   assert.equal(await device.locator('label[for="remember-me"]').innerText(), 'Remember device');
   assert.equal(await device.locator('#auth-section').evaluate(el => getComputedStyle(el).animationName), 'none');
   assert.equal(await device.inputValue('#host'), '');

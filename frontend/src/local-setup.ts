@@ -6,12 +6,13 @@ import {
 import { getLocale, localizedElement, onLocaleChange, t, type TranslationKey } from './i18n';
 import { localFailureKey, type LocalExecResult, type SessionSocket } from './local-session';
 import { createModalHeader } from './modal-ui';
-import { supportsLocalDevice } from './local-platform';
+import { type LocalBuild, localUpdateState, supportsLocalDevice } from './local-platform';
 import { confirmAction, notify } from './ui-feedback';
 import { isBuiltInTheme } from './theme';
 
 // Only the official test push injects artifact IDs. Never accept download URLs from the page.
 declare const __LOCAL_ARTIFACTS__: string;
+declare const __LOCAL_BUILD__: LocalBuild | null;
 const targets = [
   ['darwin-arm64', 'macOS · Apple Silicon'], ['darwin-amd64', 'macOS · Intel'],
   ['windows-amd64', 'Windows · x64'], ['windows-arm64', 'Windows · ARM64'],
@@ -255,6 +256,24 @@ function installation(): HTMLElement {
   return body;
 }
 
+function showOptionalUpdate(): HTMLDialogElement {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'app-modal local-update-dialog';
+  dialog.style.setProperty('--app-modal-width', '30rem');
+  dialog.setAttribute('aria-labelledby', 'local-update-title');
+  const panel = document.createElement('section');
+  panel.className = 'app-modal__panel app-modal__inset';
+  const { header } = createModalHeader('local-update-title', 'local.updateTitle', () => dialog.close());
+  const hint = localizedElement('p', 'local.updateHint');
+  hint.className = 'text-xs text-muted mt-3 leading-relaxed';
+  panel.append(header, hint, installation());
+  dialog.append(panel);
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.showModal();
+  return dialog;
+}
+
 export type LocalMountMode = 'dialog' | 'add' | 'cards';
 
 const noopMount: LocalDeviceMount = {
@@ -266,7 +285,7 @@ const noopMount: LocalDeviceMount = {
   onSessionsEmpty() {},
 };
 
-/** Invoked only after an explicit click. No cloud API or SSH credentials are involved. */
+/** Only an explicitly selected form or an enabled card preference may invoke the probe. */
 export function mountLocalDevice(
   container: HTMLElement,
   modal: HTMLElement,
@@ -286,6 +305,18 @@ export function mountLocalDevice(
   retry.type = 'button';
   retry.className = 'cyber-button px-3 py-2 text-primary text-xs';
   bar.append(status, retry);
+  const update = localizedElement('button', 'local.updateAvailable');
+  update.type = 'button';
+  update.hidden = true;
+  update.className = 'local-update-button text-xs text-primary';
+  update.setAttribute('aria-haspopup', 'dialog');
+  // A banner above a cards iframe would offset that row from adjacent cloud cards.
+  if (cards) document.getElementById('server-device-filter')?.after(update);
+  else bar.append(update);
+  let updateDialog: HTMLDialogElement | undefined;
+  update.addEventListener('click', () => {
+    if (!update.hidden && !updateDialog?.open) updateDialog = showOptionalUpdate();
+  });
   const content = document.createElement('div');
   content.className = 'local-device-content';
   container.classList.add('local-device');
@@ -294,6 +325,7 @@ export function mountLocalDevice(
   let frame: HTMLIFrameElement | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let online = false;
+  let updateAvailable = false;
   let checking = false;
   let lastCheck = 0;
   let displaySent = false;
@@ -320,6 +352,8 @@ export function mountLocalDevice(
     bar.classList.toggle('is-online', ready);
     bar.hidden = cards && ready;
     retry.hidden = ready || key === 'local.checking';
+    update.hidden = !ready || !updateAvailable;
+    if (update.hidden) updateDialog?.close();
   }
 
   function removeFrame(): void {
@@ -340,7 +374,7 @@ export function mountLocalDevice(
     online = false;
     checking = false;
     show(key);
-    if (cards || key === 'local.unavailable') content.replaceChildren();
+    if ((cards && key !== 'local.update') || key === 'local.unavailable') content.replaceChildren();
     else content.replaceChildren(installation());
   }
 
@@ -434,17 +468,17 @@ export function mountLocalDevice(
         unavailable('local.notDetected');
         return;
       }
-      // Older local engines drop the initial probe and restart every healthy shell.
-      const features = response.headers.get('X-CloudSSH-Features')?.split(/\s+/);
-      if (mode !== 'embed-v1' || response.headers.get('X-CloudSSH-Session') !== 'single-use' ||
-          response.headers.get('X-CloudSSH-Vault') !== 'v1' ||
-          response.headers.get('X-CloudSSH-Credentials') !== 'browser-key' ||
-          !features?.includes('early-pong') || !features.includes('device-cards') ||
-          !features.includes('device-edit') || !features.includes('unified-tabs')) {
+      const state = localUpdateState(response.headers, __LOCAL_BUILD__);
+      if (state === 'required') {
         unavailable('local.update');
         return;
       }
-      if (online) { checking = false; return; }
+      updateAvailable = state === 'optional';
+      if (online) {
+        checking = false;
+        show('local.ready', true);
+        return;
+      }
       frame = document.createElement('iframe');
       frame.title = t(cards ? 'local.saved' : 'local.title');
       frame.className = 'local-device-frame';
@@ -495,6 +529,8 @@ export function mountLocalDevice(
     dispose() {
       events.abort();
       pending?.abort();
+      updateDialog?.close();
+      update.remove();
       activeSessions.clear();
       emptyListeners.clear();
       removeFrame();

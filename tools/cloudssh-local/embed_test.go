@@ -46,6 +46,10 @@ func TestFrameProbeBudget(t *testing.T) {
 
 func TestFramePermission(t *testing.T) {
 	const site = "https://cloudssh.test:4433"
+	// Also exercise a clean checkout before the offline builder has run.
+	id, order := buildID, buildOrder
+	defer func() { buildID, buildOrder = id, order }()
+	buildID, buildOrder = "123456789abcdef012345678", "42"
 	for _, input := range []string{"null", "http://a.test", "https://", "https://*.test", "https://user@a.test", site + "/", site + "?q=x", site + "#x", site + " 'unsafe-inline'", "https://a.test;", "https://a.test:70000", "https://a.test:0", "https://a.test\nx"} {
 		if validSite(input) {
 			t.Errorf("unsafe site %q", input)
@@ -79,6 +83,10 @@ func TestFramePermission(t *testing.T) {
 			!strings.Contains(h.Get("Access-Control-Expose-Headers"), "X-CloudSSH-Features") {
 			t.Fatal("unavailable", name)
 		}
+		if h.Get("X-CloudSSH-Build") != buildID || h.Get("X-CloudSSH-Build-Order") != buildOrder ||
+			!strings.Contains(h.Get("Access-Control-Expose-Headers"), "X-CloudSSH-Build, X-CloudSSH-Build-Order") {
+			t.Fatal("missing component build", name)
+		}
 		if !strings.Contains(request("GET", "/", name, "iframe").Get("Content-Security-Policy"), "frame-ancestors "+name+";") {
 			t.Fatal("site not isolated", name)
 		}
@@ -89,8 +97,8 @@ func TestFramePermission(t *testing.T) {
 	}
 	for _, tc := range [][4]string{{"GET", "/", site, "iframe"}, {"GET", "/saved", site, "iframe"}, {"GET", "/saved", site, "document"}, {"GET", "/devices", site, "iframe"}, {"GET", "/devices", site, "document"}, {"GET", "/devices", "https://evil.test", "iframe"}, {"GET", "/", site, "document"}, {"GET", "/", "https://evil.test", "iframe"}, {"GET", "/assets/engine.js", site, "iframe"}, {"HEAD", "/pair", site, "empty"}, {"HEAD", "/?q=1", site, "empty"}, {"POST", "/pair", site, "empty"}, {"POST", "/authorize", site, "empty"}, {"OPTIONS", "/authorize", site, "empty"}, {"GET", "/ssh", site, "empty"}, {"HEAD", "/", "null", "empty"}} {
 		h := request(tc[0], tc[1], tc[2], tc[3])
-		if h.Get("Access-Control-Allow-Origin") != "" {
-			t.Fatal("unexpected CORS", tc)
+		if h.Get("Access-Control-Allow-Origin") != "" || h.Get("X-CloudSSH-Build") != "" || h.Get("X-CloudSSH-Build-Order") != "" {
+			t.Fatal("unexpected CORS or build metadata", tc)
 		}
 		want := "'none'"
 		if (tc[1] == "/" || tc[1] == "/saved" || tc[1] == "/devices") && tc[2] == site && tc[3] == "iframe" {

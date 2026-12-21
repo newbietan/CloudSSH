@@ -13,6 +13,20 @@ import (
 // origin) may become a CSP source. No URL paths, credentials or wildcards.
 var siteName = regexp.MustCompile(`^[a-z0-9.-]+$`)
 
+// Only the offline builder emits this private metadata file. A source-only Go
+// build can still run the HTTP boundary tests before the UI has been generated.
+var buildID, buildOrder = func() (string, string) {
+	data, _ := assets.ReadFile("web/dist/build.txt")
+	id, order, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
+	if !regexp.MustCompile(`^[0-9a-f]{24}$`).MatchString(id) {
+		return "", ""
+	}
+	if !regexp.MustCompile(`^[1-9][0-9]{0,14}$`).MatchString(order) {
+		order = ""
+	}
+	return id, order
+}()
+
 func validSite(site string) bool {
 	if len(site) > 300 || site == origin {
 		return false
@@ -65,7 +79,13 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		}
 		b.frames[site] = now.Add(15 * time.Second)
 		b.mu.Unlock()
-		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features")
+		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features, X-CloudSSH-Build, X-CloudSSH-Build-Order")
+		if buildID != "" {
+			h.Set("X-CloudSSH-Build", buildID)
+			if buildOrder != "" {
+				h.Set("X-CloudSSH-Build-Order", buildOrder)
+			}
+		}
 		h.Set("X-CloudSSH-Local", "embed-v1")
 		h.Set("X-CloudSSH-Session", "single-use")
 		h.Set("X-CloudSSH-Vault", "v1")
