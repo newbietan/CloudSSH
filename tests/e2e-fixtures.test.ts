@@ -59,9 +59,21 @@ describe('E2E 网络隔离门禁', () => {
     expect(development.server?.proxy).toEqual({
       '/api': { target: 'http://localhost:8787', ws: true },
     });
-    expect(development.plugins).toEqual([]);
+    const buildInfo = expect.objectContaining({ name: 'cloudssh-local-build-info', config: expect.any(Function) });
+    expect(development.plugins).toEqual([buildInfo]);
     const e2e = viteConfig({ command: 'serve', mode: 'e2e' });
     expect(e2e.server?.proxy).toBeUndefined();
-    expect(e2e.plugins).toEqual([expect.objectContaining({ name: 'cloudssh-e2e-api-isolation' })]);
+    expect(e2e.plugins).toEqual([
+      buildInfo, expect.objectContaining({ name: 'cloudssh-e2e-api-isolation' }),
+    ]);
+  });
+
+  it('离线构建不递归读取自身标识，也不嵌入云端下载编号', () => {
+    vi.stubEnv('E2E_TEST', '');
+    vi.stubEnv('CLOUDSSH_LOCAL_ARTIFACTS', '123,456');
+    const local = viteConfig({ command: 'build', mode: 'local-ssh' });
+    expect(local.plugins).toEqual([]);
+    expect(local.define?.__LOCAL_BUILD__).toBe('null');
+    expect(local.define?.__LOCAL_ARTIFACTS__).toBe('""');
   });
 });
