@@ -1517,10 +1517,10 @@ export class ServerList {
     const generation = this.modalGeneration;
     this.rdpSaving = submit.disabled = true;
     try {
-      const saved = await this.rdp.save();
+      const { profile, checkConnector } = await this.rdp.save();
       if (!this.disposed && generation === this.modalGeneration) {
         this.hideModal();
-        if (saved.revision === 1) this.rdpConnector?.open(saved);
+        if (checkConnector) this.rdpConnector?.open(profile);
       }
       await this.fetchRdpProfiles();
     } catch (error) {

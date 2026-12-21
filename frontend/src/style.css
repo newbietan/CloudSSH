@@ -6038,6 +6038,15 @@ html[data-rdp-entry] #app-loading { display: none; }
   font-size: .8125rem;
 }
 .rdp-connector-device { font-weight: 600; }
+.rdp-connector-content { display: flow-root; }
+.rdp-connector-checking {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .75rem;
+  min-height: 4.5rem;
+}
+.rdp-connector-checking .app-loading-spinner { width: 1.25rem; height: 1.25rem; flex: none; }
 .rdp-connector-help > summary { cursor: pointer; width: fit-content; }
 .rdp-connector-help > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .rdp-connector-dialog code { overflow-wrap: anywhere; }

@@ -172,6 +172,113 @@ for (const [route, routeLabel, host, portValue] of [
   }
 });
 
+async function openWindowsEditor(page: Page) {
+  const profile = {
+    id, revision: 1, name: 'Office', tags: [], route: 'tunnel', host: 'office.example.com',
+    hasAccessToken: true, hasLogin: true, fingerprint: null,
+  };
+  await page.route('**/api/config', r => r.fulfill({ json: {
+    turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github',
+    rdpEnabled: true, rdpConnectorEnabled: true, rdpConnectorPreview: true,
+  } }));
+  await page.route('**/api/auth/me', r => r.fulfill({ json: { id: 1, github_id: 42, username: 'tester', avatar_url: null } }));
+  await page.route('**/api/servers', r => r.fulfill({ json: [] }));
+  await page.route('**/api/rdp/profiles', r => r.request().method() === 'GET'
+    ? r.fulfill({ json: { profiles: [{ ...profile, connector: { state: 'online', label: 'WIN', fingerprint: 'a'.repeat(64) } }] } })
+    : r.fallback());
+  await page.route(`**/api/rdp/profiles/${id}/login-identity`, r => r.request().method() === 'POST'
+    ? r.fulfill({ json: { revision: profile.revision, username: 'Administrator', domain: '' } }) : r.fallback());
+  const edits: Record<string, unknown>[] = [];
+  await page.route(`**/api/rdp/profiles/${id}`, r => {
+    if (r.request().method() !== 'PUT') return r.fallback();
+    const body = r.request().postDataJSON();
+    edits.push(body);
+    const { login, accessId, accessSecret: _secret, ...fields } = body;
+    // Expiry alone leaves revision at 1, but a name or credential edit increments it.
+    const changed = login || accessId !== undefined || fields.name !== profile.name || JSON.stringify(fields.tags) !== JSON.stringify(profile.tags);
+    Object.assign(profile, fields, { revision: profile.revision + (changed ? 1 : 0) });
+    return r.fulfill({ json: profile }); // PUT has no connector presence snapshot.
+  });
+  await page.goto('/?lang=en-US');
+  const card = page.locator(`#rdp-card-${id}`);
+  const modal = page.locator('#server-modal');
+  const edit = async () => {
+    await card.getByRole('button', { name: 'Edit device' }).click();
+    await expect(modal.locator('#server-rdp-user')).toHaveValue('Administrator');
+  };
+  await edit();
+  return { card, modal, edits, edit, submit: modal.locator('#server-submit-btn'), setup: page.locator('.rdp-connector-dialog') };
+}
+
+test('Windows card edits return to the list; replacing login waits for live presence without flashing setup', async ({ page }) => {
+  let release!: () => void;
+  const presence = new Promise<void>(resolve => { release = resolve; });
+  let checks = 0;
+  await page.route(`**/api/rdp/profiles/${id}/connector`, async r => {
+    if (r.request().method() !== 'GET') return r.fallback();
+    checks++;
+    await presence;
+    await r.fulfill({ json: { state: 'online', label: 'WIN', fingerprint: 'a'.repeat(64) } });
+  });
+  const { card, modal, edits, edit, submit, setup } = await openWindowsEditor(page);
+  await modal.locator('#server-rdp-expiry-date').fill('2099-11-23');
+  await submit.click();
+  await expect(modal).toBeHidden();
+  await expect(setup).toHaveCount(0);
+  await edit();
+  await expect(modal.locator('#server-rdp-expiry-date')).toHaveValue('2099-11-23');
+  await modal.locator('#server-rdp-name').fill('Studio');
+  await modal.locator('#server-rdp-tags').fill('Design');
+  await modal.locator('#server-rdp-host').fill(' OFFICE.example.com ');
+  await expect(modal.getByText(/disconnect active CloudSSH desktops/)).toBeHidden();
+  await submit.click();
+  await expect(card).toContainText('Studio');
+  await expect(card).toContainText('Design');
+  await expect(setup).toHaveCount(0);
+  expect(checks).toBe(0);
+  expect(edits).toHaveLength(2);
+  for (const edit of edits) expect(edit).not.toHaveProperty('login');
+
+  await edit();
+  await modal.locator('#server-rdp-password').fill('new-password');
+  await submit.click();
+  await expect(setup.getByRole('status')).toHaveText('Checking connector status…');
+  await expect(setup.locator('.app-loading-spinner')).toBeVisible();
+  await expect(setup.locator('.rdp-connector-actions, .rdp-connector-preview, .rdp-connector-help')).toHaveCount(0);
+  await expect(setup.getByText(/extract the entire ZIP/)).toHaveCount(0);
+  expect(edits[2]).toMatchObject({ revision: 2, login: { password: 'new-password' } });
+  const original = await setup.elementHandle();
+  release();
+  await expect(setup.getByRole('status')).toHaveText('Connector online');
+  await expect(setup.getByRole('button', { name: 'Open desktop' })).toBeVisible();
+  await expect(setup.getByRole('button', { name: /Download/ })).toHaveCount(0);
+  expect(await original.evaluate(node => node.isConnected)).toBe(true);
+});
+
+test('Windows token changes never guess unbound on a failed status check; retry can reveal setup', async ({ page }) => {
+  let checks = 0;
+  await page.route(`**/api/rdp/profiles/${id}/connector`, r => {
+    if (r.request().method() !== 'GET') return r.fallback();
+    if (++checks === 1) return r.fulfill({ status: 503, json: { error: 'unavailable' } });
+    if (checks === 2) return r.fulfill({ json: { state: 'unknown' } });
+    return r.fulfill({ json: { state: 'unbound' } });
+  });
+  const { modal, edits, submit, setup } = await openWindowsEditor(page);
+  await modal.getByLabel('Clear saved token').check();
+  await submit.click();
+  for (const count of [1, 2]) {
+    await expect.poll(() => checks).toBe(count);
+    await expect(setup.getByRole('alert')).toContainText('Could not check connector status');
+    await expect(setup.getByRole('button', { name: /Download|Open desktop|Unlink/ })).toHaveCount(0);
+    await setup.getByRole('button', { name: 'Retry' }).click();
+  }
+  await expect(setup.getByRole('button', { name: 'Download and link this device' })).toBeVisible();
+  await expect(setup.getByRole('alert')).toBeEmpty();
+  expect(edits).toHaveLength(1);
+  expect(edits[0]).toMatchObject({ accessId: '', accessSecret: '' });
+  expect(edits[0]).not.toHaveProperty('login');
+});
+
 test('Windows uses the shared add-server dialog and the main server grid', async ({ page }) => {
   await page.route('**/api/config', route => route.request().method() === 'GET' ? route.fulfill({ json: {
     turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github', rdpEnabled: true,
@@ -305,7 +412,7 @@ test('Windows uses the shared add-server dialog and the main server grid', async
   await expect(modal).toBeVisible();
   await modal.getByLabel('Device name').fill('Renamed device');
   await expect(submit).toBeEnabled();
-  await expect(modal.getByText(/disconnect active CloudSSH desktops/)).toBeVisible();
+  await expect(modal.getByText(/disconnect active CloudSSH desktops/)).toBeHidden();
   await submit.click();
   await expect(page.getByText(/Device settings changed/)).toBeVisible();
   await expect(page.getByText('never render this detail')).toHaveCount(0);
@@ -313,6 +420,7 @@ test('Windows uses the shared add-server dialog and the main server grid', async
   await page.getByRole('alert').filter({ hasText: /Device settings changed/ }).getByRole('button').click();
   await modal.getByLabel('Device name').fill('Windows workstation');
   await modal.locator('#server-rdp-password').fill('replacement');
+  await expect(modal.getByText(/disconnect active CloudSSH desktops/)).toBeVisible();
   await expect(submit).toBeEnabled();
   await modal.locator('#server-rdp-password').fill('');
   await expect(submit).toBeDisabled();

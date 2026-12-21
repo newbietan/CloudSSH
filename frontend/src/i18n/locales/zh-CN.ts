@@ -1138,6 +1138,8 @@ export const zhCN = {
   'rdp.scaleOnly': '仅缩放',
   'rdp.matchFullscreen': '适配全屏',
   'rdp.open': '打开桌面',
+  'rdp.connectorChecking': '正在检测连接器状态…',
+  'rdp.connectorCheckFailed': '暂时无法获取连接器状态，请重试。',
   'rdp.connectorSetup': 'WebRTC直连配置',
   'rdp.connectorRoute': '连接器',
   'rdp.connectorSaveTargetFirst': '请先保存新的连接参数，再配置 WebRTC 直连。',

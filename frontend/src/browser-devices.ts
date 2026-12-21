@@ -8,6 +8,8 @@ import { type LocalDeviceMount, mountLocalDevice } from './local-setup';
 import { onDevicesChange, type SavedDevice, savedDevices } from './local-vault';
 import { notify } from './ui-feedback';
 
+const SHOW_LOCAL_DEVICES_KEY = 'cloudssh_show_local_devices';
+
 /** Only site-origin anonymous records may participate in cloud-page sorting.
  * LAN cards render in a separate origin, never as parent-owned server data. */
 export class BrowserDevices {
@@ -19,29 +21,35 @@ export class BrowserDevices {
 
   constructor(private signal: AbortSignal, private render: () => void,
     private connect: (row: SavedDevice) => Promise<void>) {
-    this.toggle.checked = false;
+    try {
+      this.toggle.checked = localStorage.getItem(SHOW_LOCAL_DEVICES_KEY) === 'true';
+    } catch {
+      this.toggle.checked = false;
+    }
     this.toggle.addEventListener('change', () => {
-      this.stop(false);
-      if (this.enabled) {
-        void this.refresh();
-        if (supportsLocalDevice()) {
-          if (this.localMount) {
-            this.host.hidden = false;
-          } else {
-            const content = document.createElement('div');
-            this.host.replaceChildren(content);
-            this.host.hidden = false;
-            this.localMount = mountLocalDevice(content, this.host, 'cards');
-            this.localMount.onSessionsEmpty(() => {
-              if (!this.enabled) this.stop(true);
-            });
-          }
-        }
-      }
+      try {
+        localStorage.setItem(SHOW_LOCAL_DEVICES_KEY, String(this.enabled));
+      } catch { /* Storage may be blocked. Keep the choice for this page. */ }
+      if (this.enabled) this.show();
+      else this.stop(false);
       this.render();
     }, { signal });
     onDevicesChange(() => { if (this.enabled) void this.refresh(); }, signal);
     signal.addEventListener('abort', () => this.stop(true), { once: true });
+    if (this.enabled) this.show();
+  }
+
+  private show(): void {
+    void this.refresh();
+    if (!supportsLocalDevice()) return;
+    this.host.hidden = false;
+    if (this.localMount) return; // A hidden frame may still own an active terminal.
+    const content = document.createElement('div');
+    this.host.replaceChildren(content);
+    this.localMount = mountLocalDevice(content, this.host, 'cards');
+    this.localMount.onSessionsEmpty(() => {
+      if (!this.enabled) this.stop(true);
+    });
   }
 
   get enabled(): boolean { return !this.signal.aborted && this.toggle.checked; }

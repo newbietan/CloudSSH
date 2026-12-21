@@ -144,16 +144,24 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
   }));
   await page.route('**/api/servers', route => route.fulfill({ json: [] }));
   await page.reload();
+  await expect(toggle).toBeVisible();
   await expect(toggle).not.toBeChecked();
+  expect(probes).toEqual(['HEAD']);
   await toggle.check();
   await list.locator('.local-saved-connect').click();
   await expect.poll(() => logins.length).toBe(2);
   expect(logins[1]).toMatchObject({ host: 'saved.example', port: 2201, username: 'guest', password: 'browser-test-password' });
   await expect(page.locator('#tab-bar .tab-label')).toHaveText('Renamed Jump');
 
-  // Cancel delete preserves the card; confirm deletes it permanently.
+  // Restoring the preference reloads the cards, never the SSH connection.
   await page.reload();
-  await toggle.check();
+  await expect(toggle).toBeChecked();
+  await expect(list.locator('.server-card-title')).toHaveText('Renamed Jump');
+  await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
+  expect(probes).toEqual(['HEAD', 'HEAD', 'HEAD']);
+  expect(logins).toHaveLength(2);
+
+  // Cancel delete preserves the card; confirm deletes it permanently.
   await list.locator('.local-saved-remove').click();
   await expect(page.locator('dialog[open]')).toContainText('Renamed Jump');
   await page.click('dialog[open] .app-dialog__button--cancel');
@@ -162,9 +170,44 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
   await page.click('dialog[open] .app-dialog__button--confirm');
   await expect(list).toHaveCount(0);
   await page.reload();
-  await toggle.check();
+  await expect(toggle).toBeChecked();
   await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
   await expect(list).toHaveCount(0);
+});
+
+test('invalid or blocked local device preferences stay opt-in and do not break the switch', async ({ page }) => {
+  const probes: string[] = [];
+  await page.route(local, route => { probes.push(route.request().method()); return route.abort(); });
+  await page.route('**/api/auth/me', route => route.fulfill({
+    json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
+  }));
+  await page.route('**/api/servers', route => route.fulfill({ json: [] }));
+  await page.addInitScript(() => {
+    const key = 'cloudssh_show_local_devices';
+    localStorage.setItem(key, 'invalid');
+    if (!location.search.includes('blocked')) return;
+    const { getItem, setItem } = Storage.prototype;
+    Storage.prototype.getItem = function (name) {
+      if (name === key) throw new DOMException('Blocked', 'SecurityError');
+      return getItem.call(this, name);
+    };
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key) throw new DOMException('Blocked', 'QuotaExceededError');
+      setItem.call(this, name, value);
+    };
+  });
+  const toggle = page.locator('#show-local-devices');
+  for (const url of ['/', '/?blocked']) {
+    await page.goto(url);
+    await expect(toggle).toBeVisible();
+    await expect(toggle).not.toBeChecked();
+    expect(probes).toEqual([]);
+  }
+  await toggle.check();
+  await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
+  expect(probes).toEqual(['HEAD']);
+  await toggle.uncheck();
+  await expect(page.locator('#server-local-cards')).toBeHidden();
 });
 
 test('legacy remembered anonymous credentials migrate cleanly while unsaved history is dropped', async ({ page }) => {
@@ -244,6 +287,9 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
   await page.check('#show-local-devices');
   const host = page.locator('#server-local-cards');
   const frame = page.frameLocator('#server-local-cards iframe');
+  await frame.locator('body#synced').waitFor({ state: 'attached' });
+  await page.reload();
+  await expect(page.locator('#show-local-devices')).toBeChecked();
   await frame.locator('body#synced').waitFor({ state: 'attached' });
   await expect(host).not.toHaveClass(/local-device-(dialog|session)/);
   await expect(page.locator('#server-local-cards iframe')).toHaveCSS('min-height', '220px');

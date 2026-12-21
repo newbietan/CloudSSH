@@ -112,6 +112,46 @@ describe('RDP profiles and connection leases', () => {
     } finally { database.close(); }
   });
 
+  it('can edit only tags before the first connector query, including after a cold start', async () => {
+    const { request, database } = fixture();
+    try {
+      const { id } = await (await request('profiles', 'POST', target)).json() as { id: string };
+      for (const revision of [1, 2]) {
+        const cold = fixture(database);
+        const tags = [`v${revision}`];
+        const saved = await cold.request(`profiles/${id}`, 'PUT', { ...endpoint, tags, revision });
+        expect(await saved.json()).toMatchObject({ id, tags, revision: revision + 1, hasLogin: true });
+      }
+    } finally { database.close(); }
+  });
+
+  it('keeps a desktop and pending installation through card edits, not credential changes', async () => {
+    const { request, database, issueTicket } = fixture();
+    try {
+      const { id, revision } = await (await request('profiles', 'POST', target)).json() as { id: string; revision: number };
+      const path = `profiles/${id}`;
+      const expires = Date.now() + 60_000;
+      expect((await request(`${path}/connector-setup`, 'POST', { proof: 'a'.repeat(64), revision, expires })).ok).toBe(true);
+      const issue = async () => (await (await issueTicket({ profile: id, binding: bind, savedRevision: revision })).json()) as RdpConnectGrant;
+      const claim = (ticket: string) => request('claim', 'POST', { ticket, binding: bind });
+      const { id: lease } = await (await claim((await issue()).ticket)).json() as { id: string };
+      const stale = await issue();
+      const edit = { ...endpoint, name: 'Office', tags: ['Home'], revision };
+      const saved = await request(path, 'PUT', edit);
+      expect(await saved.json()).toMatchObject({ revision: revision + 1, name: 'Office', tags: ['Home'] });
+      expect((await request(path, 'PUT', edit)).status).toBe(409);
+      expect((await claim(stale.ticket)).status).toBe(409);
+      expect((await request('renew', 'POST', { lease })).ok).toBe(true);
+      const status = async () => (await request(`${path}/connector`, 'GET')).json();
+      expect(await status()).toEqual({ state: 'waiting', expires });
+
+      const replace = { ...edit, revision: revision + 1, login: { ...target.login, password: 'different' } };
+      expect((await request(path, 'PUT', replace)).ok).toBe(true);
+      expect((await request('renew', 'POST', { lease })).status).toBe(404);
+      expect(await status()).toEqual({ state: 'unbound' });
+    } finally { database.close(); }
+  });
+
   it('renews a browser relay only with the current account binding and live session', async () => {
     const revision = 'a'.repeat(32);
     const session = '42:browser-session';
@@ -475,8 +515,9 @@ describe('RDP profiles and connection leases', () => {
       expect(connected).toEqual({ ...initial, last_connected_at: expect.any(Number) });
       await request(path, 'PUT', { ...endpoint, name: 'Renamed', revision: 1 });
       expect((await card()).last_connected_at).toBe(connected.last_connected_at);
-      expect((await request('desktop-ready', 'POST', { lease })).ok).toBe(false);
+      expect((await request('desktop-ready', 'POST', { lease })).ok).toBe(true);
       await request(path, 'PUT', { ...target, host: '8.8.8.8', revision: 2 });
+      expect((await request('desktop-ready', 'POST', { lease })).ok).toBe(false);
       expect((await card()).last_connected_at).toBeNull();
     } finally { database.close(); }
   });

@@ -196,6 +196,15 @@ export class RdpDevices {
       ? { id: device, origin, key: e.key, label: e.label, fingerprint: e.fingerprint }
       : undefined;
   }
+  preservePendingOnCardEdit(user: number, profile: string, revision: number) {
+    this.sql.exec(
+      'UPDATE rdp_device_enrollments SET revision=? WHERE user_id=? AND profile=? AND revision=?',
+      revision + 1,
+      user,
+      profile,
+      revision
+    );
+  }
   clearPending(user: number, profile: string) {
     this.sql.exec(
       'DELETE FROM rdp_device_enrollments WHERE user_id=? AND profile=?',

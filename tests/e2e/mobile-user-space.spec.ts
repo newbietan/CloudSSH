@@ -50,6 +50,11 @@ test('移动端隐藏本地设备，且不尝试探测回环服务', async ({ pa
     return route.abort();
   });
   await page.goto('/?lang=zh-CN');
+  const toggle = page.locator('#show-local-devices');
+  await toggle.check();
+  await page.reload();
+  await expect(toggle).toBeChecked();
+  await expect(page.locator('#server-local-cards')).toBeHidden();
   await page.click('#add-server-btn');
   await expect(page.locator('#modal-transport-tab-tunnel')).toBeVisible();
   await expect(page.locator('#modal-transport-tab-local')).toBeHidden();

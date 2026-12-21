@@ -1139,6 +1139,8 @@ export const zhTW = {
   'rdp.scaleOnly': '僅縮放',
   'rdp.matchFullscreen': '配合全螢幕',
   'rdp.open': '開啟桌面',
+  'rdp.connectorChecking': '正在檢查連接器狀態…',
+  'rdp.connectorCheckFailed': '暫時無法取得連接器狀態，請重試。',
   'rdp.connectorSetup': 'WebRTC直連設定',
   'rdp.connectorRoute': '連接器',
   'rdp.connectorSaveTargetFirst': '請先儲存新的連線設定，再設定 WebRTC 直連。',

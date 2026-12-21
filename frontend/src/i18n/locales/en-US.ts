@@ -1199,6 +1199,8 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'rdp.scaleOnly': 'Scale only',
   'rdp.matchFullscreen': 'Fit full screen',
   'rdp.open': 'Open desktop',
+  'rdp.connectorChecking': 'Checking connector status…',
+  'rdp.connectorCheckFailed': 'Could not check connector status. Please try again.',
   'rdp.connectorSetup': 'WebRTC direct settings',
   'rdp.connectorRoute': 'Connector',
   'rdp.connectorSaveTargetFirst': 'Save the new connection settings before setting up WebRTC.',
