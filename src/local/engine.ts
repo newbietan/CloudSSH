@@ -2,7 +2,7 @@
 import { LOCAL_ORIGIN, localAddress, type LocalEvent, type LocalRequest } from '../local-protocol';
 import { isRestrictedTcpPort } from '../tcp-port-policy';
 import type { SSHConnectionConfig } from '../types';
-import { SSHSession, type SSHSessionClient } from '../worker/ssh-session';
+import { SSHSession, type SSHSessionClient, terminalPong } from '../worker/ssh-session';
 
 const page = globalThis as unknown as {
   onmessage: (event: { data: LocalRequest }) => void;
@@ -142,13 +142,23 @@ async function receive(message: LocalRequest): Promise<void> {
     case 'send':
       if (message.channel) {
         if (attachment?.channel === message.channel) await session?.handleSFTPWebSocketMessage(message.data);
-      } else if (!started && typeof message.data === 'string') {
+      } else if (session) {
+        await session.handleWebSocketMessage(message.data);
+      } else if (typeof message.data === 'string') {
+        // The terminal probes as soon as this worker opens, before the signed
+        // loopback dial creates SSHSession. Never send those probes over SSH.
+        const pending = JSON.parse(message.data);
+        if (pending?.type === 'ping') {
+          post({ kind: 'data', channel: 0, data: terminalPong(pending.id) });
+          return;
+        }
+        if (started) return;
         started = true;
         const { host, port, username, password, privateKey, certificate, authMethod, cols, rows,
-          expectedFingerprint, expectedHostKeyType, verifyLegacyRsa } = JSON.parse(message.data);
+          expectedFingerprint, expectedHostKeyType, verifyLegacyRsa } = pending;
         open({ host, port, username, password: password ?? '', privateKey, certificate, authMethod,
           cols, rows, expectedFingerprint, expectedHostKeyType, verifyLegacyRsa });
-      } else await session?.handleWebSocketMessage(message.data);
+      }
   }
 }
 

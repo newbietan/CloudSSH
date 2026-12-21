@@ -153,9 +153,12 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
         unavailable('local.notDetected');
         return;
       }
+      // Older local engines drop the initial probe and restart every healthy shell.
+      const features = response.headers.get('X-CloudSSH-Features')?.split(/\s+/);
       if (mode !== 'embed-v1' || response.headers.get('X-CloudSSH-Session') !== 'single-use' ||
           response.headers.get('X-CloudSSH-Vault') !== 'v1' ||
-          response.headers.get('X-CloudSSH-Credentials') !== 'browser-key') {
+          response.headers.get('X-CloudSSH-Credentials') !== 'browser-key' ||
+          (!preview && !features?.includes('early-pong'))) {
         unavailable('local.update');
         return;
       }

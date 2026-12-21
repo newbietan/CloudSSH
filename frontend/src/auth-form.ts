@@ -681,7 +681,7 @@ export class ConnectionForm {
     this.connectionGeneration++;
     this.resetKeyPicker?.();
     this.authMode = mode;
-    this.localDevices?.reset(mode);
+    this.localDevices?.reset();
     for (const value of ['password', 'key', 'none', 'cf_ca'] as const) {
       const tabId = value === 'cf_ca' ? 'auth-tab-cf-ca' : `auth-tab-${value}`;
       const tab = document.getElementById(tabId)!;
@@ -1004,7 +1004,7 @@ export class ConnectionForm {
         selectedPrivateKey = login.privateKey;
         const pending = login.pending;
         if (pending) onFirstShellReady = () => void devices.commit(pending);
-        devices.reset(this.authMode);
+        devices.reset();
         this.resetKeyPicker?.();
       } finally { connectButton.disabled = false; }
     } else if (this.authMode === 'key' && selectedPrivateKey) {

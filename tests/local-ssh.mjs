@@ -8,7 +8,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, webkit } from '@playwright/test';
-import { checkInventory, installCloudPage, openEmbedded } from './local-embed.mjs';
+import { checkInventory, checkRememberLabel, installCloudPage, openEmbedded } from './local-embed.mjs';
 import { checkSavedPassword } from './local-saved.mjs';
 
 const temp = mkdtempSync(join(tmpdir(), 'cloudssh-local-'));
@@ -76,8 +76,10 @@ try {
       await page.waitForSelector('#host');
       assert.equal(await page.locator('dialog[open]').count(), 0);
       assert.equal([...endpoints].some(path => /\/(pair|check|authorize)$/.test(path)), false);
-      if (embedded) page = await openEmbedded(root);
-      else await page.reload();
+      if (embedded) {
+        await checkRememberLabel(root, page);
+        page = await openEmbedded(root);
+      } else await page.reload();
       await page.fill('#host', '127.0.0.1');
       await page.fill('#username', username);
       await page.fill('#password', 'not-a-real-password');
@@ -112,6 +114,13 @@ try {
       assert.ok((await page.locator('dialog[open]').innerText()).includes(fingerprint));
       await page.click('dialog[open] .app-dialog__button--confirm');
       await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
+      if (embedded) {
+        // Cross the 10s foreground probe deadline and the first 2s retry.
+        // A fresh authenticated shell can look identical; count actual dials.
+        await delay(13_000);
+        assert.equal(approvals, 2, 'the first heartbeat must not restart a healthy local shell');
+        assert.equal(await page.locator('.tab-dot-connected').count(), 1);
+      }
       await page.click('#sftp-toggle-btn');
       await page.waitForSelector('[data-name="local-ssh-proof.txt"]');
       await page.dblclick('[data-name="local-ssh-proof.txt"]');
@@ -147,6 +156,24 @@ try {
         assert.equal(approvals, 3);
         if (embedded) page = await openEmbedded(root, 1);
         else await page.reload();
+        if (engine === chromium && !embedded) {
+          // Simulate a different machine previously occupying this LAN address.
+          // Using a remembered credential must not bypass a changed host pin.
+          const previous = execFileSync('ssh-keygen', ['-lf', join(temp, 'client.pub')], { encoding: 'utf8' }).split(' ')[1];
+          const pin = () => page.evaluate(() =>
+            JSON.parse(localStorage.getItem('cloudssh_known_hosts'))['192.168.1.77:22']);
+          assert.equal(await pin(), fingerprint);
+          await page.evaluate(old => {
+            localStorage.setItem('cloudssh_known_hosts', JSON.stringify({ '192.168.1.77:22': old }));
+          }, previous);
+          await page.click('.local-saved-connect');
+          const warning = await page.locator('dialog[open]').innerText();
+          assert.ok(warning.includes(previous) && warning.includes(fingerprint));
+          await page.click('dialog[open] .app-dialog__button--cancel');
+          await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
+          assert.equal(await pin(), previous);
+          await page.reload();
+        }
         await page.click('.local-saved-remove');
         await page.click('dialog[open] .app-dialog__button--confirm');
         await page.waitForSelector('.local-saved-use', { state: 'detached' });

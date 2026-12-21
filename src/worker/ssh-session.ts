@@ -143,6 +143,12 @@ interface ReceiveKeys {
   spec: CipherSpec;
 }
 
+/** A terminal probe checks its message transport, not SSH activity or authentication. */
+export function terminalPong(id: unknown): string {
+  const valid = typeof id === 'string' && id.length > 0 && id.length <= 128;
+  return JSON.stringify(valid ? { type: 'pong', id } : { type: 'pong' });
+}
+
 /** Browser sockets and headless operation sinks share only lifecycle notifications. */
 export type SSHSessionClient = Pick<WebSocket, 'send' | 'close' | 'readyState'>;
 
@@ -2274,9 +2280,7 @@ export class SSHSession {
           return;
         }
         if (parsed.type === 'ping') {
-          const id =
-            typeof parsed.id === 'string' && parsed.id.length <= 128 ? parsed.id : undefined;
-          this.ws.send(JSON.stringify({ type: 'pong', ...(id ? { id } : {}) }));
+          this.ws.send(terminalPong(parsed.id));
           return;
         }
         if (parsed.type === 'resize') {

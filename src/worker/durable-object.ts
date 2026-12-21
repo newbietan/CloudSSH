@@ -11,7 +11,7 @@ import {
 } from '../share-resume-schema';
 import { isRestrictedTcpPort } from '../tcp-port-policy';
 import { checkHostResolved } from './dns-check';
-import { SSHSession } from './ssh-session';
+import { SSHSession, terminalPong } from './ssh-session';
 import { isValidTunnelHostname, TunnelWebSocketStream } from './tunnel-stream';
 
 /**
@@ -299,8 +299,7 @@ export class SSHSessionDO {
         return;
       }
       if (msg.type === 'ping') {
-        const id = typeof msg.id === 'string' && msg.id.length <= 128 ? msg.id : undefined;
-        ws.send(JSON.stringify({ type: 'pong', ...(id ? { id } : {}) }));
+        ws.send(terminalPong(msg.id));
         return;
       }
 

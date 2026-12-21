@@ -54,6 +54,32 @@ export async function checkInventory(page) {
   await panel.waitFor({ state: 'detached' });
 }
 
+export async function checkRememberLabel(page, device) {
+  const label = device.locator('label[for="remember-me"]');
+  const remember = device.locator('#remember-me');
+  for (const [locale, title, explanation] of [
+    ['zh-CN', '记住设备', '（同一浏览器中使用此站点的人也可连接，请只在个人设备上保存。）'],
+    ['zh-TW', '記住裝置', '（使用同一瀏覽器開啟此網站的其他人也能連線，請只在個人裝置上儲存。）'],
+    ['en-US', 'Remember device', ' (Others using this site in the same browser can also connect. Save only on a personal device.)'],
+  ]) {
+    await page.locator('.local-device-frame').evaluate((node, locale) => {
+      node.contentWindow.postMessage({ type: 'cloudssh-local-display', locale }, 'http://127.0.0.1:37629');
+    }, locale);
+    await label.getByText(title, { exact: true }).waitFor();
+    for (const mode of ['password', 'key', 'none']) {
+      await device.click('#auth-tab-' + mode);
+      assert.equal(await remember.isChecked(), false);
+      assert.equal(await label.innerText(), title);
+      await label.click();
+      assert.equal(await remember.isChecked(), true);
+      assert.equal(await label.innerText(), title + explanation);
+      assert.equal(await label.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    }
+  }
+  await remember.uncheck();
+  assert.equal(await label.innerText(), 'Remember device');
+}
+
 export async function openEmbedded(page, index = 0) {
   await page.goto(sites[index] + '/');
   await page.click('#add-server-btn');
@@ -71,7 +97,7 @@ export async function openEmbedded(page, index = 0) {
   const device = page.frame({ url: 'http://127.0.0.1:37629/' });
   assert.ok(device);
   await device.waitForSelector('#host');
-  assert.equal(await device.locator('label[for="remember-me"]').textContent(), 'Remember device');
+  assert.equal(await device.locator('label[for="remember-me"]').innerText(), 'Remember device');
   assert.equal(await device.locator('#auth-section').evaluate(el => getComputedStyle(el).animationName), 'none');
   assert.equal(await device.inputValue('#host'), '');
   assert.equal(await device.inputValue('#username'), '');

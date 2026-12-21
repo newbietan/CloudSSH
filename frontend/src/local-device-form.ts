@@ -65,12 +65,12 @@ export class LocalDeviceForm {
     this.saved.className = 'text-xs border-t border-dim pt-3';
     document.getElementById('recent-connections-section')!.before(this.saved);
     this.remember.autocomplete = 'off';
+    this.remember.classList.add('shrink-0');
+    const label = document.querySelector<HTMLLabelElement>('label[for="remember-me"]')!;
+    label.removeAttribute('data-i18n');
     const hint = localizedElement('span', 'local.sharedDevice');
     hint.id = 'local-remember-hint';
-    hint.className = 'text-muted text-xs';
-    this.remember.setAttribute('aria-describedby', hint.id);
-    this.remember.parentElement!.classList.add('flex-wrap');
-    this.remember.parentElement!.append(hint);
+    label.replaceChildren(localizedElement('span', 'local.rememberDevice'), hint);
     this.useNew.type = 'button';
     this.useNew.className = 'text-xs text-primary underline';
     this.remember.parentElement!.after(this.useNew);
@@ -78,7 +78,7 @@ export class LocalDeviceForm {
     for (const id of ['host', 'port', 'username']) {
       document.getElementById(id)!.addEventListener('input', () => this.clear());
     }
-    this.reset('password');
+    this.reset();
     void this.refresh();
   }
 
@@ -93,14 +93,9 @@ export class LocalDeviceForm {
     }
   }
 
-  reset(mode: string): void {
+  reset(): void {
     this.clear();
     this.remember.checked = false;
-    const key = mode === 'password' ? 'local.rememberPassword' :
-      mode === 'key' ? 'local.rememberKey' : 'local.rememberDevice';
-    const text = this.remember.nextElementSibling as HTMLElement;
-    text.dataset.i18n = key;
-    text.textContent = t(key);
   }
 
   async refresh(): Promise<void> {
