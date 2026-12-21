@@ -148,6 +148,8 @@ try {
           assert.equal(await page.locator('#local-saved').isVisible(), false);
           await checkInventory(root, phrase);
           assert.equal(approvals, 3);
+          page = await openEmbedded(root, 1);
+          assert.equal(await page.locator('#local-saved').isVisible(), false);
         } else {
           await page.reload();
           await page.click('#local-saved .local-saved-use');
