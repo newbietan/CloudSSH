@@ -63,13 +63,38 @@ export async function checkInventory(page, phrase) {
   await preview.locator('#device-edit-dialog button[type="submit"]').click();
   await preview.locator('.device-card .server-card-title').getByText('Lab Renamed', { exact: true }).waitFor();
   await preview.locator('.device-card .device-tags').getByText('#edited', { exact: true }).waitFor();
-  // Wrong passphrase does not dial or open a session; valid passphrase opens a unified tab in parent TabManager.
-  await preview.locator('.device-card .local-saved-connect').click();
+  // A card starts showing progress before key unlock. Only an accepted form submission may dial.
+  const connect = preview.locator('.device-card .local-saved-connect');
+  await connect.click();
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
+  assert.equal(await connect.getAttribute('aria-busy'), 'true');
+  assert.equal(await connect.isDisabled(), true);
+  assert.equal(await connect.textContent(), 'Connecting…');
+  assert.equal(await connect.locator('.app-loading-spinner').count(), 1);
   await preview.locator('#app-dialog-input').fill('incorrect passphrase');
   await preview.locator('#app-dialog-input').press('Enter');
   await preview.locator('[role="alert"] .app-toast__message').waitFor({ state: 'visible' });
-  await preview.locator('.device-card .local-saved-connect').click();
+  await preview.locator('.local-saved-connect[aria-busy="false"]:enabled').waitFor();
+  assert.equal(await preview.getByRole('button', { name: 'Connect', exact: true }).isEnabled(), true);
+
+  const changePort = async port => {
+    await preview.locator('.local-saved-edit').click();
+    await preview.locator('#device-edit-port').fill(port);
+    await preview.locator('#device-edit-dialog button[type="submit"]').click();
+    await preview.locator('.server-host-badge').filter({ hasText: new RegExp(':' + port + '$') }).waitFor();
+  };
+  for (const [port, message] of [['2222', 'Connection timed out'], ['2223', 'Connection refused']]) {
+    await changePort(port);
+    await connect.click();
+    await preview.locator('#app-dialog-input').fill(phrase);
+    await preview.locator('#app-dialog-input').press('Enter');
+    await preview.locator('[role="alert"] .app-toast__message').filter({ hasText: message }).waitFor();
+    await preview.locator('.local-saved-connect[aria-busy="false"]:enabled').waitFor();
+    assert.equal(await page.locator('#tab-bar .tab-item').count(), 0);
+    assert.equal(await page.evaluate(() => document.body.innerText.includes('192.168.1.77')), false);
+  }
+  await changePort('22');
+  await connect.click();
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
   await preview.locator('#app-dialog-input').fill(phrase);
   await preview.locator('#app-dialog-input').press('Enter');

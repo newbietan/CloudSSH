@@ -64,6 +64,14 @@ html.local-hide-details #connection-form > .device-fields { display: none; }
 .device-card .local-saved-edit,
 .device-card .local-saved-remove { display: grid; place-items: center; }
 .device-card .local-saved-use:hover { text-decoration: underline; }
+.local-saved-connect .material-symbols-outlined { font-size: 14px; }
+.local-saved-connect .app-loading-spinner {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border-top-color: currentColor;
+}
+.local-saved-connect[aria-busy="true"] { cursor: progress; }
 html.local-cards:not(:has(.terminal-active)) :is(#connection-form, .app-background) {
   display: none;
 }

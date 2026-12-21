@@ -36,6 +36,16 @@ interface Actions {
   remove: () => void;
 }
 
+export function setDeviceConnecting(button: HTMLButtonElement, busy: boolean): void {
+  button.disabled = busy;
+  button.setAttribute('aria-busy', String(busy));
+  const icon = document.createElement('span');
+  icon.setAttribute('aria-hidden', 'true');
+  icon.className = busy ? 'app-loading-spinner' : 'material-symbols-outlined';
+  if (!busy) icon.textContent = 'power_settings_new';
+  button.replaceChildren(icon, t(busy ? 'server.connecting' : 'common.connect'));
+}
+
 // Present browser devices like server cards without giving them a cloud ID or
 // any cloud management actions. Only fixed icons and trusted translations go into HTML.
 export function createDeviceCard(row: SavedDevice, actions: Actions): HTMLElement {
@@ -135,7 +145,7 @@ export function createDeviceCard(row: SavedDevice, actions: Actions): HTMLElemen
   connect.className = 'server-connect-button cyber-button text-primary flex-1 min-w-0 py-1.5 px-3 text-[10px] font-bold tracking-[0.1em] uppercase flex items-center justify-center gap-1';
   if (actions.connect) {
     connect.classList.add('local-saved-connect');
-    connect.innerHTML = `<span class="material-symbols-outlined" style="font-size:14px">power_settings_new</span>${t('common.connect')}`;
+    setDeviceConnecting(connect, false);
     connect.addEventListener('click', event => {
       if (event.isTrusted && !document.hidden) actions.connect?.(connect);
     });

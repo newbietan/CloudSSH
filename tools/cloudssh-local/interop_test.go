@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -24,6 +25,13 @@ func TestBrowserFixture(t *testing.T) {
 	defer b.revoke()
 
 	b.dial = func(ctx context.Context, network, target string) (net.Conn, error) {
+		// Deterministic failures for saved-card retries. Never dial these addresses.
+		switch target {
+		case "192.168.1.77:2222":
+			return nil, context.DeadlineExceeded
+		case "192.168.1.77:2223":
+			return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+		}
 		if network != "tcp" || target != "192.168.1.77:22" {
 			t.Errorf("unexpected target")
 			return nil, net.ErrClosed

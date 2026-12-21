@@ -7,7 +7,8 @@ import {
 } from '../../src/local-protocol';
 import { rawHostKeyType } from '../../src/ssh/algorithms';
 import { signLocalDestination } from './device-identity';
-import { setLocale, t } from './i18n';
+import { setLocale, t, type TranslationKey } from './i18n';
+import { localizedSSHMessage } from './terminal-status';
 import {
   normalizeChangedHostKeyMessage,
   normalizeVerifiedHostKeyMessage,
@@ -194,8 +195,19 @@ export function initLocalFrame(preview?: HTMLElement): void {
   });
 }
 
-function failMessageKey(reason: string): 'local.target' | 'local.banner' | 'local.dial' {
-  return reason === 'target' ? 'local.target' : reason === 'banner' ? 'local.banner' : 'local.dial';
+export function localFailureKey(reason: string): TranslationKey {
+  switch (reason) {
+    case 'target': return 'local.target';
+    case 'banner': return 'local.banner';
+    case 'timeout': return 'local.dialTimeout';
+    case 'refused': return 'local.dialRefused';
+    case 'unreachable': return 'local.unreachable';
+    case 'component': return 'local.componentLost';
+    case 'denied': return 'local.authorizationFailed';
+    case 'ssh_handshake': return 'local.sshHandshakeFailed';
+    case 'disconnected': return 'local.disconnected';
+    default: return 'local.dial';
+  }
 }
 
 /** Start a user-authorized local SSH Worker and transfer its session MessagePort after KEX to the parent tab bar.
@@ -302,11 +314,11 @@ export function startBridgedLocalSession(
       worker.onerror = () => {
         if (closed) return;
         if (!handedOff) {
-          notify(t('local.dial'), { variant: 'danger' });
+          notify(t('local.componentLost'), { variant: 'danger' });
           teardown(false);
           finish(false);
         } else {
-          sendToParent({ kind: 'failed', reason: 'dial' });
+          sendToParent({ kind: 'failed', reason: 'component' });
           teardown(false);
         }
       };
@@ -344,7 +356,7 @@ export function startBridgedLocalSession(
             if (!closed) worker.postMessage({ kind: 'proof', proof });
           }).catch(() => {
             if (closed) return;
-            notify(t('local.dial'), { variant: 'danger' });
+            notify(t('local.authorizationFailed'), { variant: 'danger' });
             teardown(false);
             finish(false);
           });
@@ -368,7 +380,7 @@ export function startBridgedLocalSession(
         }
         if (data.kind === 'failed') {
           if (!handedOff) {
-            if (!cancelledByUser) notify(t(failMessageKey(data.reason)), { variant: 'danger' });
+            if (!cancelledByUser) notify(t(localFailureKey(data.reason)), { variant: 'danger' });
             teardown(false);
             finish(false);
           } else {
@@ -480,7 +492,12 @@ export function startBridgedLocalSession(
                 handoff();
               } else if (msg.type === 'error' && !handedOff) {
                 if (!cancelledByUser) {
-                  notify(typeof msg.message === 'string' ? msg.message : t('local.dial'), { variant: 'danger' });
+                  const event = typeof msg.event === 'string' ? msg.event : undefined;
+                  const detail = msg.params && typeof msg.params === 'object' && 'message' in msg.params
+                    ? msg.params.message : undefined;
+                  const fallback = t('local.sshHandshakeFailed');
+                  const message = typeof detail === 'string' ? detail : fallback;
+                  notify(localizedSSHMessage(fallback, event, { message }), { variant: 'danger' });
                 }
                 teardown(false);
                 finish(false);
@@ -550,11 +567,11 @@ export function localSocket(host: string, port: number): SessionSocket {
   };
   const fail = (reason: string) => {
     if (!channels.has(0)) return;
-    notify(t(failMessageKey(reason)), { variant: 'danger' });
+    notify(t(localFailureKey(reason)), { variant: 'danger' });
     if (terminal.readyState === WebSocket.CONNECTING) terminal.onerror?.(new Event('error'));
     terminal.close();
   };
-  worker.onerror = () => fail('dial');
+  worker.onerror = () => fail('component');
   worker.onmessage = ({ data }: MessageEvent<LocalEvent>) => {
     if (data.kind === 'failed') return fail(data.reason);
     if (data.kind === 'sign') {

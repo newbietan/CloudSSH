@@ -174,7 +174,7 @@ try {
           page = await openEmbedded(root, 1);
           assert.equal(await page.locator('#local-saved').isVisible(), false);
           await checkInventory(root, phrase);
-          assert.equal(approvals, 3);
+          assert.equal(approvals, 5); // Two known dial failures, then the original saved endpoint.
           page = await openEmbedded(root, 1);
           assert.equal(await page.locator('#local-saved').isVisible(), false);
         } else {
@@ -201,11 +201,22 @@ try {
             await page.click('dialog[open] .app-dialog__button--cancel');
             await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
             assert.equal(await pin(), previous);
+            // Restore the test machine's verified pin before the separate authentication-rejection case.
+            await page.evaluate(fp => {
+              localStorage.setItem('cloudssh_known_hosts', JSON.stringify({ '192.168.1.77:22': fp }));
+            }, fingerprint);
             await page.reload();
           }
           await page.click('.local-saved-remove');
           await page.click('dialog[open] .app-dialog__button--confirm');
           await page.waitForSelector('.local-saved-use', { state: 'detached' });
+          // The test SSH daemon only accepts a key. This rejection is not a dial error.
+          await page.fill('#host', '192.168.1.77');
+          await page.fill('#username', username);
+          await page.click('#auth-tab-none');
+          await page.click('#connect-btn');
+          await page.locator('[role="alert"] .app-toast__message').filter({ hasText: 'rejected none authentication' }).waitFor();
+          assert.equal(await page.locator('.tab-dot-connected').count(), 0);
         }
         assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('PRIVATE KEY')), false);
       }

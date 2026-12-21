@@ -1276,6 +1276,9 @@ export class SSHTerminal {
                 this.clearReconnectTimeout();
                 this.authChallengeDialog?.dismiss();
               }
+              if (socket.isLocal && ['auth_failed', 'auth_interactive_failed', 'auth_none_rejected'].includes(msg.event)) {
+                notify(localizedSSHMessage('', msg.event), { variant: 'danger' });
+              }
               if (msg.event === 'share_session_expired') {
                 // 服务端已按最长会话时长终结：后续恢复请求必然失败，直接进入终态
                 this.shareSessionEndedByServer = true;

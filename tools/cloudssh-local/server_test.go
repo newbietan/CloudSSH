@@ -9,11 +9,13 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -91,6 +93,25 @@ func TestSingleUseAuthorizationAndHTTPBoundary(t *testing.T) {
 	}
 	if post(address, origin, "/authorize", body).Code != 403 {
 		t.Fatal("replayed closed challenge")
+	}
+}
+
+func TestDialFailure(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "timeout"},
+		{syscall.ETIMEDOUT, "timeout"},
+		{syscall.EHOSTUNREACH, "unreachable"},
+		{syscall.ENETUNREACH, "unreachable"},
+		{syscall.ECONNREFUSED, "refused"},
+		{errors.New("sensitive endpoint: connection refused"), "dial"},
+	} {
+		err := &net.OpError{Op: "dial", Net: "tcp", Err: tt.err}
+		if got := dialFailure(err); got != tt.want {
+			t.Errorf("dialFailure(%v): got %q, want %q", err, got, tt.want)
+		}
 	}
 }
 

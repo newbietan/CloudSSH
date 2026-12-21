@@ -4,7 +4,7 @@ import {
   type LocalBridgeToParent,
 } from '../../src/local-protocol';
 import { getLocale, localizedElement, onLocaleChange, t, type TranslationKey } from './i18n';
-import type { LocalExecResult, SessionSocket } from './local-session';
+import { localFailureKey, type LocalExecResult, type SessionSocket } from './local-session';
 import { createModalHeader } from './modal-ui';
 import { supportsLocalDevice } from './local-platform';
 import { confirmAction, notify } from './ui-feedback';
@@ -132,9 +132,7 @@ class BridgedLocalSocket implements SessionSocket {
       return;
     }
     if (data.kind === 'failed') {
-      const key = data.reason === 'target' ? 'local.target' :
-        data.reason === 'banner' ? 'local.banner' : 'local.dial';
-      notify(t(key), { variant: 'danger' });
+      notify(t(localFailureKey(data.reason)), { variant: 'danger' });
       this.finishClose(1006);
       return;
     }

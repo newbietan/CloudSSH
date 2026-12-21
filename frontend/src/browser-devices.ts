@@ -1,5 +1,5 @@
 import { migrateAnonymousDevices } from './anonymous-devices';
-import { createDeviceCard, deviceName, deviceTitle } from './device-card';
+import { createDeviceCard, deviceName, deviceTitle, setDeviceConnecting } from './device-card';
 import { editDevice } from './device-fields';
 import { t } from './i18n';
 import { removeDevice } from './local-device-form';
@@ -116,9 +116,9 @@ export class BrowserDevices {
     return createDeviceCard(row, {
       connect: legacy ? undefined : async button => {
         if (!this.enabled || button.disabled) return;
-        button.disabled = true;
+        setDeviceConnecting(button, true);
         try { await this.connect(row); }
-        finally { button.disabled = false; }
+        finally { setDeviceConnecting(button, false); }
       },
       edit: legacy ? undefined : () => {
         if (this.enabled) editDevice(row, () => void this.refresh());

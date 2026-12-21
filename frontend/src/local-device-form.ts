@@ -1,5 +1,5 @@
 import { localizedElement, onLocaleChange, t } from './i18n';
-import { createDeviceCard, deviceName } from './device-card';
+import { createDeviceCard, deviceName, setDeviceConnecting } from './device-card';
 import { deviceFields, editDevice } from './device-fields';
 import { migrateAnonymousDevices } from './anonymous-devices';
 import {
@@ -103,6 +103,8 @@ export class BrowserDeviceForm {
   private useNew = localizedElement('button', 'local.useNew');
   private selected?: Pick<SavedDevice, 'id' | 'savedAt' | 'name'>;
   private chosenName?: string;
+  private submittingCard?: { id: string; button: HTMLButtonElement };
+  private connectingCard?: { id: string; button: HTMLButtonElement };
   private revision = 0;
 
   constructor(private fill: (item: LocalTarget) => void) {
@@ -141,6 +143,22 @@ export class BrowserDeviceForm {
     });
     this.reset();
     void this.refresh();
+  }
+
+  // Only the trusted, validated form submit starts progress. requestSubmit can also
+  // be rejected by the browser or the activation guard without firing this path.
+  async submit(connect: () => Promise<void>): Promise<void> {
+    if (this.connectingCard) return;
+    const card = this.submittingCard;
+    if (!card) return connect();
+    this.connectingCard = card;
+    setDeviceConnecting(card.button, true);
+    try {
+      await connect();
+    } finally {
+      this.connectingCard = undefined;
+      setDeviceConnecting(card.button, false);
+    }
   }
 
   private readDetails(): DeviceDetails {
@@ -224,13 +242,18 @@ export class BrowserDeviceForm {
         document.getElementById('auth-key-section')!.hidden = true;
         document.getElementById('connect-btn')!.focus();
       };
-      this.saved.append(createDeviceCard(row, {
+      const card = createDeviceCard(row, {
         select: LOCAL_CARDS ? undefined : choose,
-        connect: legacy ? undefined : () => {
-          if (document.querySelector<HTMLButtonElement>('#connect-btn')!.disabled) return;
+        connect: legacy ? undefined : button => {
+          if (this.connectingCard || document.querySelector<HTMLButtonElement>('#connect-btn')!.disabled) return;
           choose();
-          // Keep target validation, Turnstile, key unlock and SSH trust on the ordinary form path.
-          this.remember.form?.requestSubmit();
+          this.submittingCard = { id: row.id, button };
+          try {
+            // Keep target validation, Turnstile, key unlock and SSH trust on the ordinary form path.
+            this.remember.form?.requestSubmit();
+          } finally {
+            this.submittingCard = undefined;
+          }
         },
         edit: legacy ? undefined : () => editDevice(row, () => {
           if (this.selected?.id === row.id) this.clear();
@@ -241,7 +264,13 @@ export class BrowserDeviceForm {
           if (this.selected?.id === row.id) this.clear();
           await this.refresh();
         },
-      }));
+      });
+      // Locale or vault updates can replace the button during a dial.
+      if (!legacy && this.connectingCard?.id === row.id) {
+        this.connectingCard.button = card.querySelector<HTMLButtonElement>('.local-saved-connect')!;
+        setDeviceConnecting(this.connectingCard.button, true);
+      }
+      this.saved.append(card);
     }
   }
 

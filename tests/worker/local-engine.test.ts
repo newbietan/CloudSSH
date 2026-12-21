@@ -8,6 +8,40 @@ afterEach(() => {
   vi.resetModules();
 });
 
+it.each([
+  ['challenge', '', 'component'],
+  ['challenge', 'refused', 'component'],
+  ['connecting', 'timeout', 'timeout'],
+  ['connecting', 'refused', 'refused'],
+  ['connecting', 'unreachable', 'unreachable'],
+  ['connecting', 'dial', 'dial'],
+  ['connecting', 'denied', 'denied'],
+  ['connecting', 'unexpected private error text', 'component'],
+])('limits %s close reason %j to a known UI code', async (stage, reason, expected) => {
+  const events: LocalEvent[] = [];
+  const handlers = new Map<string, (event: { data?: string; reason?: string }) => void>();
+  vi.stubGlobal('WebSocket', class {
+    addEventListener(name: string, listener: (event: { data?: string; reason?: string }) => void) {
+      handlers.set(name, listener);
+    }
+    send() {}
+  });
+  vi.stubGlobal('postMessage', (event: LocalEvent) => events.push(event));
+  vi.stubGlobal('onmessage', null);
+  await import('../../src/local/engine');
+  const worker = globalThis as unknown as { onmessage(event: { data: LocalRequest }): void };
+  worker.onmessage({ data: { kind: 'send', channel: 0, data: JSON.stringify({
+    host: '192.168.1.77', port: 22, username: 'tester', authMethod: 'none',
+  }) } });
+  if (stage === 'connecting') {
+    handlers.get('message')!({ data: 'test challenge' });
+    worker.onmessage({ data: { kind: 'proof', proof: 'test proof' } });
+  }
+  handlers.get('close')!({ reason });
+  handlers.get('close')!({ reason: 'second close' });
+  expect(events.filter(event => event.kind === 'failed')).toEqual([{ kind: 'failed', reason: expected }]);
+});
+
 it('answers terminal probes before SSHSession exists without extending a stalled local dial', async () => {
   vi.useFakeTimers();
   const events: LocalEvent[] = [];
@@ -50,5 +84,6 @@ it('answers terminal probes before SSHSession exists without extending a stalled
 
   await vi.advanceTimersByTimeAsync(10_000);
   send({ type: 'ping', id: 'after-close' });
-  expect(events).toEqual([{ kind: 'failed', reason: 'dial' }]);
+  // No challenge arrived: the component, not a LAN SSH server, was unresponsive.
+  expect(events).toEqual([{ kind: 'failed', reason: 'component' }]);
 });

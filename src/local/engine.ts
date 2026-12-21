@@ -96,10 +96,19 @@ function open(config: SSHConnectionConfig): void {
     }),
     close() { ws.close(); },
   };
-  const timeout = setTimeout(() => fail('dial'), 20_000);
+  // Only an explicit dial result from the bridge describes the LAN target.
+  // A missing challenge or an interrupted loopback socket is not an SSH rejection.
+  const timeout = setTimeout(() => fail(state === 'connecting' ? 'timeout' : 'component'), 20_000);
   ws.addEventListener('close', event => {
     clearTimeout(timeout);
-    if (!closed) fail(event.reason || 'dial');
+    if (closed) return;
+    if (state === 'connecting' && ['timeout', 'refused', 'unreachable', 'dial', 'denied', 'target'].includes(event.reason)) {
+      fail(event.reason);
+    } else if (state === 'ready') {
+      fail(event.reason === 'banner' ? 'banner' : 'disconnected');
+    } else {
+      fail('component');
+    }
   });
   ws.addEventListener('message', ({ data }) => {
     if (closed) return;
@@ -116,11 +125,11 @@ function open(config: SSHConnectionConfig): void {
       state = 'ready';
       session = new SSHSession(sink(0), socket, config, false, 'local:sftp', undefined, undefined,
         undefined, { confirmFirstHostKey, colo: 'LAN' });
-      void session.startHandshake().catch(() => fail('dial'));
+      void session.startHandshake().catch(() => fail('ssh_handshake'));
     } else if (state === 'ready' && data instanceof ArrayBuffer && data.byteLength <= 32768 && queue.length < 16) {
       queue.push(new Uint8Array(data));
       deliver();
-    } else fail('dial');
+    } else fail('component');
   });
 }
 
@@ -209,5 +218,5 @@ async function receive(message: LocalRequest): Promise<void> {
   }
 }
 
-page.onmessage = ({ data }) => { void receive(data).catch(() => fail('dial')); };
+page.onmessage = ({ data }) => { void receive(data).catch(() => fail('component')); };
 post({ kind: 'open', channel: 0 });

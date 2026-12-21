@@ -18,9 +18,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -225,6 +227,28 @@ func serveAsset(w http.ResponseWriter, path string) {
 	w.Write(data)
 }
 
+// Only return fixed codes to the browser, never the target or the OS error string.
+func dialFailure(err error) string {
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return "timeout"
+	}
+	var code syscall.Errno
+	if errors.As(err, &code) {
+		// Windows sockets report Winsock codes rather than Go's synthetic POSIX errno values.
+		switch {
+		case code == syscall.ETIMEDOUT || (runtime.GOOS == "windows" && code == 10060):
+			return "timeout"
+		case code == syscall.ECONNREFUSED || (runtime.GOOS == "windows" && code == 10061):
+			return "refused"
+		case code == syscall.EHOSTUNREACH || code == syscall.ENETUNREACH ||
+			(runtime.GOOS == "windows" && (code == 10065 || code == 10051)):
+			return "unreachable"
+		}
+	}
+	return "dial"
+}
+
 // Only the local UI can authorize a specific LAN SSH endpoint. The first
 // frame is never forwarded. There is no command, file, DNS, proxy or credential API.
 func (b *bridge) connect(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +289,7 @@ func (b *bridge) connect(w http.ResponseWriter, r *http.Request) {
 	}
 	conn, err := b.dial(ctx, "tcp", target)
 	if err != nil {
-		ws.Close(websocket.StatusTryAgainLater, "dial")
+		ws.Close(websocket.StatusTryAgainLater, dialFailure(err))
 		return
 	}
 	defer conn.Close()

@@ -578,7 +578,7 @@ export class ConnectionForm {
       // The embedding site cannot submit this form via postMessage or initiate an SSH connection.
       if (LOCAL_APP && (!event.isTrusted || document.hidden ||
           (navigator.userActivation && !navigator.userActivation.isActive))) return;
-      void this.handleConnect();
+      void this.devices?.submit(() => this.handleConnect());
     });
 
     // 填充区域下拉选项（自动选项已存在于 HTML，populateRegionSelect 会完整替换）
@@ -790,7 +790,9 @@ export class ConnectionForm {
     if (isUnifiedLocalSession()) {
       connectButton.disabled = true;
       try {
-        const knownHost = await loadKnownHost(host, port, true);
+        let knownHost;
+        try { knownHost = await loadKnownHost(host, port, true); }
+        catch { notify(t('local.storageError'), { variant: 'danger' }); return; }
         const started = await startBridgedLocalSession(tabLabel, {
           host,
           port,
