@@ -181,6 +181,8 @@ html.local-embedded #auth-section .cyber-box { margin: 0; padding: 14px; box-sha
 html.local-embedded #connection-form > :not([hidden]) ~ :not([hidden]) { margin-top: 14px; }
 html.local-embedded #auth-section .ssh-endpoint-fields { grid-template-columns: minmax(0, 1fr) 94px; }
 html.local-embedded #app-loading { padding: 8px; }
+#local-remember-hint { flex-basis: 100%; }
+#remember-me:not(:checked) ~ #local-remember-hint { display: none; }
 #local-saved { max-height: 11rem; overflow-y: auto; }
 #local-saved h3 { color: var(--accent-secondary); font-weight: 700; }
 #connection-form #local-saved[hidden],

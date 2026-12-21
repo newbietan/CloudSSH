@@ -1,12 +1,11 @@
 import { localizedElement, onLocaleChange, t } from './i18n';
 import { initLocalFrame } from './local-session';
 import {
-  currentDevice, deviceId, forgetDevice, localSite, type LocalTarget, openDevice,
+  currentDevice, deviceId, forgetDevice, localSite, type LocalTarget, type PendingDevice, readCredential,
   saveDevice, type SavedDevice, savedDevices, savedTargets, sealDevice,
 } from './local-vault';
 import { preparePrivateKey } from './private-key-import';
-import { isEncryptedPrivateKey } from './private-key-unlock';
-import { confirmAction, notify, requestText } from './ui-feedback';
+import { confirmAction, notify } from './ui-feedback';
 
 function label(row: LocalTarget) {
   const host = row.host.includes(':') ? `[${row.host}]` : row.host;
@@ -48,7 +47,7 @@ export async function showLocalInventory(): Promise<void> {
 interface LocalLogin {
   password?: string;
   privateKey?: string;
-  pending?: SavedDevice;
+  pending?: PendingDevice;
 }
 
 // This controller belongs to the loopback build. The parent cannot supply a
@@ -66,6 +65,12 @@ export class LocalDeviceForm {
     this.saved.className = 'text-xs border-t border-dim pt-3';
     document.getElementById('recent-connections-section')!.before(this.saved);
     this.remember.autocomplete = 'off';
+    const hint = localizedElement('span', 'local.sharedDevice');
+    hint.id = 'local-remember-hint';
+    hint.className = 'text-muted text-xs';
+    this.remember.setAttribute('aria-describedby', hint.id);
+    this.remember.parentElement!.classList.add('flex-wrap');
+    this.remember.parentElement!.append(hint);
     this.useNew.type = 'button';
     this.useNew.className = 'text-xs text-primary underline';
     this.remember.parentElement!.after(this.useNew);
@@ -118,16 +123,39 @@ export class LocalDeviceForm {
       select.type = 'button';
       select.className = 'local-saved-use flex-1 text-left truncate text-primary py-1';
       select.textContent = select.title = deviceLabel(row);
-      select.addEventListener('click', () => {
+      const choose = () => {
         this.fill(row);
         if (!row.secret) return;
+        if (row.secret.v !== 2) {
+          // Only restore the endpoint. New authorization to save is opt-in.
+          notify(t('local.reenter'), { variant: 'info' });
+          document.getElementById(row.authMethod === 'password' ? 'password' : 'private-key')?.focus();
+          return;
+        }
         this.selected = { id: row.id, savedAt: row.savedAt };
         this.remember.parentElement!.style.display = 'none';
         this.useNew.hidden = false;
         document.getElementById('auth-password-section')!.hidden = true;
         document.getElementById('auth-key-section')!.hidden = true;
         document.getElementById('connect-btn')!.focus();
-      });
+      };
+      select.addEventListener('click', choose);
+      line.append(select);
+      if (row.secret && row.secret.v !== 2) {
+        line.append(localizedElement('span', 'local.needsSave'));
+      } else {
+        const connect = localizedElement('button', 'common.connect');
+        connect.type = 'button';
+        connect.className = 'local-saved-connect text-primary py-1';
+        connect.addEventListener('click', event => {
+          if (!event.isTrusted || document.hidden ||
+              document.querySelector<HTMLButtonElement>('#connect-btn')!.disabled) return;
+          choose();
+          // Reuse the trusted form path, including target validation and SSH host trust.
+          this.remember.form?.requestSubmit();
+        });
+        line.append(connect);
+      }
       const remove = localizedElement('button', 'common.delete');
       remove.type = 'button';
       remove.className = 'local-saved-remove text-muted hover:text-error py-1';
@@ -140,16 +168,16 @@ export class LocalDeviceForm {
           await this.refresh();
         } catch { notify(t('local.storageError'), { variant: 'danger' }); }
       });
-      line.append(select, remove);
+      line.append(remove);
       this.saved.append(line);
     }
   }
 
-  // Only hand ciphertext to the socket lifecycle. Failed/aborted SSH logins
+  // The pending save contains only ciphertext and a browser key handle. Failed logins
   // never create a new record or overwrite an existing one.
-  async commit(row: SavedDevice): Promise<void> {
+  async commit(pending: PendingDevice): Promise<void> {
     try {
-      await saveDevice(row);
+      await saveDevice(pending);
       await this.refresh();
       notify(t('local.savedOk'), { variant: 'success' });
     } catch { notify(t('local.storageError'), { variant: 'danger' }); }
@@ -158,76 +186,47 @@ export class LocalDeviceForm {
   async prepare(target: LocalTarget, entered: string): Promise<LocalLogin | null> {
     const selected = this.selected;
     const save = !selected && this.remember.checked;
-    const key = target.authMethod === 'publickey';
     const site = localSite();
-    let phrase: string | null = null;
     try {
-      const stored = selected || save ? await currentDevice(target) : undefined;
-      if (selected && (!stored || selected.id !== deviceId(site, target) ||
-          selected.savedAt !== stored.savedAt || !stored.secret)) {
-        this.clear();
-        void this.refresh();
-        notify(t('local.changed'), { variant: 'warning' });
-        return null;
-      }
-      if (save && stored && !await confirmAction({
-        title: t('local.replace'), message: deviceLabel(target), variant: 'warning',
-      })) return null;
-      if (target.authMethod === 'none') {
-        return { pending: save ? await sealDevice(site, target, '', '', false) : undefined };
-      }
-      let originalEncryptedKey = false;
-      if (selected || save) {
-        try {
-          originalEncryptedKey = selected ? stored!.secret!.originalEncryptedKey :
-            key && isEncryptedPrivateKey(entered);
-        } catch {
-          notify(t('auth.keyUnlockError'), { variant: 'warning' });
-          return null;
-        }
-        const create = !selected && !originalEncryptedKey;
-        phrase = await requestText({
-          title: t(create ? 'local.setPhrase' : originalEncryptedKey ? 'auth.keyUnlockTitle' : 'local.unlock'),
-          message: t(create ? 'local.setHint' : originalEncryptedKey ? 'local.keyHint' : 'local.unlockHint',
-            { device: label(target) }),
-          label: t(originalEncryptedKey ? 'auth.keyPassphrase' : 'local.phrase'),
-          inputType: 'password', maxLength: 1024,
-          validate: value => create && (value.trim().length < 12 || value === entered) ? t('local.strength') : null,
-        });
-        if (phrase === null) return null;
-        if (create && await requestText({
-          title: t('local.confirmPhrase'), message: label(target), label: t('local.phrase'),
-          inputType: 'password', maxLength: 1024,
-          validate: value => value !== phrase ? t('local.mismatch') : null,
-        }) === null) return null;
-      }
       let value = entered;
       if (selected) {
-        try {
-          value = await openDevice(site, target, stored!, phrase!);
-        } catch {
-          notify(t('local.unlockFailed'), { variant: 'danger' });
+        const row = await currentDevice(target);
+        if (!row || selected.id !== deviceId(site, target) || row.savedAt !== selected.savedAt ||
+            row.secret?.v !== 2) {
+          this.clear();
+          void this.refresh();
+          notify(t('local.changed'), { variant: 'warning' });
           return null;
         }
+        try {
+          value = await readCredential(target, row);
+        } catch {
+          this.clear();
+          notify(t('local.reenter'), { variant: 'warning' });
+          return null;
+        }
+      } else if (save && await currentDevice(target)) {
+        if (!await confirmAction({
+          title: t('local.replace'), message: deviceLabel(target), variant: 'warning',
+        })) return null;
       }
+
       const result: LocalLogin = {};
-      if (key) {
-        const prepared = await preparePrivateKey(value, false, {
-          passphrase: originalEncryptedKey ? phrase! : undefined,
-        });
+      if (target.authMethod === 'publickey') {
+        // An encrypted SSH file retains its original passphrase. Do not persist
+        // the temporary unlocked signing key or the passphrase.
+        const prepared = await preparePrivateKey(value, false, 'local');
         if (!prepared) return null;
         result.privateKey = prepared.key;
-      } else result.password = value;
-      // For passphrase-protected files persist only the original encrypted file,
-      // not the temporary unlocked signing key returned by preparePrivateKey.
-      if (save) result.pending = await sealDevice(site, target, entered, phrase!, originalEncryptedKey);
+      } else if (target.authMethod === 'password') {
+        result.password = value;
+      }
+      if (save) result.pending = await sealDevice(site, target, entered);
       if (selected !== this.selected || save !== (!selected && this.remember.checked)) return null;
       return result;
     } catch {
       notify(t('local.storageError'), { variant: 'danger' });
       return null;
-    } finally {
-      phrase = null;
     }
   }
 }

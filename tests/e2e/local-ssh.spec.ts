@@ -53,7 +53,8 @@ for (const source of ['direct', 'tunnel']) {
         await pending;
         return route.fulfill({ status: 204, headers: {
           'Access-Control-Allow-Origin': new URL(page.url()).origin,
-          'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault',
+          'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials',
+          'X-CloudSSH-Credentials': 'browser-key',
           'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
         } });
       }
@@ -153,6 +154,18 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
   await expect(page.locator('#server-password')).toHaveValue('not-a-real-secret');
   await expect(page.locator('#server-submit-btn')).toBeVisible();
   await expect(setup.locator('iframe')).toHaveCount(0);
+});
+
+test('a component without browser-key support prompts to update rather than asking for a local passphrase', async ({ page }) => {
+  await page.route(local, route => route.fulfill({ status: 204, headers: {
+    'Access-Control-Allow-Origin': new URL(page.url()).origin,
+    'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault',
+    'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
+  } }));
+  await openAddServer(page);
+  await page.click('#modal-transport-tab-local');
+  await expect(page.locator('#server-local-content [data-i18n="local.update"]')).toBeVisible();
+  await expect(page.locator('#server-local-content iframe')).toHaveCount(0);
 });
 
 test('a legacy component offers the unbound upgrade, never an old pairing form', async ({ page }) => {

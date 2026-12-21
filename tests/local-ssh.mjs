@@ -100,18 +100,16 @@ try {
       await page.fill('#host', '192.168.1.77');
       await page.fill('#username', username);
       await page.click('#auth-tab-key');
-      const save = engine === chromium;
       await page.fill('#private-key', readFileSync(embedded ? encrypted : join(temp, 'client'), 'utf8'));
-      if (save) await page.check('#remember-me');
+      await page.check('#remember-me');
       await page.click('#connect-btn');
       const enter = async value => {
         await page.fill('#app-dialog-input', value);
         await page.press('#app-dialog-input', 'Enter');
       };
-      if (save) {
-        await enter(phrase);
-        if (!embedded) await enter(phrase);
-      }
+      if (embedded) await enter(phrase); // Only the original encrypted SSH file asks for a passphrase.
+      await page.waitForSelector('dialog[open] .app-dialog__button--confirm');
+      assert.ok((await page.locator('dialog[open]').innerText()).includes(fingerprint));
       await page.click('dialog[open] .app-dialog__button--confirm');
       await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
       await page.click('#sftp-toggle-btn');
@@ -129,18 +127,20 @@ try {
       assert.match(readFileSync(join(temp, 'local-ssh-proof.txt'), 'utf8'), /write OK/);
       writeFileSync(join(temp, 'local-ssh-proof.txt'), 'CloudSSH local SFTP interop\n');
       assert.equal(approvals, 2);
-      if (save) {
+      {
         await page.waitForSelector('#local-saved .local-saved-use', { state: 'attached' });
         if (embedded) page = await openEmbedded(root, 1);
         else await page.reload();
         await page.click('#local-saved .local-saved-use');
         assert.equal(await page.inputValue('#private-key'), '');
-        await page.click('#connect-btn');
-        await enter('incorrect passphrase');
-        await page.waitForSelector('.app-toast__message');
-        assert.equal(approvals, 2);
-        await page.click('#connect-btn');
-        await enter(phrase);
+        if (embedded) {
+          await page.click('#connect-btn');
+          await enter('incorrect passphrase');
+          await page.waitForFunction(() => !document.querySelector('#connect-btn').disabled);
+          assert.equal(approvals, 2);
+        }
+        await page.click('.local-saved-connect');
+        if (embedded) await enter(phrase);
         await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
         assert.equal(approvals, 3);
         if (embedded) await checkInventory(root);
@@ -152,7 +152,12 @@ try {
         await page.waitForSelector('.local-saved-use', { state: 'detached' });
         assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('PRIVATE KEY')), false);
       }
-      if (save && !embedded) await checkSavedPassword(root, url);
+      if (engine === chromium && !embedded) {
+        const testPage = await browser.newPage({ locale: 'en-US', serviceWorkers: 'block' });
+        testPage.setDefaultTimeout(10000);
+        await checkSavedPassword(testPage, url);
+        await testPage.close();
+      }
       assert.deepEqual(errors, []);
       assert.equal([...endpoints].some(path => /\/(pair|check)$/.test(path)), false);
       for (const endpoint of endpoints) assert.ok(endpoint.startsWith(url + '/') && !endpoint.includes('/api/') || endpoint === 'ws://127.0.0.1:37629/ssh', 'Unexpected network endpoint');

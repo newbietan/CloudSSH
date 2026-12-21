@@ -9,9 +9,7 @@ export interface LocalTarget {
 }
 
 interface SealedSecret {
-  v: 1;
-  originalEncryptedKey: boolean;
-  salt: Uint8Array<ArrayBuffer>;
+  v: 2;
   iv: Uint8Array<ArrayBuffer>;
   ciphertext: ArrayBuffer;
 }
@@ -20,12 +18,20 @@ export interface SavedDevice extends LocalTarget {
   id: string;
   site: string;
   savedAt: number;
-  secret?: SealedSecret;
+  // Older records are displayable/removable, never silently converted or opened.
+  secret?: SealedSecret | { v: 1 };
+}
+
+/** Transient until shell_ready. The handle is not a field of the device row. */
+export interface PendingDevice {
+  row: SavedDevice;
+  key?: CryptoKey;
 }
 
 const encoder = new TextEncoder();
 const maxBytes = 256 * 1024;
 const store = 'devices';
+const keyStore = 'deviceKeys';
 
 // Never use a parent message, an account id or an arbitrary URL parameter as the namespace.
 export function localSite(): string {
@@ -43,63 +49,52 @@ export function deviceId(site: string, target: LocalTarget): string {
   return JSON.stringify([site, host, port, username, authMethod]);
 }
 
-// A fresh salt per save, fixed KDF budget, and no persisted decryption key. Bind
-// the envelope to its exact destination and method, not just the database row.
-async function protection(id: string, passphrase: string, header: Omit<SealedSecret, 'ciphertext'>) {
-  const { v, salt, iv, originalEncryptedKey } = header;
-  if (!passphrase || passphrase.length > 1024 || v !== 1 || typeof originalEncryptedKey !== 'boolean' ||
-      !(salt instanceof Uint8Array) || salt.length !== 16 || !(iv instanceof Uint8Array) || iv.length !== 12) {
-    throw new Error('Invalid local protection');
-  }
-  const bytes = encoder.encode(passphrase);
-  try {
-    const raw = await crypto.subtle.importKey('raw', bytes, 'PBKDF2', false, ['deriveKey']);
-    const key = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, hash: 'SHA-256', iterations: 600_000 }, raw,
-      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
-    );
-    const additionalData = encoder.encode(JSON.stringify(['cloudssh-local', v, id, originalEncryptedKey]));
-    return { key, algorithm: { name: 'AES-GCM', iv, additionalData } };
-  } finally {
-    bytes.fill(0);
-  }
+function algorithm(row: SavedDevice, iv: Uint8Array<ArrayBuffer>): AesGcmParams {
+  const additionalData = encoder.encode(JSON.stringify(['cloudssh-local', 2, row.id, row.savedAt]));
+  return { name: 'AES-GCM', iv, additionalData };
 }
 
-export async function sealDevice(site: string, target: LocalTarget, value: string,
-  passphrase: string, originalEncryptedKey: boolean): Promise<SavedDevice> {
+function validKey(key: CryptoKey | undefined): key is CryptoKey {
+  return key instanceof CryptoKey && !key.extractable && key.type === 'secret' &&
+    key.algorithm.name === 'AES-GCM' && (key.algorithm as AesKeyAlgorithm).length === 256 &&
+    key.usages.includes('decrypt');
+}
+
+// Each successful save receives a new browser-generated key. IndexedDB clones
+// the non-exportable CryptoKey directly; no raw key, JWK or localStorage fallback.
+export async function sealDevice(site: string, target: LocalTarget, value: string): Promise<PendingDevice> {
   const { host, port, username, authMethod } = target;
   const id = deviceId(site, target);
-  // Whitelist fields: never serialize the SSH configuration or spread user input into storage.
   const row: SavedDevice = { id, site, host, port, username, authMethod, savedAt: Date.now() };
-  if (authMethod === 'none') return row;
-  if (value.length > maxBytes || (authMethod === 'publickey' && !value.trim()) ||
-      (originalEncryptedKey && authMethod !== 'publickey')) throw new Error('Invalid local credential');
-  const header = {
-    v: 1 as const, originalEncryptedKey,
-    salt: crypto.getRandomValues(new Uint8Array(16)), iv: crypto.getRandomValues(new Uint8Array(12)),
-  };
-  const { key, algorithm } = await protection(id, passphrase, header);
+  if (authMethod === 'none') return { row };
+  if (value.length > maxBytes || (authMethod === 'publickey' && !value.trim())) {
+    throw new Error('Invalid local credential');
+  }
+  const key = await crypto.subtle.generateKey(
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
   const bytes = encoder.encode(value);
   try {
     if (bytes.byteLength > maxBytes) throw new Error('Credential too large');
-    const ciphertext = await crypto.subtle.encrypt(algorithm, key, bytes);
-    row.secret = { ...header, ciphertext };
-    return row;
+    const ciphertext = await crypto.subtle.encrypt(algorithm(row, iv), key, bytes);
+    row.secret = { v: 2, iv, ciphertext };
+    return { row, key };
   } finally {
     bytes.fill(0);
   }
 }
 
 export async function openDevice(site: string, target: LocalTarget, row: SavedDevice,
-  passphrase: string): Promise<string> {
+  key: CryptoKey | undefined): Promise<string> {
   const id = deviceId(site, target);
   const secret = row.secret;
-  if (row.site !== site || row.id !== id || deviceId(site, row) !== id || !secret ||
+  if (row.site !== site || row.id !== id || deviceId(site, row) !== id || secret?.v !== 2 ||
+      !(secret.iv instanceof Uint8Array) || secret.iv.length !== 12 || !validKey(key) ||
       !(secret.ciphertext instanceof ArrayBuffer) || secret.ciphertext.byteLength > maxBytes + 16) {
     throw new Error('Invalid saved device');
   }
-  const { key, algorithm } = await protection(id, passphrase, secret);
-  const bytes = new Uint8Array(await crypto.subtle.decrypt(algorithm, key, secret.ciphertext));
+  const bytes = new Uint8Array(await crypto.subtle.decrypt(algorithm(row, secret.iv), key, secret.ciphertext));
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } finally {
@@ -107,23 +102,34 @@ export async function openDevice(site: string, target: LocalTarget, row: SavedDe
   }
 }
 
-// Transactions finish before success is reported (including quota failures). Keep
-// this store independent of both the five recent items and the cloud login state.
-async function transaction<T>(mode: IDBTransactionMode, action: (rows: IDBObjectStore) => IDBRequest<T>) {
+// Bump the schema without rewriting v1 ciphertext. No saved secret is replaced
+// until the user supplies the original credential and SSH succeeds again.
+async function transaction<T>(mode: IDBTransactionMode,
+  action: (rows: IDBObjectStore, tx: IDBTransaction) => IDBRequest<T>, includeKeys = false) {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open('cloudssh-local-vault', 1);
-    req.onupgradeneeded = () => {
-      req.result.createObjectStore(store, { keyPath: 'id' }).createIndex('site', 'site');
+    const req = indexedDB.open('cloudssh-local-vault', 2);
+    req.onupgradeneeded = event => {
+      if (event.oldVersion === 0) {
+        req.result.createObjectStore(store, { keyPath: 'id' }).createIndex('site', 'site');
+      }
+      req.result.createObjectStore(keyStore);
     };
     req.onerror = () => reject(req.error);
     req.onsuccess = () => resolve(req.result);
   });
   try {
     return await new Promise<T>((resolve, reject) => {
-      const tx = db.transaction(store, mode);
+      const tx = db.transaction(includeKeys ? [store, keyStore] : store, mode);
       tx.onabort = () => reject(tx.error);
-      const request = action(tx.objectStore(store));
-      tx.oncomplete = () => resolve(request.result);
+      try {
+        const request = action(tx.objectStore(store), tx);
+        tx.oncomplete = () => resolve(request.result);
+      } catch (error) {
+        // A browser may reject CryptoKey cloning synchronously. Do not commit
+        // either half of the replacement if that happens.
+        tx.abort();
+        reject(error);
+      }
     });
   } finally {
     db.close();
@@ -157,17 +163,33 @@ export async function savedDevices(): Promise<SavedDevice[]> {
   }).sort((a, b) => b.savedAt - a.savedAt);
 }
 
-export async function saveDevice(row: SavedDevice): Promise<void> {
+export async function saveDevice({ row, key }: PendingDevice): Promise<void> {
   const site = localSite();
-  if (row.site !== site || deviceId(site, row) !== row.id) throw new Error('Mismatched device');
-  await transaction('readwrite', db => db.put(row));
+  const valid = row.authMethod === 'none' ? !key && !row.secret : row.secret?.v === 2 && validKey(key);
+  if (!valid || row.site !== site || deviceId(site, row) !== row.id) throw new Error('Mismatched device');
+  await transaction('readwrite', (rows, tx) => {
+    if (key) tx.objectStore(keyStore).put(key, row.id);
+    return rows.put(row);
+  }, true);
 }
 
 export async function forgetDevice(row: SavedDevice): Promise<void> {
-  await transaction('readwrite', db => db.delete(deviceId(localSite(), row)));
+  const id = deviceId(localSite(), row);
+  await transaction('readwrite', (rows, tx) => {
+    tx.objectStore(keyStore).delete(id);
+    return rows.delete(id);
+  }, true);
 }
 
 export async function currentDevice(target: LocalTarget): Promise<SavedDevice | undefined> {
   const id = deviceId(localSite(), target);
   return transaction('readonly', db => db.get(id));
+}
+
+export async function readCredential(target: LocalTarget, row: SavedDevice): Promise<string> {
+  const site = localSite();
+  const id = deviceId(site, target);
+  if (row.secret?.v !== 2 || row.id !== id) throw new Error('Re-save required');
+  const key = await transaction('readonly', (_, tx) => tx.objectStore(keyStore).get(id), true);
+  return openDevice(site, target, row, key);
 }

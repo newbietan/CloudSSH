@@ -154,7 +154,8 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
         return;
       }
       if (mode !== 'embed-v1' || response.headers.get('X-CloudSSH-Session') !== 'single-use' ||
-          response.headers.get('X-CloudSSH-Vault') !== 'v1') {
+          response.headers.get('X-CloudSSH-Vault') !== 'v1' ||
+          response.headers.get('X-CloudSSH-Credentials') !== 'browser-key') {
         unavailable('local.update');
         return;
       }

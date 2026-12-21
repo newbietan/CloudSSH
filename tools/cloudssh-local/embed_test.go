@@ -74,7 +74,8 @@ func TestFramePermission(t *testing.T) {
 	}
 	for _, name := range []string{site, "https://second.test", "http://localhost:8787"} {
 		h := request("HEAD", "/", name, "empty")
-		if h.Get("X-CloudSSH-Local") != "embed-v1" || h.Get("X-CloudSSH-Session") != "single-use" || h.Get("X-CloudSSH-Vault") != "v1" {
+		if h.Get("X-CloudSSH-Local") != "embed-v1" || h.Get("X-CloudSSH-Session") != "single-use" || h.Get("X-CloudSSH-Vault") != "v1" ||
+			h.Get("X-CloudSSH-Credentials") != "browser-key" {
 			t.Fatal("unavailable", name)
 		}
 		if !strings.Contains(request("GET", "/", name, "iframe").Get("Content-Security-Policy"), "frame-ancestors "+name+";") {

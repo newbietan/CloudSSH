@@ -65,10 +65,11 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		}
 		b.frames[site] = now.Add(15 * time.Second)
 		b.mu.Unlock()
-		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault")
+		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials")
 		h.Set("X-CloudSSH-Local", "embed-v1")
 		h.Set("X-CloudSSH-Session", "single-use")
 		h.Set("X-CloudSSH-Vault", "v1")
+		h.Set("X-CloudSSH-Credentials", "browser-key")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
