@@ -26,6 +26,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'local.reenter': 'This credential is unavailable. Enter the login password or select the private key again, check Save, and connect.',
   'local.transientKey': 'The key is unlocked in this browser only. The passphrase is not saved.',
   'local.editDevice': 'Edit local device',
+  'local.keepKey': 'Leave blank to keep the saved private key',
   'local.showDevices': 'Show local devices',
   'local.savedAt': 'Saved',
   'local.lan': 'Local network',

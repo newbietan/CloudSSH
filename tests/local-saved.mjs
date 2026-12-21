@@ -95,12 +95,30 @@ export async function checkSavedPassword(page, url) {
   assert.equal(local.includes(login), false);
   await page.reload();
   await page.click('.local-saved-edit');
+  assert.equal(await page.inputValue('#device-edit-host'), host);
+  assert.equal(await page.inputValue('#device-edit-port'), '22');
+  assert.equal(await page.inputValue('#device-edit-username'), 'tester');
+  assert.equal(await page.inputValue('#device-edit-password'), '');
+  assert.equal(await page.locator('#device-edit-region').count(), 0);
+  assert.equal(await page.isVisible('#device-edit-empty-password'), true);
+  // Reject non-LAN host on the loopback origin.
+  await page.fill('#device-edit-host', 'example.com');
+  await page.click('#device-edit-dialog button[type="submit"]');
+  assert.equal(await page.locator('#device-edit-dialog[open]').count(), 1);
+  // Restore LAN host, edit name/tags and port while leaving password blank -> re-seals under fresh key.
+  await page.fill('#device-edit-host', host);
+  await page.fill('#device-edit-port', '2220');
   await page.fill('#device-edit-name', 'Password Box');
   await page.fill('#device-edit-tags', 'lan, pwd');
   await page.click('#device-edit-dialog button[type="submit"]');
   await page.locator('.server-card-title').getByText('Password Box', { exact: true }).waitFor();
+  const edited = await records();
+  assert.equal(edited.rows.length, 1);
+  assert.equal(edited.rows[0].port, 2220);
+  assert.equal(edited.keys.length, 1);
   await page.click('.local-saved-use');
   assert.equal(await page.inputValue('#password'), '');
+  assert.equal(await page.inputValue('#port'), '2220');
   await page.fill('#port', '2222');
   assert.equal(await page.isVisible('#password'), true);
   await page.click('.local-saved-connect');

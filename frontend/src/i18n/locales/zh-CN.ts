@@ -24,6 +24,7 @@ export const zhCN = {
   'local.reenter': '该凭据不可用。请重新输入登录密码或选择私钥，勾选保存并连接。',
   'local.transientKey': '私钥仅在此浏览器中解锁，口令不会保存。',
   'local.editDevice': '编辑本地设备',
+  'local.keepKey': '留空保留已保存的私钥',
   'local.showDevices': '显示本地设备',
   'local.savedAt': '保存时间',
   'local.lan': '局域网直连',

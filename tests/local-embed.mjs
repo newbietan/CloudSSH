@@ -51,9 +51,13 @@ export async function checkInventory(page, phrase) {
   assert.equal(await preview.locator('.device-card .local-saved-connect').count(), 1);
   assert.equal(await page.evaluate(() => document.body.innerText.includes('192.168.1.77')), false);
   assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('192.168.1.77')), false);
-  // Metadata edit in /devices promotes to viewport dialog overlay and preserves key decryption.
+  // Full edit dialog in /devices promotes to viewport dialog overlay and preserves key decryption.
   await preview.locator('.device-card .local-saved-edit').click();
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
+  assert.equal(await preview.locator('#device-edit-host').inputValue(), '192.168.1.77');
+  assert.equal(await preview.locator('#device-edit-port').inputValue(), '22');
+  assert.equal(await preview.locator('#device-edit-auth-publickey').getAttribute('aria-pressed'), 'true');
+  assert.equal(await preview.locator('#device-edit-empty-password').isVisible(), false);
   await preview.locator('#device-edit-name').fill('Lab Renamed');
   await preview.locator('#device-edit-tags').fill('lan, edited');
   await preview.locator('#device-edit-dialog button[type="submit"]').click();

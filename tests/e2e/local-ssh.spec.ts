@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { expect, type Page, test } from './fixtures';
 import { mockAnonymousSession } from './helpers';
 
@@ -32,7 +33,7 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
       const config = JSON.parse(data);
       if (config.type === 'ping') socket.send(JSON.stringify({ type: 'pong', id: config.id }));
       if (!config.host) return;
-      logins.push(config);
+      logins.push({ ...config, region: new URL(socket.url()).searchParams.get('region') });
       socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
     });
   });
@@ -174,7 +175,7 @@ test('legacy remembered anonymous credentials migrate cleanly while unsaved hist
       if (typeof data !== 'string') return;
       const config = JSON.parse(data);
       if (!config.host) return;
-      logins.push(config);
+      logins.push({ ...config, region: new URL(socket.url()).searchParams.get('region') });
       socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
     });
   });
@@ -223,7 +224,7 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
       return route.fulfill({ status: 204, headers: {
         'Access-Control-Allow-Origin': new URL(page.url()).origin,
         'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
-        'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards',
+        'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit',
         'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
       } });
     }
@@ -356,7 +357,7 @@ for (const source of ['direct', 'tunnel']) {
         return route.fulfill({ status: 204, headers: {
           'Access-Control-Allow-Origin': new URL(page.url()).origin,
           'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
-          'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards',
+          'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit',
           'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
         } });
       }
@@ -473,13 +474,13 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
   await expect(setup.locator('iframe')).toHaveCount(0);
 });
 
-for (const missing of ['browser-key', 'early-pong', 'device-cards']) {
+for (const missing of ['browser-key', 'early-pong', 'device-cards', 'device-edit']) {
   test(`a local component without ${missing} support prompts to update before connecting`, async ({ page }) => {
     await page.route(local, route => route.fulfill({ status: 204, headers: {
       'Access-Control-Allow-Origin': new URL(page.url()).origin,
       'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
       'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
-      'X-CloudSSH-Features': ['early-pong', 'device-cards'].filter(value => value !== missing).join(' '),
+      'X-CloudSSH-Features': ['early-pong', 'device-cards', 'device-edit'].filter(value => value !== missing).join(' '),
       ...(missing === 'browser-key' ? {} : { 'X-CloudSSH-Credentials': 'browser-key' }),
     } }));
     await openAddServer(page);
@@ -505,6 +506,142 @@ test('a legacy component offers the unbound upgrade, never an old pairing form',
   await page.click('#add-server-btn');
   await expect(page.locator('#modal-transport-tab-direct')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('#server-name')).toBeFocused();
+});
+
+test('full device editing supports endpoint, credentials, auth switches and collision confirmation', async ({ page }) => {
+  await mockAnonymousSession(page);
+  const logins: Record<string, unknown>[] = [];
+  await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 401, json: {} }));
+  await page.routeWebSocket('**/api/ssh*', socket => {
+    socket.onMessage(data => {
+      if (typeof data !== 'string') return;
+      const config = JSON.parse(data);
+      if (config.type === 'ping') socket.send(JSON.stringify({ type: 'pong', id: config.id }));
+      if (!config.host) return;
+      logins.push({ ...config, region: new URL(socket.url()).searchParams.get('region') });
+      socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
+    });
+  });
+
+  await page.goto('/?lang=zh-CN');
+  // Save Device A (password) and Device B (none).
+  await page.fill('#device-remember-name', 'Alpha');
+  await page.fill('#device-remember-tags', 'a');
+  await page.fill('#host', 'alpha-edit.example');
+  await page.fill('#port', '2201');
+  await page.fill('#username', 'alice');
+  await page.selectOption('#anon-region', 'apac');
+  await page.fill('#password', 'pw-old');
+  await page.check('#remember-me');
+  await page.click('#connect-btn');
+  await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
+
+  await page.reload();
+  await page.fill('#device-remember-name', 'Beta');
+  await page.fill('#host', 'beta-edit.example');
+  await page.fill('#port', '2202');
+  await page.fill('#username', 'bob');
+  await page.click('#auth-tab-none');
+  await page.check('#remember-me');
+  await page.click('#connect-btn');
+  await expect(page.locator('#local-saved .device-card')).toHaveCount(2);
+  await page.reload();
+
+  const alphaCard = page.locator('#local-saved .device-card').filter({ hasText: 'Alpha' });
+  const editDialog = page.locator('#device-edit-dialog[open]');
+
+  // 1. Endpoint & region change with blank password preserves and re-seals original password.
+  await alphaCard.locator('.local-saved-edit').click();
+  await expect(editDialog).toBeVisible();
+  await expect(page.locator('#device-edit-host')).toHaveValue('alpha-edit.example');
+  await expect(page.locator('#device-edit-port')).toHaveValue('2201');
+  await expect(page.locator('#device-edit-username')).toHaveValue('alice');
+  await expect(page.locator('#device-edit-region')).toHaveValue('apac');
+  await expect(page.locator('#device-edit-password')).toHaveValue('');
+  await expect(page.locator('#device-edit-empty-password')).toBeVisible();
+  await expect(editDialog.locator('button[type="submit"]')).toBeDisabled();
+  await page.fill('#device-edit-host', 'alpha-moved.example');
+  await page.fill('#device-edit-port', '2222');
+  await page.fill('#device-edit-username', 'alice2');
+  await page.selectOption('#device-edit-region', 'eeur');
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(editDialog).toHaveCount(0);
+  await alphaCard.locator('.local-saved-connect').click();
+  await expect.poll(() => logins.length).toBe(3);
+  expect(logins[2]).toMatchObject({
+    host: 'alpha-moved.example', port: 2222, username: 'alice2', authMethod: 'password', password: 'pw-old', region: 'eeur',
+  });
+
+  // 2. Replace password with a new password.
+  await page.reload();
+  await alphaCard.locator('.local-saved-edit').click();
+  await page.fill('#device-edit-password', 'pw-new');
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(editDialog).toHaveCount(0);
+  await alphaCard.locator('.local-saved-connect').click();
+  await expect.poll(() => logins.length).toBe(4);
+  expect(logins[3]).toMatchObject({
+    host: 'alpha-moved.example', port: 2222, username: 'alice2', authMethod: 'password', password: 'pw-new',
+  });
+
+  // 3. Explicit empty password disables password input and sends ''.
+  await page.reload();
+  await alphaCard.locator('.local-saved-edit').click();
+  await page.check('#device-edit-empty-password');
+  await expect(page.locator('#device-edit-password')).toBeDisabled();
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(editDialog).toHaveCount(0);
+  await alphaCard.locator('.local-saved-connect').click();
+  await expect.poll(() => logins.length).toBe(5);
+  expect(logins[4]).toMatchObject({
+    host: 'alpha-moved.example', port: 2222, username: 'alice2', authMethod: 'password', password: '',
+  });
+
+  // 4. Switch password -> publickey: hides empty-password checkbox, requires key, then saves key.
+  await page.reload();
+  await alphaCard.locator('.local-saved-edit').click();
+  await page.click('#device-edit-auth-publickey');
+  await expect(page.locator('#device-edit-empty-password')).toBeHidden();
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(editDialog).toBeVisible();
+  const dummyKey = generateKeyPairSync('ed25519').privateKey
+    .export({ type: 'pkcs8', format: 'pem' }).toString().trim();
+  await page.fill('#device-edit-key', dummyKey);
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(editDialog).toHaveCount(0);
+  await alphaCard.locator('.local-saved-connect').click();
+  await expect.poll(() => logins.length).toBe(6);
+  expect(logins[5]).toMatchObject({
+    host: 'alpha-moved.example', port: 2222, username: 'alice2', authMethod: 'publickey', privateKey: dummyKey,
+  });
+
+  // 5. Switch to none and collide with Device B -> cancel keeps both, confirm replaces.
+  await page.reload();
+  await alphaCard.locator('.local-saved-edit').click();
+  await page.click('#device-edit-auth-none');
+  await expect(page.locator('#device-edit-empty-password')).toBeHidden();
+  await page.fill('#device-edit-name', 'Merged Beta');
+  await page.fill('#device-edit-host', 'beta-edit.example');
+  await page.fill('#device-edit-port', '2202');
+  await page.fill('#device-edit-username', 'bob');
+  await editDialog.locator('button[type="submit"]').click();
+  const confirmDialog = page.locator('dialog.app-dialog[open]');
+  await expect(confirmDialog).toBeVisible();
+  await confirmDialog.locator('.app-dialog__button--cancel').click();
+  await expect(confirmDialog).toHaveCount(0);
+  await expect(editDialog).toBeVisible();
+  await expect(page.locator('#local-saved .device-card')).toHaveCount(2);
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(confirmDialog).toBeVisible();
+  await confirmDialog.locator('.app-dialog__button--confirm').click();
+  await expect(editDialog).toHaveCount(0);
+  await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
+  await expect(page.locator('#local-saved .server-card-title')).toHaveText('Merged Beta');
+  await page.locator('#local-saved .local-saved-connect').click();
+  await expect.poll(() => logins.length).toBe(7);
+  expect(logins[6]).toMatchObject({
+    host: 'beta-edit.example', port: 2202, username: 'bob', authMethod: 'none',
+  });
 });
 
 test('anonymous deployments keep an opt-in setup without passing credentials or URL parameters', async ({ page }) => {

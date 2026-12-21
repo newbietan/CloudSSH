@@ -83,7 +83,7 @@ export function initLocalFrame(preview?: HTMLElement): void {
     const measured = LOCAL_CARDS ? measureCardsHeight(span) : surface.getBoundingClientRect().height;
     if (!terminal && !dialog && !measured) return;
     const formHeight = measured || 400;
-    const height = dialog ? Math.max(formHeight, 430) : formHeight;
+    const height = dialog ? Math.max(formHeight, 560) : formHeight;
     window.parent.postMessage({ type: 'cloudssh-local-layout', terminal, dialog, height, span }, site);
   };
   const layout = new ResizeObserver(report);

@@ -180,7 +180,8 @@ export function mountLocalDevice(
       if (mode !== 'embed-v1' || response.headers.get('X-CloudSSH-Session') !== 'single-use' ||
           response.headers.get('X-CloudSSH-Vault') !== 'v1' ||
           response.headers.get('X-CloudSSH-Credentials') !== 'browser-key' ||
-          !features?.includes('early-pong') || !features.includes('device-cards')) {
+          !features?.includes('early-pong') || !features.includes('device-cards') ||
+          !features.includes('device-edit')) {
         unavailable('local.update');
         return;
       }

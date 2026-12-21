@@ -217,7 +217,10 @@ export class BrowserDeviceForm {
           // Keep target validation, Turnstile, key unlock and SSH trust on the ordinary form path.
           this.remember.form?.requestSubmit();
         },
-        edit: legacy ? undefined : () => editDevice(row, () => void this.refresh()),
+        edit: legacy ? undefined : () => editDevice(row, () => {
+          if (this.selected?.id === row.id) this.clear();
+          void this.refresh();
+        }),
         remove: async () => {
           if (!await removeDevice(row)) return;
           if (this.selected?.id === row.id) this.clear();

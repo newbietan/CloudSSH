@@ -23,6 +23,11 @@ export interface DeviceDetails {
   tags?: string[];
 }
 
+export interface DeviceUpdate extends LocalTarget, DeviceDetails {
+  /** undefined = keep saved credential (same authMethod); string = replace credential ('' allowed for password). */
+  secret?: string;
+}
+
 export function deviceDetails(name: unknown, tags: unknown): DeviceDetails {
   const label = typeof name === 'string' ? name.trim().slice(0, 100) : '';
   const normalized = normalizeServerTags(tags);
@@ -136,6 +141,10 @@ export async function openDevice(site: string, target: LocalTarget, row: SavedDe
 
 export class DeviceChangedError extends Error {
   constructor() { super('Device changed'); }
+}
+
+export class DeviceExistsError extends Error {
+  constructor() { super('Device already exists'); }
 }
 
 function vaultName(): string {
@@ -277,6 +286,107 @@ export async function changeDevice(row: SavedDevice, details: DeviceDetails | nu
     }, details === null);
   } catch (error) {
     if (changed) throw new DeviceChangedError();
+    throw error;
+  }
+  broadcastVault(site);
+}
+
+/** Full device edit: metadata-only updates never touch or decrypt the stored key;
+ * endpoint/auth/credential edits atomically re-seal under a fresh CryptoKey. */
+export async function updateDevice(
+  row: SavedDevice,
+  next: DeviceUpdate,
+  overwrite = false
+): Promise<void> {
+  const site = localSite();
+  const oldId = deviceId(site, row);
+  if (oldId !== row.id || row.site !== site) throw new Error('Mismatched device');
+  const newId = deviceId(site, next);
+  const details = deviceDetails(next.name, next.tags);
+  const region = site.startsWith('anonymous:') && next.region && /^[a-z-]{2,10}$/.test(next.region)
+    ? next.region : undefined;
+  const sameTarget = newId === oldId;
+  const replacingSecret = next.secret !== undefined;
+
+  if (sameTarget && !replacingSecret) {
+    let changed = false;
+    try {
+      await transaction('readwrite', (rows, tx) => {
+        const request = rows.get(oldId);
+        request.onsuccess = () => {
+          const current: SavedDevice | undefined = request.result;
+          if (!current || current.savedAt !== row.savedAt || current.updatedAt !== row.updatedAt) {
+            changed = true;
+            tx.abort();
+            return;
+          }
+          const { name: _name, tags: _tags, region: _region, ...rest } = current;
+          rows.put({
+            ...rest,
+            ...details,
+            ...(region ? { region } : {}),
+            updatedAt: Math.max(Date.now(), (current.updatedAt ?? 0) + 1),
+          });
+        };
+        return request;
+      });
+    } catch (error) {
+      if (changed) throw new DeviceChangedError();
+      throw error;
+    }
+    broadcastVault(site);
+    return;
+  }
+
+  let value = '';
+  if (next.authMethod !== 'none') {
+    if (replacingSecret) value = next.secret!;
+    else if (next.authMethod === row.authMethod) value = await readCredential(row, row);
+    else throw new Error('Invalid local credential');
+  }
+  const sealed = await sealDevice(site, { ...next, region }, value, details);
+  sealed.row.updatedAt = Math.max(Date.now(), (row.updatedAt ?? 0) + 1);
+
+  let failure: 'changed' | 'exists' | null = null;
+  try {
+    await transaction('readwrite', (rows, tx) => {
+      const request = rows.get(oldId);
+      request.onsuccess = () => {
+        const current: SavedDevice | undefined = request.result;
+        if (!current || current.savedAt !== row.savedAt || current.updatedAt !== row.updatedAt) {
+          failure = 'changed';
+          tx.abort();
+          return;
+        }
+        const commit = () => {
+          const keys = tx.objectStore(keyStore);
+          if (!sameTarget) {
+            rows.delete(oldId);
+            keys.delete(oldId);
+          }
+          if (sealed.key) keys.put(sealed.key, newId);
+          else keys.delete(newId);
+          rows.put(sealed.row);
+        };
+        if (!sameTarget && !overwrite) {
+          const check = rows.get(newId);
+          check.onsuccess = () => {
+            if (check.result) {
+              failure = 'exists';
+              tx.abort();
+              return;
+            }
+            commit();
+          };
+        } else {
+          commit();
+        }
+      };
+      return request;
+    }, true);
+  } catch (error) {
+    if (failure === 'changed') throw new DeviceChangedError();
+    if (failure === 'exists') throw new DeviceExistsError();
     throw error;
   }
   broadcastVault(site);

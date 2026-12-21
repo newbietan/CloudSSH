@@ -53,6 +53,7 @@
 }
 .device-fields[hidden],
 .device-grid[hidden],
+#device-edit-dialog [hidden],
 #server-local-cards[hidden],
 html.local-hide-saved #local-saved { display: none; }
 @media (min-width: 640px) {

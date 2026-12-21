@@ -24,6 +24,7 @@ export const zhTW = {
   'local.reenter': '此憑證無法使用。請重新輸入登入密碼或選擇私鑰，勾選儲存並連線。',
   'local.transientKey': '私鑰只在此瀏覽器中解鎖，密語不會儲存。',
   'local.editDevice': '編輯本機裝置',
+  'local.keepKey': '留空保留已儲存的私鑰',
   'local.showDevices': '顯示本機裝置',
   'local.savedAt': '儲存時間',
   'local.lan': '區域網路直連',
