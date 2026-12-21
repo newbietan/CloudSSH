@@ -63,7 +63,7 @@ export async function checkInventory(page, phrase) {
   await preview.locator('#device-edit-dialog button[type="submit"]').click();
   await preview.locator('.device-card .server-card-title').getByText('Lab Renamed', { exact: true }).waitFor();
   await preview.locator('.device-card .device-tags').getByText('#edited', { exact: true }).waitFor();
-  // Wrong passphrase does not dial or open a session; valid passphrase promotes to full-viewport terminal.
+  // Wrong passphrase does not dial or open a session; valid passphrase opens a unified tab in parent TabManager.
   await preview.locator('.device-card .local-saved-connect').click();
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
   await preview.locator('#app-dialog-input').fill('incorrect passphrase');
@@ -73,10 +73,10 @@ export async function checkInventory(page, phrase) {
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
   await preview.locator('#app-dialog-input').fill(phrase);
   await preview.locator('#app-dialog-input').press('Enter');
-  await page.locator('#server-local-cards.local-device-session').waitFor({ state: 'attached' });
-  await preview.locator('.tab-dot-connected').waitFor({ state: 'attached' });
-  await preview.locator('#disconnect-btn').click();
-  await page.waitForFunction(() => !document.querySelector('#server-local-cards')?.classList.contains('local-device-session'));
+  await page.locator('#tab-bar .tab-item[data-local="true"] .tab-dot-connected').waitFor({ state: 'attached' });
+  assert.equal(await page.locator('#server-local-cards.local-device-session').count(), 0);
+  await page.locator('#disconnect-btn').click();
+  await page.locator('#user-space-section').waitFor({ state: 'visible' });
   await preview.locator('.device-card .local-saved-remove').click();
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
   await preview.locator('dialog[open] .app-dialog__button--confirm').click();
@@ -89,8 +89,11 @@ export async function checkRememberLabel(page, device) {
   const label = device.locator('label[for="remember-me"]');
   const remember = device.locator('#remember-me');
   const submit = device.locator('#connect-btn [data-i18n]');
-  assert.equal(await device.locator('#device-remember-name').isVisible(), true);
-  assert.equal(await device.locator('#device-remember-tags').isVisible(), true);
+  // In Add Server -> Local Devices, parent #server-name/#server-tags sit above Network Connection
+  // and the duplicate iframe inputs stay hidden.
+  assert.equal(await page.locator('#server-name').isVisible(), true);
+  assert.equal(await page.locator('#server-tags').isVisible(), true);
+  assert.equal(await device.locator('#device-remember-name').isVisible(), false);
   for (const [locale, title, explanation, connectText, saveConnectText] of [
     ['zh-CN', '记住设备', '（同一浏览器中使用此站点的人也可连接，请只在个人设备上保存。）', '建立连接', '保存设备并连接'],
     ['zh-TW', '記住裝置', '（使用同一瀏覽器開啟此網站的其他人也能連線，請只在個人裝置上儲存。）', '建立連線', '儲存裝置並連線'],

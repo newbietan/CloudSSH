@@ -11,6 +11,7 @@ const page = globalThis as unknown as {
 const post = (event: LocalEvent) => page.postMessage(event);
 let session: SSHSession | undefined;
 let attachment: { channel: number; client: SSHSessionClient } | undefined;
+let activeAgentExec: { execId: string; controller: AbortController } | undefined;
 let trust: ((accepted: boolean) => void) | undefined;
 let sign: ((proof: string) => void) | undefined;
 let started = false;
@@ -19,6 +20,8 @@ let closed = false;
 function fail(reason: string): void {
   if (closed) return;
   closed = true;
+  activeAgentExec?.controller.abort('closed');
+  activeAgentExec = undefined;
   post({ kind: 'failed', reason });
   session?.close(true);
 }
@@ -32,7 +35,11 @@ function sink(channel: number): SSHSessionClient {
       post({ kind: 'data', channel, data });
     },
     close(code = 1000) {
-      if (!channel) closed = true;
+      if (!channel) {
+        closed = true;
+        activeAgentExec?.controller.abort('closed');
+        activeAgentExec = undefined;
+      }
       post({ kind: 'close', channel, code });
     },
   };
@@ -139,6 +146,46 @@ async function receive(message: LocalRequest): Promise<void> {
         attachment = undefined;
       }
       break;
+    case 'agent_exec_abort':
+      if (activeAgentExec && (!message.execId || activeAgentExec.execId === message.execId)) {
+        activeAgentExec.controller.abort('aborted');
+      }
+      break;
+    case 'agent_exec': {
+      const { execId, command, timeout } = message;
+      if (typeof execId !== 'string' || !execId || execId.length > 64) break;
+      if (!session?.isReady() || typeof command !== 'string' || !command || command.length > 65536) {
+        post({
+          kind: 'agent_exec_result', execId, stdout: '', stderr: 'SSH session not ready',
+          exitCode: -1, error: 'exec_not_ready',
+        });
+        break;
+      }
+      activeAgentExec?.controller.abort('superseded');
+      const controller = new AbortController();
+      activeAgentExec = { execId, controller };
+      const clampedTimeout = Number.isFinite(timeout) ? Math.min(Math.max(timeout, 1000), 180000) : 10000;
+      void session.executeCommand(command, clampedTimeout, controller.signal).then(result => {
+        if (closed) return;
+        post({
+          kind: 'agent_exec_result', execId,
+          stdout: result.stdout, stderr: result.stderr,
+          exitCode: result.exitCode, truncated: result.truncated,
+        });
+      }, error => {
+        if (closed) return;
+        const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+          ? error.code : 'exec_failed';
+        post({
+          kind: 'agent_exec_result', execId, stdout: '',
+          stderr: error instanceof Error ? error.message : 'exec_failed',
+          exitCode: -1, error: code,
+        });
+      }).finally(() => {
+        if (activeAgentExec?.execId === execId) activeAgentExec = undefined;
+      });
+      break;
+    }
     case 'send':
       if (message.channel) {
         if (attachment?.channel === message.channel) await session?.handleSFTPWebSocketMessage(message.data);

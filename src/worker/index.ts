@@ -353,6 +353,10 @@ export default {
 
       // ==================== SSH WebSocket ====================
 
+      if (url.pathname === '/api/agent/local') {
+        return await handleLocalAgentConnection(request, env);
+      }
+
       if (url.pathname === '/api/ssh/sftp') {
         return await handleSFTPAttachConnection(request, env);
       }
@@ -1795,6 +1799,39 @@ async function handleTokenSSHConnection(
 const sessionUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const sessionUuidPattern = new RegExp(`^${sessionUuid}$`);
 const sshSessionNamePattern = new RegExp(`^(?:session:\\d{1,16}:|share-session:)${sessionUuid}$`);
+
+async function handleLocalAgentConnection(request: Request, env: Env): Promise<Response> {
+  const upgradeHeader = request.headers.get('Upgrade');
+  if (upgradeHeader !== 'websocket') {
+    return Response.json({ error: 'Expected WebSocket upgrade' }, { status: 426 });
+  }
+  const url = parseRequestUrl(request.url);
+  if (!url) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
+  if (!hasSameWebSocketOrigin(request, url)) {
+    return new Response('Forbidden', { status: 403 });
+  }
+  const clientIP = request.headers.get('CF-Connecting-IP');
+  const retryAfter = getRateLimitRetryAfter(clientIP);
+  if (retryAfter !== null) {
+    return new Response('Too Many Requests', {
+      status: 429,
+      headers: { 'Retry-After': String(retryAfter) },
+    });
+  }
+  const user = await getAuthenticatedUser(request, env);
+  if (!user) {
+    return Response.json({ error: 'Authentication required' }, { status: 401 });
+  }
+  const routeKey = await userDbRouteKey(user);
+  const doId = env.SSH_SESSION.idFromName(`local-agent:${Date.now()}:${crypto.randomUUID()}`);
+  const doStub = env.SSH_SESSION.get(doId);
+  const headers = new Headers(request.headers);
+  headers.delete('x-ssh-config');
+  headers.delete('x-share-device-key');
+  headers.set('x-agent-user-id', String(user.id));
+  headers.set('x-agent-route-key', routeKey);
+  return doStub.fetch(new Request(url.toString(), { headers }));
+}
 
 async function handleSFTPAttachConnection(request: Request, env: Env): Promise<Response> {
   const upgradeHeader = request.headers.get('Upgrade');

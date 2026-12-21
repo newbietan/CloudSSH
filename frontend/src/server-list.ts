@@ -21,7 +21,7 @@ import { bindHostCopy } from './device-card';
 import type { SavedDevice } from './local-vault';
 import { isValidTunnelHostname, maskIPAddress } from './host-display';
 import { getLocale, onLocaleChange, t } from './i18n';
-import { confirmLocalClose, mountLocalDevice } from './local-setup';
+import { confirmLocalClose, type LocalDeviceMount, mountLocalDevice } from './local-setup';
 import { supportsLocalDevice } from './local-platform';
 import { BrowserDevices } from './browser-devices';
 import { osDisplayName, osIconSvg } from './os-icons';
@@ -226,7 +226,8 @@ export class ServerList {
   private readonly modalEvents = new AbortController();
   private disposed = false;
   private modalKind: 'ssh' | 'rdp' = 'ssh';
-  private unmountDevice: (() => void) | null = null;
+  private localMount: LocalDeviceMount | null = null;
+  private localModeActive = false;
   private rdpSaving = false;
   private sshSaving = false;
   private savedSshForm: string | null = null;
@@ -332,6 +333,7 @@ export class ServerList {
     this.shareManager.dispose();
     this.rdp?.dispose();
     this.rdpConnector?.dispose();
+    this.closeLocalDevice(true);
     this.hideModal();
   }
 
@@ -549,11 +551,17 @@ export class ServerList {
     // Modal 提交与当前表单状态。RDP 字段由 RdpManager 同步。
     const form = document.getElementById('server-form');
     for (const event of ['input', 'change']) form?.addEventListener(event, () => {
+      if (this.localModeActive) {
+        const name = (document.getElementById('server-name') as HTMLInputElement | null)?.value ?? '';
+        const tags = (document.getElementById('server-tags') as HTMLInputElement | null)?.value ?? '';
+        this.localMount?.syncDetails(name, tags);
+        return;
+      }
       if (this.modalKind === 'ssh') this.syncModalSubmit();
     }, events);
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
-      if (this.disposed || this.unmountDevice) return;
+      if (this.disposed || this.localModeActive) return;
       if (this.modalKind === 'rdp') void this.saveRdp();
       else void this.handleSubmit();
     }, events);
@@ -561,7 +569,7 @@ export class ServerList {
       const button = document.getElementById(id);
       button?.addEventListener('click', () => {
         const submit = document.querySelector<HTMLButtonElement>('#server-submit-btn');
-        if (this.rdp && (!submit?.disabled || this.unmountDevice) && !this.disposed && this.modalKind !== kind) {
+        if (this.rdp && (!submit?.disabled || this.localModeActive) && !this.disposed && this.modalKind !== kind) {
           this.setModalKind(kind);
         }
       }, events);
@@ -1500,7 +1508,7 @@ export class ServerList {
     const submit = document.querySelector<HTMLButtonElement>('#server-submit-btn');
     if (submit) submit.disabled = this.modalKind === 'rdp'
       ? this.rdpSaving || !this.rdp?.canSubmit
-      : Boolean(this.unmountDevice) || this.sshSaving || !this.hasSshChanges();
+      : this.localModeActive || this.sshSaving || !this.hasSshChanges();
   }
 
   private async saveRdp(): Promise<void> {
@@ -1731,53 +1739,74 @@ export class ServerList {
 
   private openLocalDevice(): void {
     const tab = document.getElementById('modal-transport-tab-local');
-    if (!tab || tab.hidden || !supportsLocalDevice() || this.unmountDevice || this.disposed || this.sshSaving ||
+    if (!tab || tab.hidden || !supportsLocalDevice() || this.localModeActive || this.disposed || this.sshSaving ||
         this.modalKind !== 'ssh' || this.editingServerId !== null) return;
     const modal = document.getElementById('server-modal')!;
     const ssh = document.querySelector<HTMLFieldSetElement>('#server-ssh-fields')!;
     const local = document.getElementById('server-local-device')!;
-    // Only the tab strip changes parents. The cloud draft stays in a disabled fieldset; the
-    // local device owns a separate form, credential fields and submit handler.
+    // Keep Name & Tags and the transport tab strip in the exact same top position
+    // across Direct, Cloudflare Tunnel and Local Devices.
     this.resetKeyPicker?.();
+    const identity = ssh.querySelector<HTMLElement>('.server-identity-fields')!;
     const selector = document.getElementById('server-transport-selector')!;
     const fields = modal.querySelector<HTMLElement>('.server-modal-fields')!;
-    // Reserve the actual dialog geometry while the loopback document loads.
-    // The selector otherwise jumps over the name/tag row when reparented.
     const panel = modal.querySelector<HTMLElement>('.server-modal-panel')!;
     const strip = selector.getBoundingClientRect();
-    const inset = strip.top - ssh.getBoundingClientRect().top - fields.scrollTop;
+    const reuse = Boolean(this.localMount?.isOnline());
     modal.style.setProperty('--local-tab-width', `${strip.width}px`);
     modal.style.setProperty('--local-start-height', `${panel.getBoundingClientRect().height}px`);
-    modal.style.setProperty('--local-tab-inset', `${Math.max(0, inset)}px`);
-    local.prepend(selector);
+    local.prepend(identity, selector);
     local.hidden = false;
     ssh.disabled = true;
     ssh.classList.add('hidden');
-    modal.classList.add('local-device-mode', 'local-device-pending');
+    modal.classList.add('local-device-mode');
+    if (!reuse) modal.classList.add('local-device-pending');
     fields.scrollTop = 0;
+    this.localModeActive = true;
     this.selectTransportTab('local');
-    this.unmountDevice = mountLocalDevice(document.getElementById('server-local-content')!, modal, 'add');
+    const name = (document.getElementById('server-name') as HTMLInputElement | null)?.value ?? '';
+    const tags = (document.getElementById('server-tags') as HTMLInputElement | null)?.value ?? '';
+    if (reuse && this.localMount) {
+      this.localMount.resetForm();
+      this.localMount.syncDetails(name, tags);
+    } else {
+      this.localMount?.dispose();
+      this.localMount = mountLocalDevice(document.getElementById('server-local-content')!, modal, 'add', {
+        initialDetails: { name, tags },
+      });
+      this.localMount.onSessionsEmpty(() => {
+        if (!this.localModeActive && !this.localMount?.hasActiveSessions()) {
+          this.localMount?.dispose();
+          this.localMount = null;
+        }
+      });
+    }
     this.syncModalSubmit();
     tab.focus({ preventScroll: true });
   }
 
-  private closeLocalDevice(): void {
-    if (!this.unmountDevice) return;
-    this.unmountDevice();
-    this.unmountDevice = null;
-    const ssh = document.querySelector<HTMLFieldSetElement>('#server-ssh-fields')!;
-    ssh.querySelector('[aria-labelledby="server-transport-label"]')!.prepend(
-      document.getElementById('server-transport-selector')!
-    );
-    document.getElementById('server-local-device')!.hidden = true;
-    const modal = document.getElementById('server-modal')!;
-    modal.classList.remove('local-device-mode', 'local-device-pending');
-    modal.style.removeProperty('--local-start-height');
-    modal.style.removeProperty('--local-tab-inset');
-    modal.style.removeProperty('--local-tab-width');
-    ssh.classList.remove('hidden');
-    ssh.disabled = false;
-    this.selectTransportTab(this.modalTransportMode);
+  private closeLocalDevice(force = false): void {
+    if (this.localModeActive) {
+      this.localModeActive = false;
+      const ssh = document.querySelector<HTMLFieldSetElement>('#server-ssh-fields')!;
+      const local = document.getElementById('server-local-device')!;
+      const identity = local.querySelector<HTMLElement>('.server-identity-fields');
+      const selector = document.getElementById('server-transport-selector');
+      if (identity) ssh.prepend(identity);
+      if (selector) ssh.querySelector('[aria-labelledby="server-transport-label"]')!.prepend(selector);
+      local.hidden = true;
+      const modal = document.getElementById('server-modal')!;
+      modal.classList.remove('local-device-mode', 'local-device-pending');
+      modal.style.removeProperty('--local-start-height');
+      modal.style.removeProperty('--local-tab-width');
+      ssh.classList.remove('hidden');
+      ssh.disabled = false;
+      this.selectTransportTab(this.modalTransportMode);
+    }
+    if (force || !this.localMount?.hasActiveSessions()) {
+      this.localMount?.dispose();
+      this.localMount = null;
+    }
   }
 
   private setModalTransportMode(mode: 'direct' | 'cf_tunnel'): void {
@@ -2117,7 +2146,7 @@ export class ServerList {
   }
 
   private async handleSubmit(): Promise<void> {
-    if (this.unmountDevice) return;
+    if (this.localModeActive) return;
     if (this.listAccessDenied) return;
     const generation = this.modalGeneration;
     const editingServerId = this.editingServerId;

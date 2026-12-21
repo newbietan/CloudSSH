@@ -4,7 +4,7 @@ import { editDevice } from './device-fields';
 import { t } from './i18n';
 import { removeDevice } from './local-device-form';
 import { supportsLocalDevice } from './local-platform';
-import { mountLocalDevice } from './local-setup';
+import { type LocalDeviceMount, mountLocalDevice } from './local-setup';
 import { onDevicesChange, type SavedDevice, savedDevices } from './local-vault';
 import { notify } from './ui-feedback';
 
@@ -15,46 +15,55 @@ export class BrowserDevices {
   private host = document.getElementById('server-local-cards')!;
   private rows: SavedDevice[] = [];
   private revision = 0;
-  private unmount?: () => void;
+  private localMount?: LocalDeviceMount;
 
   constructor(private signal: AbortSignal, private render: () => void,
     private connect: (row: SavedDevice) => Promise<void>) {
     this.toggle.checked = false;
     this.toggle.addEventListener('change', () => {
-      this.stop();
+      this.stop(false);
       if (this.enabled) {
         void this.refresh();
         if (supportsLocalDevice()) {
-          const content = document.createElement('div');
-          this.host.replaceChildren(content);
-          this.host.hidden = false;
-          this.unmount = mountLocalDevice(content, this.host, 'cards');
+          if (this.localMount) {
+            this.host.hidden = false;
+          } else {
+            const content = document.createElement('div');
+            this.host.replaceChildren(content);
+            this.host.hidden = false;
+            this.localMount = mountLocalDevice(content, this.host, 'cards');
+            this.localMount.onSessionsEmpty(() => {
+              if (!this.enabled) this.stop(true);
+            });
+          }
         }
       }
       this.render();
     }, { signal });
     onDevicesChange(() => { if (this.enabled) void this.refresh(); }, signal);
-    signal.addEventListener('abort', () => this.stop(), { once: true });
+    signal.addEventListener('abort', () => this.stop(true), { once: true });
   }
 
   get enabled(): boolean { return !this.signal.aborted && this.toggle.checked; }
 
   get hasAny(): boolean { return this.enabled && this.rows.length > 0; }
 
-  get hasLocalHost(): boolean { return Boolean(this.unmount); }
+  get hasLocalHost(): boolean { return this.enabled && Boolean(this.localMount); }
 
   tags(): string[] {
     return this.enabled ? this.rows.flatMap(row => row.tags ?? []) : [];
   }
 
-  private stop(): void {
+  private stop(force: boolean): void {
     this.revision++;
-    this.unmount?.();
-    this.unmount = undefined;
+    this.rows = [];
     this.host.classList.remove('local-device-session', 'local-device-dialog');
     this.host.hidden = true;
-    this.host.replaceChildren();
-    this.rows = [];
+    if (force || !this.localMount?.hasActiveSessions()) {
+      this.localMount?.dispose();
+      this.localMount = undefined;
+      this.host.replaceChildren();
+    }
   }
 
   async refresh(): Promise<void> {
@@ -77,7 +86,7 @@ export class BrowserDevices {
     // Never send a search term, tag filter or match count to the local origin.
     const active = this.host.classList.contains('local-device-session') ||
       this.host.classList.contains('local-device-dialog');
-    this.host.hidden = !this.unmount || (!active && (cloudOnly || !!query || !!selectedTag));
+    this.host.hidden = !this.enabled || !this.localMount || (!active && (cloudOnly || !!query || !!selectedTag));
     if (!this.enabled || cloudOnly) return [];
     const tagLower = selectedTag.toLocaleLowerCase();
     return this.rows.filter(row => {

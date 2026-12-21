@@ -866,6 +866,8 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'agent.codeFillFailed': 'Fill failed',
   'agent.codeTarget': 'Target: {target}',
   'agent.memoryTitle': 'Server Memory & Work Log',
+  'agent.localNotice': 'Local device mode: commands run in your local LAN SSH session. Prompts, on-demand terminal snapshots, and approved outputs are sent via the cloud to your configured AI provider and are not stored in cloud server memory.',
+  'agent.localConnectionLost': 'Cloud AI Agent connection closed. Please try again.',
   'agent.memoryHeader': 'Server Memory & Work Log',
   'agent.tabWorkLog': 'Work Log',
   'agent.tabKnowledge': 'Knowledge & Credentials',

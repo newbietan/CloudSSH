@@ -218,7 +218,8 @@ export class AgentPanel {
     private isLoggedIn: boolean = false,
     private serverId?: number,
     private readonly githubId?: number,
-    private initialCarryover: AgentReconnectCarryover | null = null
+    private initialCarryover: AgentReconnectCarryover | null = null,
+    private readonly localDevice: boolean = false
   ) {
     try {
       const savedMode = localStorage.getItem(AGENT_MODE_STORAGE_KEY);
@@ -499,7 +500,7 @@ export class AgentPanel {
             <button id="agent-new-chat-btn" class="agent-header-btn assistant-icon-action" data-i18n-title="agent.newChat" title="${t('agent.newChat')}" aria-label="${t('agent.newChat')}">
               <span class="material-symbols-outlined" aria-hidden="true">add</span>
             </button>
-            <button id="agent-memory-btn" class="agent-header-btn assistant-icon-action" data-i18n-title="agent.memoryTitle" title="工作备忘与记忆" aria-label="工作备忘与记忆">
+            <button id="agent-memory-btn" class="agent-header-btn assistant-icon-action${this.localDevice ? ' hidden' : ''}"${this.localDevice ? ' hidden' : ''} data-i18n-title="agent.memoryTitle" title="工作备忘与记忆" aria-label="工作备忘与记忆">
               <span class="material-symbols-outlined" aria-hidden="true">history_edu</span>
             </button>
             <button id="agent-close-btn" class="agent-header-btn assistant-icon-action agent-close-button" data-i18n-title="agent.backToTerminal" data-i18n-aria-label="agent.backToTerminal" title="返回终端" aria-label="返回终端">
@@ -509,6 +510,7 @@ export class AgentPanel {
             </button>
           </div>
         </div>
+        ${this.localDevice ? `<div id="agent-local-notice" class="px-3 py-2 text-[11px] text-muted border-b border-[var(--border)] bg-[var(--bg-elevated)] shrink-0" data-i18n="agent.localNotice">${escapeHtml(t('agent.localNotice'))}</div>` : ''}
         <div id="agent-connection-status" class="hidden px-3 py-2 text-xs border-b border-[var(--border)] shrink-0" role="status" aria-live="polite">
           <span data-agent-connection-message></span>
           <div class="flex gap-2 mt-2">

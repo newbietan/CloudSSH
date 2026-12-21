@@ -5,14 +5,48 @@ export type LocalRequest =
   | { kind: 'send'; channel: number; data: string | ArrayBuffer }
   | { kind: 'attach' | 'close'; channel: number }
   | { kind: 'proof'; proof: string }
-  | { kind: 'trust'; approved: boolean };
+  | { kind: 'trust'; approved: boolean }
+  | { kind: 'agent_exec'; execId: string; command: string; timeout: number }
+  | { kind: 'agent_exec_abort'; execId: string };
 export type LocalEvent =
   | { kind: 'open'; channel: number }
   | { kind: 'data'; channel: number; data: string | ArrayBuffer }
   | { kind: 'close'; channel: number; code: number }
   | { kind: 'sign'; nonce: string }
   | { kind: 'verify'; fingerprint: string; keyType: string }
-  | { kind: 'failed'; reason: string };
+  | { kind: 'failed'; reason: string }
+  | {
+      kind: 'agent_exec_result';
+      execId: string;
+      stdout: string;
+      stderr: string;
+      exitCode: number;
+      truncated?: boolean;
+      error?: string;
+    };
+
+/** Messages carried over the per-session MessageChannel transferred to the parent tab bar. */
+export type LocalBridgeToHost =
+  | { kind: 'ready' }
+  | { kind: 'send'; channel: number; data: string | ArrayBuffer }
+  | { kind: 'attach' | 'close'; channel: number }
+  | { kind: 'agent_exec'; execId: string; command: string; timeout: number }
+  | { kind: 'agent_exec_abort'; execId: string };
+
+export type LocalBridgeToParent =
+  | { kind: 'open'; channel: number }
+  | { kind: 'data'; channel: number; data: string | ArrayBuffer }
+  | { kind: 'close'; channel: number; code: number }
+  | { kind: 'failed'; reason: string }
+  | {
+      kind: 'agent_exec_result';
+      execId: string;
+      stdout: string;
+      stderr: string;
+      exitCode: number;
+      truncated?: boolean;
+      error?: string;
+    };
 
 /** Accept canonical decimal IPv4 or ULA IPv6 literals only. The native check is authoritative. */
 export function localAddress(value: string): string | null {

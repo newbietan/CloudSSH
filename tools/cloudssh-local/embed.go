@@ -70,7 +70,7 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		h.Set("X-CloudSSH-Session", "single-use")
 		h.Set("X-CloudSSH-Vault", "v1")
 		h.Set("X-CloudSSH-Credentials", "browser-key")
-		h.Set("X-CloudSSH-Features", "early-pong device-cards device-edit")
+		h.Set("X-CloudSSH-Features", "early-pong device-cards device-edit unified-tabs")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

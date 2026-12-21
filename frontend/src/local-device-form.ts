@@ -2,7 +2,10 @@ import { localizedElement, onLocaleChange, t } from './i18n';
 import { createDeviceCard, deviceName } from './device-card';
 import { deviceFields, editDevice } from './device-fields';
 import { migrateAnonymousDevices } from './anonymous-devices';
-import { initLocalFrame, LOCAL_APP, LOCAL_CARDS } from './local-session';
+import {
+  getParentDeviceDetails, initLocalFrame, isParentDetailsHidden, LOCAL_APP, LOCAL_CARDS,
+  setParentDetailsHandler, setParentResetHandler,
+} from './local-session';
 import {
   changeDevice, currentDevice, DeviceChangedError, type DeviceDetails, deviceId, localSite,
   type LocalTarget, onDevicesChange, type PendingDevice, readCredential, saveDevice,
@@ -128,8 +131,20 @@ export class BrowserDeviceForm {
       });
     }
     onDevicesChange(() => void this.refresh());
+    setParentDetailsHandler(details => {
+      if (!this.selected) this.details.fill(details);
+    });
+    setParentResetHandler(() => {
+      this.remember.form?.reset();
+      this.details.fill({});
+      this.reset();
+    });
     this.reset();
     void this.refresh();
+  }
+
+  private readDetails(): DeviceDetails {
+    return isParentDetailsHidden() ? getParentDeviceDetails() : this.details.read();
   }
 
   get usingSaved(): boolean { return !!this.selected; }
@@ -243,7 +258,7 @@ export class BrowserDeviceForm {
   async prepare(target: LocalTarget, entered: string): Promise<LocalLogin | null> {
     const selected = this.selected;
     const save = !selected && this.remember.checked;
-    const details = this.details.read();
+    const details = this.readDetails();
     const detailsKey = save ? JSON.stringify(details) : '';
     const label = selected?.name || details.name || this.chosenName;
     const site = localSite();
@@ -277,7 +292,7 @@ export class BrowserDeviceForm {
       if (!result) return null;
       if (save) result.pending = await sealDevice(site, target, entered, details);
       if (selected !== this.selected || save !== (!selected && this.remember.checked) ||
-          (save && JSON.stringify(this.details.read()) !== detailsKey)) return null;
+          (save && JSON.stringify(this.readDetails()) !== detailsKey)) return null;
       if (label) result.label = label;
       return result;
     } catch {

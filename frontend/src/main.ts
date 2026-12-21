@@ -10,7 +10,7 @@ import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './ag
 import { initI18n, onLocaleChange, t } from './i18n';
 import { initLocalFrame, LOCAL_APP } from './local-session';
 import { savedLogin, showLocalInventory } from './local-device-form';
-import { initLocalSetup } from './local-setup';
+import { initLocalSetup, registerLocalSessionHandler } from './local-setup';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
 import { ServerList } from './server-list';
@@ -1157,6 +1157,18 @@ async function init(): Promise<void> {
   // 用户在地址栏粘贴带 hash 的同页 URL 也能打开。
   consumeAdminSetupRoute();
   window.addEventListener('hashchange', consumeAdminSetupRoute);
+
+  registerLocalSessionHandler(session => {
+    const hostInfo: SSHHostInfo = {
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      isLocal: true,
+    };
+    const { terminal } = showTerminalWithNewTab(session.label, hostInfo);
+    terminal.mount();
+    terminal.connectWithWebSocket(session.socket, hostInfo);
+  });
 
   initLocalSetup();
   const loadingStatus = document.getElementById('app-loading-status')!;

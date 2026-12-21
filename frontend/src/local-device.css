@@ -55,7 +55,8 @@
 .device-grid[hidden],
 #device-edit-dialog [hidden],
 #server-local-cards[hidden],
-html.local-hide-saved #local-saved { display: none; }
+html.local-hide-saved #local-saved,
+html.local-hide-details #connection-form > .device-fields { display: none; }
 @media (min-width: 640px) {
   .device-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -212,29 +213,18 @@ html:has(#local-saved-list), body:has(#local-saved-list) {
 #server-modal.local-device-pending .server-modal-panel { height: var(--local-start-height); }
 #server-modal.local-device-pending #server-transport-selector { max-width: var(--local-tab-width); }
 #server-modal.local-device-pending #server-local-device {
-  translate: 0 var(--local-tab-inset);
   --local-placeholder: color-mix(in srgb, var(--on-surface) 7%, transparent);
 }
-#server-modal.local-device-pending #server-local-device::before,
 #server-modal.local-device-pending .local-device-content::before {
   content: '';
   display: block;
   height: 38px;
   border-radius: var(--control-radius);
   background: var(--local-placeholder);
+  box-shadow: 0 54px var(--local-placeholder);
   pointer-events: none;
 }
-#server-modal.local-device-pending #server-local-device::before {
-  position: absolute;
-  bottom: calc(100% + 24px);
-  width: 100%;
-  max-height: max(0px, var(--local-tab-inset) - 24px);
-}
-#server-modal.local-device-pending .local-device-content::before {
-  box-shadow: 0 54px var(--local-placeholder);
-}
 @media (min-width: 900px) {
-  #server-modal.local-device-pending #server-local-device::before,
   #server-modal.local-device-pending .local-device-content::before {
     mask-image: linear-gradient(to right, #000 calc(50% - 12px), transparent calc(50% - 12px),
       transparent calc(50% + 12px), #000 calc(50% + 12px));
@@ -244,9 +234,6 @@ html:has(#local-saved-list), body:has(#local-saved-list) {
   #server-modal.local-device-mode:not(.local-device-pending, .local-device-session) .server-modal-panel {
     interpolate-size: allow-keywords;
     transition: height var(--motion-normal) ease-out;
-  }
-  #server-modal.local-device-mode:not(.local-device-pending, .local-device-session) #server-local-device {
-    transition: translate var(--motion-normal) ease-out;
   }
 }
 
@@ -284,6 +271,7 @@ dialog.app-modal.local-device-session .app-modal__panel {
   border-radius: 0;
 }
 .local-device-session #server-kind-switch,
+.local-device-session .server-identity-fields,
 .local-device-session #server-transport-selector,
 .local-device-session .local-device-status,
 .local-device-dialog .local-device-status,
@@ -346,6 +334,9 @@ html.local-embedded #app-loading { padding: 8px; }
     grid-column: 2;
     padding-inline-start: 24px;
     border-inline-start: 1px solid var(--border);
+  }
+  html.local-embedded.local-hide-details #connection-form > :has(> #auth-password-section) {
+    grid-row: 1 / 3;
   }
   html.local-embedded #connection-form > :has(> #remember-me),
   html.local-embedded #connection-form > .local-use-new,

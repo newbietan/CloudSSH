@@ -75,7 +75,7 @@ func TestFramePermission(t *testing.T) {
 	for _, name := range []string{site, "https://second.test", "http://localhost:8787"} {
 		h := request("HEAD", "/", name, "empty")
 		if h.Get("X-CloudSSH-Local") != "embed-v1" || h.Get("X-CloudSSH-Session") != "single-use" || h.Get("X-CloudSSH-Vault") != "v1" ||
-			h.Get("X-CloudSSH-Credentials") != "browser-key" || h.Get("X-CloudSSH-Features") != "early-pong device-cards device-edit" ||
+			h.Get("X-CloudSSH-Credentials") != "browser-key" || h.Get("X-CloudSSH-Features") != "early-pong device-cards device-edit unified-tabs" ||
 			!strings.Contains(h.Get("Access-Control-Expose-Headers"), "X-CloudSSH-Features") {
 			t.Fatal("unavailable", name)
 		}

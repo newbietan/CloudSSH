@@ -10,6 +10,7 @@ import {
   RESUME_CHALLENGE_MAX_CLOCK_SKEW_MS,
 } from '../share-resume-schema';
 import { isRestrictedTcpPort } from '../tcp-port-policy';
+import { LocalAgentSession } from './agent/local-agent-session';
 import { checkHostResolved } from './dns-check';
 import { SSHSession, terminalPong } from './ssh-session';
 import { isValidTunnelHostname, TunnelWebSocketStream } from './tunnel-stream';
@@ -98,6 +99,7 @@ export class SSHSessionDO {
   private state: DurableObjectState;
   private env: Env;
   private sessions: Map<WebSocket, SSHSession> = new Map();
+  private localAgentSessions: Map<WebSocket, LocalAgentSession> = new Map();
   private sessionChains: Map<WebSocket, SSHSession[]> = new Map();
   private sftpSessions: Map<WebSocket, SSHSession> = new Map();
   private sftpAttachTokens: Map<string, SSHSession> = new Map();
@@ -168,6 +170,22 @@ export class SSHSessionDO {
 
     if (url.pathname === '/api/ssh/sftp') {
       return this.handleSFTPAttach(request, url);
+    }
+
+    if (url.pathname === '/api/agent/local') {
+      const userId = request.headers.get('x-agent-user-id');
+      const routeKey = request.headers.get('x-agent-route-key');
+      if (!userId || !routeKey) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      const pair = new WebSocketPair();
+      const [client, server] = [pair[0], pair[1]];
+      this.state.acceptWebSocket(server);
+      this.localAgentSessions.set(
+        server,
+        new LocalAgentSession(server, this.env, userId, routeKey, p => this.state.waitUntil(p))
+      );
+      return new Response(null, { status: 101, webSocket: client } as any);
     }
 
     // 处理会话断线秒级重连 (Re-attach)
@@ -253,6 +271,12 @@ export class SSHSessionDO {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     try {
+      const localAgent = this.localAgentSessions.get(ws);
+      if (localAgent) {
+        localAgent.handleMessage(message);
+        return;
+      }
+
       const session = this.sessions.get(ws);
       if (session) {
         // agent_confirm / agent_stop / agent_reset 需要绕过阻塞的 handleAgentStart 处理
@@ -363,6 +387,13 @@ export class SSHSessionDO {
     _reason: string,
     wasClean: boolean
   ): Promise<void> {
+    const localAgent = this.localAgentSessions.get(ws);
+    if (localAgent) {
+      this.localAgentSessions.delete(ws);
+      localAgent.close();
+      return;
+    }
+
     const session = this.sessions.get(ws);
     if (session) {
       const chain = this.sessionChains.get(ws) || [session];

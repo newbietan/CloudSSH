@@ -42,10 +42,11 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
   await page.fill('#username', 'guest');
   await page.fill('#password', 'browser-test-password');
   await page.fill('#port', '2201');
-  // Name and tags stay visible before checking Remember device, survive auth switches,
+  // Name and tags stay visible without "· 可选", survive auth switches,
   // and checking Remember device switches the submit label to "保存设备并连接".
   await expect(page.locator('#device-remember-name')).toBeVisible();
   await expect(page.locator('#device-remember-tags')).toBeVisible();
+  await expect(page.locator('.device-fields')).not.toContainText('可选');
   await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('建立连接');
   await page.fill('#device-remember-name', 'Edge Jump');
   await page.fill('#device-remember-tags', 'prod, edge');
@@ -224,7 +225,7 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
       return route.fulfill({ status: 204, headers: {
         'Access-Control-Allow-Origin': new URL(page.url()).origin,
         'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
-        'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit',
+        'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit unified-tabs',
         'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
       } });
     }
@@ -357,7 +358,7 @@ for (const source of ['direct', 'tunnel']) {
         return route.fulfill({ status: 204, headers: {
           'Access-Control-Allow-Origin': new URL(page.url()).origin,
           'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
-          'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit',
+          'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit unified-tabs',
           'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
         } });
       }
@@ -366,6 +367,8 @@ for (const source of ['direct', 'tunnel']) {
           if (data?.type === 'cloudssh-local-display') {
             document.body.id = 'synced';
             document.body.dataset.hideSaved = String(data.hideSaved);
+            document.body.dataset.hideDetails = String(data.hideDetails);
+            document.body.dataset.unifiedTabs = String(data.unifiedTabs);
           }
         };
       </script><body></body>` });
@@ -375,10 +378,15 @@ for (const source of ['direct', 'tunnel']) {
     const measure = () => page.evaluate(() => {
       const panel = document.querySelector('.server-modal-panel')!.getBoundingClientRect();
       const tab = document.querySelector('#modal-transport-tab-local')!.getBoundingClientRect();
+      const name = document.querySelector('#server-name')!.getBoundingClientRect();
       const fields = document.querySelector('.server-modal-fields')!.getBoundingClientRect();
-      return { height: Math.round(panel.height), y: Math.round(tab.y), clipped: tab.bottom > fields.bottom };
+      return {
+        height: Math.round(panel.height), y: Math.round(tab.y),
+        nameAboveTab: name.bottom < tab.top, clipped: tab.bottom > fields.bottom,
+      };
     });
     const before = await measure();
+    expect(before.nameAboveTab).toBe(true);
     await page.click('#modal-transport-tab-local');
     const during = await measure();
     allowProbe();
@@ -386,6 +394,10 @@ for (const source of ['direct', 'tunnel']) {
     const frame = page.frameLocator('.local-device-frame');
     await frame.locator('body#synced').waitFor({ state: 'attached' });
     await expect(frame.locator('body')).toHaveAttribute('data-hide-saved', 'true');
+    await expect(frame.locator('body')).toHaveAttribute('data-hide-details', 'true');
+    await expect(frame.locator('body')).toHaveAttribute('data-unified-tabs', 'true');
+    await expect(page.locator('#server-name')).toBeVisible();
+    await expect(page.locator('#server-tags')).toBeVisible();
     const element = page.locator('.local-device-frame');
     await expect(element).toBeHidden();
     expect(await element.evaluate(el => el.getBoundingClientRect().width)).toBeGreaterThan(500);
@@ -474,13 +486,13 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
   await expect(setup.locator('iframe')).toHaveCount(0);
 });
 
-for (const missing of ['browser-key', 'early-pong', 'device-cards', 'device-edit']) {
+for (const missing of ['browser-key', 'early-pong', 'device-cards', 'device-edit', 'unified-tabs']) {
   test(`a local component without ${missing} support prompts to update before connecting`, async ({ page }) => {
     await page.route(local, route => route.fulfill({ status: 204, headers: {
       'Access-Control-Allow-Origin': new URL(page.url()).origin,
       'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
       'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
-      'X-CloudSSH-Features': ['early-pong', 'device-cards', 'device-edit'].filter(value => value !== missing).join(' '),
+      'X-CloudSSH-Features': ['early-pong', 'device-cards', 'device-edit', 'unified-tabs'].filter(value => value !== missing).join(' '),
       ...(missing === 'browser-key' ? {} : { 'X-CloudSSH-Credentials': 'browser-key' }),
     } }));
     await openAddServer(page);
@@ -642,6 +654,139 @@ test('full device editing supports endpoint, credentials, auth switches and coll
   expect(logins[6]).toMatchObject({
     host: 'beta-edit.example', port: 2202, username: 'bob', authMethod: 'none',
   });
+});
+
+test('unified tab bar hosts cloud and local devices together and runs cloud AI Agent on local tabs', async ({ page }) => {
+  await mockAnonymousSession(page);
+  await page.route('**/api/auth/me', route => route.fulfill({
+    json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
+  }));
+  await page.route('**/api/servers', route => route.fulfill({ json: [{
+    id: 101, user_id: 1, name: 'Cloud Prod', host: 'prod.example', port: 22, username: 'ops',
+    auth_method: 'password', region: null, inferred_hint: 'apac', tags: [],
+    last_connected_at: 1000, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-02T00:00:00Z',
+  }] }));
+  await page.route('**/api/servers/101/connect', route => route.fulfill({
+    json: { wsUrl: new URL('/api/ssh?token=t101', page.url()).toString().replace(/^http/, 'ws') },
+  }));
+  await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 404, json: {} }));
+  await page.routeWebSocket('**/api/ssh*', socket => {
+    socket.onMessage(data => {
+      if (typeof data !== 'string') return;
+      const msg = JSON.parse(data);
+      if (msg.type === 'ping') socket.send(JSON.stringify({ type: 'pong', id: msg.id, colo: 'HKG' }));
+    });
+    socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
+  });
+
+  const agentMessages: any[] = [];
+  let agentWsClosed = false;
+  await page.routeWebSocket('**/api/agent/local*', socket => {
+    socket.onClose(() => { agentWsClosed = true; });
+    socket.onMessage(data => {
+      if (typeof data !== 'string') return;
+      const msg = JSON.parse(data);
+      agentMessages.push(msg);
+      if (msg.type === 'agent_start') {
+        socket.send(JSON.stringify({ type: 'agent_frame', subType: 'run_start', runId: 1 }));
+        socket.send(JSON.stringify({ type: 'agent_tool_exec', execId: 'exec-1', command: 'uname -a', timeout: 5000 }));
+      } else if (msg.type === 'agent_tool_result' && msg.execId === 'exec-1') {
+        socket.send(JSON.stringify({ type: 'agent_frame', subType: 'stream_chunk', content: `Kernel: ${msg.stdout.trim()}` }));
+        socket.send(JSON.stringify({ type: 'agent_frame', subType: 'stream_end', content: `Kernel: ${msg.stdout.trim()}` }));
+        socket.send(JSON.stringify({ type: 'agent_frame', subType: 'run_end', outcome: 'completed' }));
+      }
+    });
+  });
+
+  await page.route(local, route => {
+    if (route.request().method() === 'HEAD') {
+      return route.fulfill({ status: 204, headers: {
+        'Access-Control-Allow-Origin': new URL(page.url()).origin,
+        'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
+        'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit unified-tabs',
+        'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
+      } });
+    }
+    return route.fallback();
+  });
+  await page.route(local + 'devices', route => route.fulfill({ contentType: 'text/html', body: `<script>
+    window.__execs = [];
+    window.__closed = false;
+    onmessage = ({ data }) => {
+      if (data?.type === 'cloudssh-local-display') {
+        document.body.id = 'synced';
+        parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, dialog: false, height: 220, span: 1 },
+          new URL(document.referrer).origin);
+      }
+    };
+    function launch() {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = ({ data }) => {
+        if (data.kind === 'ready') {
+          ch.port1.postMessage({ kind: 'data', channel: 0, data: JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }) });
+          ch.port1.postMessage({ kind: 'data', channel: 0, data: 'lan-box$ ready\\r\\n' });
+        } else if (data.kind === 'agent_exec') {
+          window.__execs.push(data);
+          ch.port1.postMessage({ kind: 'agent_exec_result', execId: data.execId, stdout: 'Linux lan-box 6.8\\n', stderr: '', exitCode: 0 });
+        } else if (data.kind === 'close' && data.channel === 0) {
+          window.__closed = true;
+          parent.postMessage({ type: 'cloudssh-local-session-closed', sessionId: 'lan-1' }, new URL(document.referrer).origin);
+        }
+      };
+      ch.port1.start();
+      parent.postMessage({
+        type: 'cloudssh-local-session', sessionId: 'lan-1', label: 'LAN Box',
+        host: '192.168.1.50', port: 22, username: 'admin',
+      }, new URL(document.referrer).origin, [ch.port2]);
+    }
+  </script><body><button id="mock-lan-connect" onclick="launch()">Connect LAN</button></body>` }));
+
+  await page.goto('/?lang=zh-CN');
+  // 1. Open Cloud Server tab first.
+  await page.click('#card-101 .server-connect-button');
+  await expect(page.locator('#tab-bar .tab-item')).toHaveCount(1);
+  await expect(page.locator('#tab-bar .tab-item .tab-dot-connected')).toHaveCount(1);
+
+  // 2. Click + to return to Server List, enable local devices, and launch a LAN tab.
+  await page.click('#new-tab-btn');
+  await page.check('#show-local-devices');
+  const frame = page.frameLocator('#server-local-cards iframe');
+  await frame.locator('body#synced').waitFor({ state: 'attached' });
+  await frame.locator('#mock-lan-connect').click();
+
+  // 3. Both Cloud and Local tabs coexist in the exact same #tab-bar and switch freely!
+  const tabs = page.locator('#tab-bar .tab-item');
+  await expect(tabs).toHaveCount(2);
+  await expect(tabs.nth(0)).toContainText('Cloud Prod');
+  await expect(tabs.nth(1)).toContainText('LAN Box');
+  await expect(tabs.nth(1)).toHaveAttribute('data-local', 'true');
+  await expect(tabs.nth(1).locator('.tab-dot-connected')).toHaveCount(1);
+  expect(agentMessages).toEqual([]); // Lazy: no cloud AI connection before user opens & sends!
+
+  // Switch to Cloud tab and back to Local tab.
+  await tabs.nth(0).click();
+  await expect(tabs.nth(0)).toHaveClass(/active/);
+  await tabs.nth(1).click();
+  await expect(tabs.nth(1)).toHaveClass(/active/);
+
+  // 4. Open Cloud AI Agent on the Local tab -> shows local notice, hides cloud memory, executes tool locally!
+  await page.click('#agent-toggle-btn');
+  await expect(page.locator('#agent-local-notice')).toBeVisible();
+  await expect(page.locator('#agent-memory-btn')).toBeHidden();
+  await page.fill('#agent-input', 'check kernel');
+  await page.click('#agent-send-btn');
+  await expect(page.locator('#agent-messages')).toContainText('Kernel: Linux lan-box 6.8');
+  expect(agentMessages[0]).toMatchObject({ type: 'agent_start', message: 'check kernel' });
+  expect(agentMessages[0].terminalSnapshot).toContain('lan-box$ ready');
+  expect(agentMessages[1]).toMatchObject({ type: 'agent_tool_result', execId: 'exec-1', exitCode: 0 });
+  expect(await frame.locator('body').evaluate(() => (window as any).__execs[0]?.command)).toBe('uname -a');
+
+  // 5. Close Local tab -> closes /api/agent/local and local MessageChannel while Cloud tab stays active!
+  await tabs.nth(1).locator('.tab-close').click();
+  await expect(tabs).toHaveCount(1);
+  await expect(tabs.nth(0)).toContainText('Cloud Prod');
+  await expect.poll(() => agentWsClosed).toBe(true);
+  await expect.poll(() => frame.locator('body').evaluate(() => (window as any).__closed)).toBe(true);
 });
 
 test('anonymous deployments keep an opt-in setup without passing credentials or URL parameters', async ({ page }) => {

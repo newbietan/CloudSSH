@@ -68,6 +68,8 @@ export interface SSHHostInfo {
   serverId?: number;
   /** Cloudflare Zero Trust SSH CA 团队标识（用于断线重连或克隆时重新签发短期证书） */
   cfSshCaTeam?: string | null;
+  /** 是否为通过本地组件桥接的局域网 SSH 会话 */
+  isLocal?: boolean;
 }
 
 export type ReconnectWebSocketFactory = (legacyRsaRetry?: LegacyRsaRetry) => Promise<WebSocket>;
@@ -591,14 +593,34 @@ export class SSHTerminal {
   }
 
   getMcpSession(): { session: string; serverId: number } | null {
+    if (this.ws?.isLocal || this.lastHostInfo?.isLocal) return null;
     if (this.resumeOnlyMode || !this.sessionReady || !this.activeSessionId || !this.lastHostInfo?.serverId ||
       this.ws?.readyState !== WebSocket.OPEN) return null;
     return { session: this.activeSessionId, serverId: this.lastHostInfo.serverId };
   }
 
   getSFTPWebSocketUrl(): string | (() => SessionSocket) | null {
-    if (LOCAL_APP) return this.sessionReady ? this.ws?.openSftp ?? null : null;
+    if (LOCAL_APP || this.ws?.openSftp) return this.sessionReady ? this.ws?.openSftp ?? null : null;
     return this.sftpAttachUrl;
+  }
+
+  getLocalSocket(): SessionSocket | null {
+    return this.ws?.isLocal ? this.ws : null;
+  }
+
+  /** 读取终端缓冲区的最近若干行纯文本（用于本地设备按需向云端 Agent 提供终端上下文）。 */
+  getRecentOutput(maxLines = 200, maxChars = 4000): string {
+    const buffer = this.terminal.buffer.active;
+    const clampedLines = Math.max(1, Math.min(maxLines, 500));
+    const clampedChars = Math.max(256, Math.min(maxChars, 16000));
+    const lines: string[] = [];
+    for (let i = Math.max(0, buffer.length - clampedLines); i < buffer.length; i++) {
+      const line = buffer.getLine(i);
+      if (line) lines.push(line.translateToString(true));
+    }
+    while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    const joined = lines.join('\n');
+    return joined.length <= clampedChars ? joined : joined.slice(-clampedChars);
   }
 
   private notifySelectionChanged(): void {
@@ -1088,7 +1110,7 @@ export class SSHTerminal {
   }
 
   connectWithWebSocket(
-    ws: WebSocket,
+    ws: SessionSocket,
     hostInfo?: SSHHostInfo,
     options: WebSocketConnectOptions = {}
   ): void {
@@ -1113,7 +1135,7 @@ export class SSHTerminal {
 
     const handleOpen = () => {
       if (ws !== this.ws) return;
-      this.terminal.writeln(`\x1b[32m[+] ${t('terminal.wsAuthenticating')}\x1b[0m`);
+      this.terminal.writeln(`\x1b[32m[+] ${t(ws.isLocal ? 'local.title' : 'terminal.wsAuthenticating')}\x1b[0m`);
       this.sendResize();
       this.startHeartbeat();
     };

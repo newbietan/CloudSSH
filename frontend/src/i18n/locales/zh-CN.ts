@@ -816,6 +816,8 @@ export const zhCN = {
   'agent.codeFillFailed': '填入失败',
   'agent.codeTarget': '目标：{target}',
   'agent.memoryTitle': '工作备忘与记忆',
+  'agent.localNotice': '本地设备模式：命令在你的本机局域网 SSH 会话中执行；提问、按需读取的终端片段及获批输出将经云端发往你配置的 AI 服务商，不写入云端服务器记忆。',
+  'agent.localConnectionLost': '云端 AI 助手连接已断开，请重试。',
   'agent.memoryHeader': '服务器工作备忘与记忆',
   'agent.tabWorkLog': '工作历程',
   'agent.tabKnowledge': '知识与凭据',

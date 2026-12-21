@@ -817,6 +817,8 @@ export const zhTW = {
   'agent.codeFillFailed': '填入失敗',
   'agent.codeTarget': '目標：{target}',
   'agent.memoryTitle': '工作備忘與記憶',
+  'agent.localNotice': '本機裝置模式：指令在你的本機區域網路 SSH 工作階段中執行；提問、按需讀取的終端片段及核准輸出將經雲端發往你設定的 AI 服務商，不寫入雲端伺服器記憶。',
+  'agent.localConnectionLost': '雲端 AI 助手連線已中斷，請重試。',
   'agent.memoryHeader': '伺服器工作備忘與記憶',
   'agent.tabWorkLog': '工作歷程',
   'agent.tabKnowledge': '知識與憑據',

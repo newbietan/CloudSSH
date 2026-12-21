@@ -3,7 +3,7 @@ import type { AppConfig } from './app-bootstrap';
 import { onLocaleChange, t, translateDocument } from './i18n';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { loadKnownHost } from './known-hosts';
-import { LOCAL_APP } from './local-session';
+import { isUnifiedLocalSession, LOCAL_APP, startBridgedLocalSession } from './local-session';
 import { BrowserDeviceForm } from './local-device-form';
 import type { LocalTarget } from './local-vault';
 import { localAddress } from '../../src/local-protocol';
@@ -786,6 +786,32 @@ export class ConnectionForm {
     // The active connection owns the submitted credentials after the form is hidden.
     (document.getElementById('password') as HTMLInputElement).value = '';
     (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
+
+    if (isUnifiedLocalSession()) {
+      connectButton.disabled = true;
+      try {
+        const knownHost = await loadKnownHost(host, port, true);
+        const started = await startBridgedLocalSession(tabLabel, {
+          host,
+          port,
+          username,
+          password: selectedPassword,
+          authMethod,
+          privateKey: selectedPrivateKey,
+          certificate,
+          expectedFingerprint: knownHost?.fingerprint,
+          expectedHostKeyType: knownHost?.keyType,
+        }, { onFirstShellReady });
+        if (started) {
+          this.devices?.reset();
+          this.resetKeyPicker?.();
+        }
+      } finally {
+        connectButton.disabled = false;
+      }
+      return;
+    }
+
     const tab = this.options.openTerminal(tabLabel, { host, port, username });
 
     try {

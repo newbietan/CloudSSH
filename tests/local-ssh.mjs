@@ -95,7 +95,12 @@ try {
       const fingerprint = execFileSync('ssh-keygen', ['-lf', join(temp, 'host.pub')], { encoding: 'utf8' }).split(' ')[1];
       assert.ok((await page.locator('dialog[open]').innerText()).includes(fingerprint));
       await page.click('.app-dialog__button--cancel');
-      await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
+      if (embedded) {
+        await page.waitForSelector('dialog[open]', { state: 'detached' });
+        assert.equal(await root.locator('#tab-bar .tab-item').count(), 0);
+      } else {
+        await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
+      }
       assert.equal(approvals, 1);
       if (embedded) page = await openEmbedded(root, 1);
       else await page.reload();
@@ -104,8 +109,13 @@ try {
       await page.click('#auth-tab-key');
       await page.fill('#private-key', readFileSync(embedded ? encrypted : join(temp, 'client'), 'utf8'));
       await page.check('#remember-me');
-      await page.fill('#device-remember-name', 'Lab Node');
-      await page.fill('#device-remember-tags', 'lan, ssh');
+      if (embedded) {
+        await root.fill('#server-name', 'Lab Node');
+        await root.fill('#server-tags', 'lan, ssh');
+      } else {
+        await page.fill('#device-remember-name', 'Lab Node');
+        await page.fill('#device-remember-tags', 'lan, ssh');
+      }
       await page.click('#connect-btn');
       const enter = async value => {
         await page.fill('#app-dialog-input', value);
@@ -115,22 +125,23 @@ try {
       await page.waitForSelector('dialog[open] .app-dialog__button--confirm');
       assert.ok((await page.locator('dialog[open]').innerText()).includes(fingerprint));
       await page.click('dialog[open] .app-dialog__button--confirm');
-      await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
+      const term = embedded ? root : page;
+      await term.waitForSelector('.tab-dot-connected', { state: 'attached' });
       if (embedded) {
         // Cross the 10s foreground probe deadline and the first 2s retry.
         // A fresh authenticated shell can look identical; count actual dials.
         await delay(13_000);
         assert.equal(approvals, 2, 'the first heartbeat must not restart a healthy local shell');
-        assert.equal(await page.locator('.tab-dot-connected').count(), 1);
+        assert.equal(await root.locator('#tab-bar .tab-item[data-local="true"] .tab-dot-connected').count(), 1);
       }
-      await page.click('#sftp-toggle-btn');
-      await page.waitForSelector('[data-name="local-ssh-proof.txt"]');
-      await page.dblclick('[data-name="local-ssh-proof.txt"]');
-      await page.getByText('CloudSSH local SFTP interop', { exact: true }).first().waitFor();
-      await page.locator('.cm-content').click();
+      await term.click('#sftp-toggle-btn');
+      await term.waitForSelector('[data-name="local-ssh-proof.txt"]');
+      await term.dblclick('[data-name="local-ssh-proof.txt"]');
+      await term.getByText('CloudSSH local SFTP interop', { exact: true }).first().waitFor();
+      await term.locator('.cm-content').click();
       await root.keyboard.press('ControlOrMeta+a');
       await root.keyboard.insertText('CloudSSH local write OK');
-      await page.click('.remote-editor__button--save');
+      await term.click('.remote-editor__button--save');
       for (let retry = 0; retry < 50; retry++) {
         if (readFileSync(join(temp, 'local-ssh-proof.txt'), 'utf8').includes('write OK')) break;
         await delay(100);
@@ -141,8 +152,14 @@ try {
       {
         await page.waitForSelector('#local-saved .local-saved-use', { state: 'attached' });
         if (embedded) {
-          // Local terminal inside Add Server hides the outer modal header bar.
-          assert.equal(await root.locator('#server-modal .server-modal-header').isVisible(), false);
+          // Close the SFTP remote file editor modal before switching views via #new-tab-btn.
+          await root.keyboard.press('Escape');
+          await root.locator('dialog.remote-editor[open]').waitFor({ state: 'detached' });
+          // Clicking + returns to Server List while keeping the local tab alive in parent TabManager.
+          await root.click('#new-tab-btn');
+          await root.locator('#back-to-terminal-btn').waitFor({ state: 'visible' });
+          await root.click('#back-to-terminal-btn');
+          await root.click('#disconnect-btn');
           // Re-opening Add Server -> Local Devices keeps saved cards hidden; User Space switch owns them.
           page = await openEmbedded(root, 1);
           assert.equal(await page.locator('#local-saved').isVisible(), false);

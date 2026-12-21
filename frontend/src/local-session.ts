@@ -1,13 +1,35 @@
-import { LOCAL_ORIGIN, type LocalEvent, type LocalRequest } from '../../src/local-protocol';
+import {
+  LOCAL_ORIGIN,
+  type LocalBridgeToHost,
+  type LocalBridgeToParent,
+  type LocalEvent,
+  type LocalRequest,
+} from '../../src/local-protocol';
+import { rawHostKeyType } from '../../src/ssh/algorithms';
 import { signLocalDestination } from './device-identity';
 import { setLocale, t } from './i18n';
-import { confirmAction, notify } from './ui-feedback';
+import {
+  normalizeChangedHostKeyMessage,
+  normalizeVerifiedHostKeyMessage,
+  saveKnownHost,
+} from './known-hosts';
+import { deviceDetails, type DeviceDetails } from './local-vault';
+import type { SSHConnectionConfig } from './terminal';
+import { chooseConfirmAction, confirmAction, notify } from './ui-feedback';
 import { applyBuiltInTheme, isBuiltInTheme } from './theme';
 
 import { LOCAL_APP } from './local-platform';
 
 export { LOCAL_APP };
 export const LOCAL_CARDS = LOCAL_APP && location.pathname === '/devices';
+
+export interface LocalExecResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  truncated?: boolean;
+  error?: string;
+}
 
 export interface SessionSocket {
   readyState: number;
@@ -19,6 +41,36 @@ export interface SessionSocket {
   send(data: string | ArrayBuffer | ArrayBufferView): void;
   close(code?: number, reason?: string): void;
   openSftp?: () => SessionSocket;
+  isLocal?: boolean;
+  executeAgentCommand?: (execId: string, command: string, timeout: number) => Promise<LocalExecResult>;
+  abortAgentExec?: (execId: string) => void;
+}
+
+let parentOrigin: string | null = null;
+let unifiedTabsEnabled = false;
+let hideDetailsEnabled = false;
+let syncedParentDetails: DeviceDetails = {};
+let parentDetailsListener: ((details: DeviceDetails) => void) | null = null;
+let parentResetListener: (() => void) | null = null;
+
+export function isUnifiedLocalSession(): boolean {
+  return LOCAL_APP && window.parent !== window && unifiedTabsEnabled && Boolean(parentOrigin);
+}
+
+export function isParentDetailsHidden(): boolean {
+  return hideDetailsEnabled;
+}
+
+export function getParentDeviceDetails(): DeviceDetails {
+  return syncedParentDetails;
+}
+
+export function setParentDetailsHandler(listener: (details: DeviceDetails) => void): void {
+  parentDetailsListener = listener;
+}
+
+export function setParentResetHandler(listener: () => void): void {
+  parentResetListener = listener;
 }
 
 /** Measure intrinsic card height without feeding back the parent grid's stretch. */
@@ -59,12 +111,13 @@ function measureCardsHeight(span: number): number {
   return extra + padY + rows.reduce((sum, h) => sum + h, 0) + Math.max(0, rows.length - 1) * gap;
 }
 
-/** The parent is a display surface, not a source of connection requests.
- * Form values, profile information, input and terminal data stay in this document. */
+/** The parent is a display surface, never a source of credentials or dial targets.
+ * Only explicit user clicks inside this loopback document authorize and start SSH. */
 export function initLocalFrame(preview?: HTMLElement): void {
   if (!LOCAL_APP || window.parent === window || location.origin !== LOCAL_ORIGIN) return;
   const site = new URL(document.referrer).origin;
   if (!window.isSecureContext || window.parent !== window.top) throw new Error('Invalid local context');
+  parentOrigin = site;
   document.documentElement.classList.add('local-embedded');
   if (LOCAL_CARDS) document.documentElement.classList.add('local-cards');
   const surface = preview ?? document.querySelector<HTMLElement>('#auth-section main')!;
@@ -93,19 +146,43 @@ export function initLocalFrame(preview?: HTMLElement): void {
   new MutationObserver(report).observe(document.body, {
     subtree: true, attributes: true, attributeFilter: ['open'],
   });
+  const applyDetails = (raw: unknown) => {
+    if (!raw || typeof raw !== 'object') return;
+    const input = raw as { name?: unknown; tags?: unknown };
+    syncedParentDetails = deviceDetails(input.name, input.tags);
+    parentDetailsListener?.(syncedParentDetails);
+  };
   window.addEventListener('message', event => {
-    if (event.source !== window.parent || event.origin !== site ||
-        event.data?.type !== 'cloudssh-local-display') return;
-    if (LOCAL_CARDS && [1, 2, 3].includes(event.data.columns)) {
-      columns = event.data.columns;
+    if (event.source !== window.parent || event.origin !== site) return;
+    const msg = event.data;
+    if (msg?.type === 'cloudssh-local-details') {
+      if (!LOCAL_CARDS && hideDetailsEnabled) applyDetails(msg);
+      return;
+    }
+    if (msg?.type === 'cloudssh-local-reset') {
+      if (!LOCAL_CARDS) {
+        syncedParentDetails = {};
+        parentResetListener?.();
+      }
+      return;
+    }
+    if (msg?.type !== 'cloudssh-local-display') return;
+    if (typeof msg.unifiedTabs === 'boolean') unifiedTabsEnabled = msg.unifiedTabs;
+    if (LOCAL_CARDS && [1, 2, 3].includes(msg.columns)) {
+      columns = msg.columns;
       document.documentElement.classList.toggle('local-cards-compact', columns === 1);
     }
-    if (!LOCAL_CARDS && typeof event.data.hideSaved === 'boolean') {
-      document.documentElement.classList.toggle('local-hide-saved', event.data.hideSaved);
+    if (!LOCAL_CARDS && typeof msg.hideSaved === 'boolean') {
+      document.documentElement.classList.toggle('local-hide-saved', msg.hideSaved);
     }
-    const theme = event.data.theme;
+    if (!LOCAL_CARDS && typeof msg.hideDetails === 'boolean') {
+      hideDetailsEnabled = msg.hideDetails;
+      document.documentElement.classList.toggle('local-hide-details', hideDetailsEnabled);
+      if (hideDetailsEnabled && msg.details) applyDetails(msg.details);
+    }
+    const theme = msg.theme;
     if (typeof theme === 'string' && isBuiltInTheme(theme)) applyBuiltInTheme(theme);
-    const locale = event.data.locale;
+    const locale = msg.locale;
     if (locale === 'zh-CN' || locale === 'zh-TW' || locale === 'en-US') {
       setLocale(locale, { persist: false });
     }
@@ -117,6 +194,309 @@ export function initLocalFrame(preview?: HTMLElement): void {
   });
 }
 
+function failMessageKey(reason: string): 'local.target' | 'local.banner' | 'local.dial' {
+  return reason === 'target' ? 'local.target' : reason === 'banner' ? 'local.banner' : 'local.dial';
+}
+
+/** Start a user-authorized local SSH Worker and transfer its session MessagePort after KEX to the parent tab bar.
+ * Credentials, vault commits, /authorize signing, TOFU and known-host pins never leave this origin. */
+export function startBridgedLocalSession(
+  label: string,
+  initialConfig: SSHConnectionConfig,
+  options: { onFirstShellReady?: () => void } = {}
+): Promise<boolean> {
+  if (!isUnifiedLocalSession() || !parentOrigin) return Promise.resolve(false);
+  const site = parentOrigin;
+  let currentConfig: SSHConnectionConfig | null = { ...initialConfig };
+  let verifyLegacyRsa = false;
+  let shellCommitted = false;
+
+  return new Promise<boolean>(resolve => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (!ok) currentConfig = null;
+      resolve(ok);
+    };
+
+    const attempt = () => {
+      if (!currentConfig) { finish(false); return; }
+      const attemptConfig = currentConfig;
+      const expectedFp = attemptConfig.expectedFingerprint ?? null;
+      const worker = new Worker('/assets/engine.js');
+      const sessionId = crypto.randomUUID();
+      let sentConfig = false;
+      let handedOff = false;
+      let portReady = false;
+      let cancelledByUser = false;
+      let retrying = false;
+      let closed = false;
+      let localPort: MessagePort | null = null;
+      const buffered: LocalBridgeToParent[] = [];
+
+      const sendToParent = (msg: LocalBridgeToParent) => {
+        if (!localPort) return;
+        if (!portReady) {
+          buffered.push(msg);
+          return;
+        }
+        localPort.postMessage(msg);
+      };
+
+      const teardown = (notifyParentClosed: boolean) => {
+        if (closed) return;
+        closed = true;
+        worker.terminate();
+        if (localPort) {
+          localPort.onmessage = null;
+          localPort.close();
+          localPort = null;
+        }
+        if (notifyParentClosed && handedOff) {
+          window.parent.postMessage({ type: 'cloudssh-local-session-closed', sessionId }, site);
+        }
+      };
+
+      const handoff = () => {
+        if (handedOff || closed) return;
+        handedOff = true;
+        currentConfig = null;
+        const channel = new MessageChannel();
+        localPort = channel.port1;
+        localPort.onmessage = ({ data }: MessageEvent<LocalBridgeToHost>) => {
+          if (closed || !data || typeof data !== 'object') return;
+          if (data.kind === 'ready') {
+            portReady = true;
+            while (buffered.length && localPort) localPort.postMessage(buffered.shift()!);
+            return;
+          }
+          if (data.kind === 'close' && data.channel === 0) {
+            teardown(true);
+            return;
+          }
+          if (data.kind === 'send') {
+            worker.postMessage({ kind: 'send', channel: data.channel, data: data.data });
+          } else if (data.kind === 'attach' || data.kind === 'close') {
+            worker.postMessage({ kind: data.kind, channel: data.channel });
+          } else if (data.kind === 'agent_exec') {
+            worker.postMessage({
+              kind: 'agent_exec', execId: data.execId, command: data.command, timeout: data.timeout,
+            });
+          } else if (data.kind === 'agent_exec_abort') {
+            worker.postMessage({ kind: 'agent_exec_abort', execId: data.execId });
+          }
+        };
+        localPort.start();
+        window.parent.postMessage({
+          type: 'cloudssh-local-session',
+          sessionId,
+          label,
+          host: attemptConfig.host,
+          port: attemptConfig.port,
+          username: attemptConfig.username,
+        }, site, [channel.port2]);
+        finish(true);
+      };
+
+      worker.onerror = () => {
+        if (closed) return;
+        if (!handedOff) {
+          notify(t('local.dial'), { variant: 'danger' });
+          teardown(false);
+          finish(false);
+        } else {
+          sendToParent({ kind: 'failed', reason: 'dial' });
+          teardown(false);
+        }
+      };
+
+      worker.onmessage = ({ data }: MessageEvent<LocalEvent>) => {
+        if (closed) return;
+        if (data.kind === 'open') {
+          if (data.channel === 0 && !sentConfig) {
+            sentConfig = true;
+            worker.postMessage({
+              kind: 'send',
+              channel: 0,
+              data: JSON.stringify({
+                host: attemptConfig.host,
+                port: attemptConfig.port,
+                username: attemptConfig.username,
+                password: attemptConfig.password,
+                authMethod: attemptConfig.authMethod,
+                privateKey: attemptConfig.privateKey,
+                certificate: attemptConfig.certificate,
+                expectedFingerprint: attemptConfig.expectedFingerprint,
+                expectedHostKeyType: attemptConfig.expectedHostKeyType,
+                verifyLegacyRsa: verifyLegacyRsa || undefined,
+                cols: 80,
+                rows: 24,
+              }),
+            });
+          } else if (data.channel > 0 && handedOff) {
+            sendToParent({ kind: 'open', channel: data.channel });
+          }
+          return;
+        }
+        if (data.kind === 'sign') {
+          void signLocalDestination(data.nonce, attemptConfig.host, attemptConfig.port).then(proof => {
+            if (!closed) worker.postMessage({ kind: 'proof', proof });
+          }).catch(() => {
+            if (closed) return;
+            notify(t('local.dial'), { variant: 'danger' });
+            teardown(false);
+            finish(false);
+          });
+          return;
+        }
+        if (data.kind === 'verify') {
+          void confirmAction({
+            title: t('local.verify'),
+            variant: 'warning',
+            message: t('local.fingerprint', {
+              host: attemptConfig.host, port: attemptConfig.port,
+              key: data.keyType, fingerprint: data.fingerprint,
+            }),
+            confirmText: t('local.trust'),
+          }).then(approved => {
+            if (closed) return;
+            if (!approved) cancelledByUser = true;
+            worker.postMessage({ kind: 'trust', approved });
+          });
+          return;
+        }
+        if (data.kind === 'failed') {
+          if (!handedOff) {
+            if (!cancelledByUser) notify(t(failMessageKey(data.reason)), { variant: 'danger' });
+            teardown(false);
+            finish(false);
+          } else {
+            sendToParent({ kind: 'failed', reason: data.reason });
+            teardown(false);
+          }
+          return;
+        }
+        if (data.kind === 'close') {
+          if (data.channel === 0) {
+            if (!handedOff) {
+              teardown(false);
+              if (!retrying) finish(false);
+            } else {
+              sendToParent({ kind: 'close', channel: 0, code: data.code });
+              worker.terminate();
+            }
+          } else if (handedOff) {
+            sendToParent({ kind: 'close', channel: data.channel, code: data.code });
+          }
+          return;
+        }
+        if (data.kind === 'agent_exec_result') {
+          if (handedOff) sendToParent(data);
+          return;
+        }
+        if (data.kind === 'data') {
+          if (data.channel === 0 && typeof data.data === 'string') {
+            let msg: Record<string, unknown> | null = null;
+            try { msg = JSON.parse(data.data) as Record<string, unknown>; } catch { /* terminal text */ }
+            if (msg && typeof msg === 'object') {
+              if (msg.type === 'host_key_verified' || msg.type === 'host_key_type_learned') {
+                const hostKey = normalizeVerifiedHostKeyMessage(msg);
+                if (hostKey && hostKey.firstSeen === (msg.type === 'host_key_verified') &&
+                    hostKey.host === attemptConfig.host && hostKey.port === attemptConfig.port) {
+                  const previous = hostKey.firstSeen ? null : hostKey.fingerprint;
+                  if (expectedFp === previous) {
+                    void saveKnownHost(hostKey, previous, false).catch(() => {
+                      notify(t('terminal.hostKeySaveFailed'), {
+                        title: t('terminal.hostKeySaveTitle'), variant: 'danger',
+                      });
+                    });
+                  }
+                }
+                return;
+              }
+              if (msg.type === 'host_key_changed' && !handedOff) {
+                const hostKey = normalizeChangedHostKeyMessage(msg);
+                if (!hostKey) { teardown(false); finish(false); return; }
+                const canRetry = hostKey.canRetryWithRsa &&
+                  attemptConfig.host === hostKey.host && attemptConfig.port === hostKey.port &&
+                  attemptConfig.expectedFingerprint === hostKey.expectedFingerprint &&
+                  !attemptConfig.expectedHostKeyType;
+                const knownType = hostKey.expectedKeyType;
+                const keyTypeDiffers = Boolean(knownType && rawHostKeyType(knownType) !== rawHostKeyType(hostKey.keyType));
+                const baseMsg = t('terminal.hostKeyChangeMessage', {
+                  host: hostKey.displayHost, port: hostKey.port,
+                  known: hostKey.expectedFingerprint, actual: hostKey.fingerprint, keyType: hostKey.keyType,
+                });
+                retrying = true;
+                teardown(false);
+                void chooseConfirmAction({
+                  title: t('terminal.hostKeyChangeTitle'),
+                  message: keyTypeDiffers
+                    ? `${baseMsg}\n\n${t('terminal.hostKeyTypeDiffers', { keyType: knownType! })}`
+                    : baseMsg,
+                  confirmText: t('terminal.hostKeyTrustAndReconnect'),
+                  cancelText: t('terminal.hostKeyCancel'),
+                  alternativeText: canRetry ? t('terminal.hostKeyRetryWithRsa') : undefined,
+                  variant: 'danger',
+                }).then(async choice => {
+                  if (!choice) { finish(false); return; }
+                  if (choice === 'alternative') {
+                    verifyLegacyRsa = true;
+                    attempt();
+                    return;
+                  }
+                  try {
+                    await saveKnownHost(hostKey, hostKey.expectedFingerprint, false);
+                  } catch {
+                    notify(t('terminal.hostKeyTrustFailed'), {
+                      title: t('terminal.hostKeyChangeTitle'), variant: 'danger',
+                    });
+                    finish(false);
+                    return;
+                  }
+                  currentConfig = {
+                    ...attemptConfig,
+                    expectedFingerprint: hostKey.fingerprint,
+                    expectedHostKeyType: hostKey.keyType,
+                  };
+                  verifyLegacyRsa = false;
+                  attempt();
+                });
+                return;
+              }
+              if (msg.type === 'status') {
+                if (msg.event === 'shell_ready' && !shellCommitted) {
+                  shellCommitted = true;
+                  options.onFirstShellReady?.();
+                }
+                if (!handedOff && (
+                  msg.event === 'host_key_accepted' || msg.event === 'auth_service_accepted' ||
+                  msg.event === 'auth_success' || msg.event === 'shell_ready'
+                )) {
+                  handoff();
+                }
+              } else if (msg.type === 'auth_challenge' && !handedOff) {
+                handoff();
+              } else if (msg.type === 'error' && !handedOff) {
+                if (!cancelledByUser) {
+                  notify(typeof msg.message === 'string' ? msg.message : t('local.dial'), { variant: 'danger' });
+                }
+                teardown(false);
+                finish(false);
+                return;
+              }
+            }
+          }
+          if (handedOff) sendToParent({ kind: 'data', channel: data.channel, data: data.data });
+        }
+      };
+    };
+
+    attempt();
+  });
+}
+
 class Channel implements SessionSocket {
   readyState: number = WebSocket.CONNECTING;
   binaryType: BinaryType = 'arraybuffer';
@@ -125,6 +505,7 @@ class Channel implements SessionSocket {
   onerror: SessionSocket['onerror'] = null;
   onclose: SessionSocket['onclose'] = null;
   openSftp?: () => SessionSocket;
+  isLocal = true;
 
   constructor(private id: number, private sendToEngine: (message: LocalRequest) => void,
     private release: (id: number) => void) {}
@@ -169,9 +550,7 @@ export function localSocket(host: string, port: number): SessionSocket {
   };
   const fail = (reason: string) => {
     if (!channels.has(0)) return;
-    const key = reason === 'target' ? 'local.target' :
-      reason === 'banner' ? 'local.banner' : 'local.dial';
-    notify(t(key), { variant: 'danger' });
+    notify(t(failMessageKey(reason)), { variant: 'danger' });
     if (terminal.readyState === WebSocket.CONNECTING) terminal.onerror?.(new Event('error'));
     terminal.close();
   };
@@ -191,6 +570,7 @@ export function localSocket(host: string, port: number): SessionSocket {
       }).then(approved => { if (channels.has(0)) sendToEngine({ kind: 'trust', approved }); });
       return;
     }
+    if (data.kind === 'agent_exec_result') return;
     const socket = channels.get(data.channel);
     if (!socket) return;
     if (data.kind === 'open') {

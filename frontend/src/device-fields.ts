@@ -20,13 +20,8 @@ export function deviceFields(prefix: string) {
   function field(kind: 'name' | 'tags', max: number) {
     const label = document.createElement('label');
     label.className = 'block text-xs text-muted min-w-0';
-    const caption = document.createElement('span');
-    caption.className = 'block mb-2';
     const title = localizedElement('span', kind === 'name' ? 'server.name' : 'server.tags');
-    title.className = 'font-bold tracking-[0.1em]';
-    const optional = localizedElement('span', 'common.optional');
-    optional.className = 'text-[10px] opacity-70';
-    caption.append(title, ' · ', optional);
+    title.className = 'block mb-2 font-bold tracking-[0.1em]';
     const input = document.createElement('input');
     input.type = 'text';
     input.autocomplete = 'off';
@@ -36,7 +31,19 @@ export function deviceFields(prefix: string) {
     const placeholder = kind === 'name' ? 'server.namePlaceholder' : 'server.tagsPlaceholder';
     input.dataset.i18nPlaceholder = placeholder;
     input.placeholder = t(placeholder);
-    label.append(caption, input);
+    if (kind === 'name') {
+      const row = document.createElement('div');
+      row.className = 'flex items-center';
+      const icon = document.createElement('span');
+      icon.className = 'material-symbols-outlined text-muted mr-2';
+      icon.style.fontSize = '16px';
+      icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = 'label';
+      row.append(icon, input);
+      label.append(title, row);
+    } else {
+      label.append(title, input);
+    }
     fields.append(label);
     return input;
   }
