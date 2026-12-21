@@ -8,7 +8,7 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-test('匿名 none 连接不发送残留凭据，重连及历史恢复保持认证方式', async ({ page }) => {
+test('匿名 none 连接不发送残留凭据，重连及已记住的设备保持认证方式', async ({ page }) => {
   const configs: Array<Record<string, unknown>> = [];
   const sockets: WebSocketRoute[] = [];
   await page.routeWebSocket('**/api/ssh*', (socket) => {
@@ -44,6 +44,7 @@ test('匿名 none 连接不发送残留凭据，重连及历史恢复保持认�
   );
   await expect(page.locator('#password')).toBeHidden();
   await expect(page.locator('#private-key')).toBeHidden();
+  await page.check('#remember-me');
   await page.locator('#connect-btn').click();
   await expect.poll(() => configs.length).toBe(1);
   expect(configs[0]).toMatchObject({ host: 'ssh.example.com', username: 'token-user', authMethod: 'none' });
@@ -55,11 +56,13 @@ test('匿名 none 连接不发送残留凭据，重连及历史恢复保持认�
   expect(configs[1]).toEqual(configs[0]);
 
   await page.reload();
+  await expect(page.locator('#username')).toHaveValue('');
+  await page.click('.local-saved-use');
   await expect(page.locator('#auth-tab-none')).toHaveClass(/auth-tab-active/);
   await expect(page.locator('#username')).toHaveValue('token-user');
   await expect(page.locator('#auth-none-section')).toBeVisible();
-  await expect(page.locator('#recent-connections-list')).toContainText('NONE');
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('cloudssh_recent_connections')!)[0].authMethod)).toBe('none');
+  await expect(page.locator('#recent-connections-list')).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'))).toBeNull();
 });
 
 test('none 被拒绝后不弹交互认证，也不自动重连', async ({ page }) => {

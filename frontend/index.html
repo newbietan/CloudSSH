@@ -405,9 +405,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 </button>
               </div>
             </div>
-            <!-- 服务器搜索（仅在存在服务器时显示） -->
+            <!-- Filters also expose browser devices when the cloud account is empty. -->
             <div id="server-search-wrapper" class="hidden mb-4">
-              <div class="flex flex-col sm:flex-row gap-3">
+              <div class="server-filters flex flex-col sm:flex-row gap-3">
                 <div class="relative flex-1 max-w-md">
                   <label
                     for="server-search"
@@ -479,6 +479,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                     <option value="name" data-i18n="server.sortName">名称 (A-Z)</option>
                   </select>
                 </div>
+                <label class="device-switch text-xs text-muted" id="server-device-filter">
+                  <input id="show-local-devices" type="checkbox" role="switch" autocomplete="off" />
+                  <span data-i18n="local.showDevices"></span>
+                </label>
               </div>
             </div>
             <div id="server-list-notice" class="hidden mb-3 text-sm text-muted">
@@ -504,13 +508,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
                 ></button>
               </div>
             </div>
-            <section id="browser-devices" hidden></section>
             <!-- 服务器卡片网格 -->
-            <div
-              id="server-grid"
-              class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"
-            >
-              <!-- 由 JS 动态渲染 -->
+            <div id="server-card-layout" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
+              <div id="server-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3"></div>
+              <div id="server-local-cards" hidden></div>
             </div>
             <nav
               id="server-pagination"

@@ -1149,6 +1149,41 @@ describe('安全 — cf_verified 签名伪造', () => {
     expect(res.status).toBe(403);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('已登录同源用户通过 /api/ssh 连接浏览器保存设备可跳过 Turnstile，跨源仍返回 403', async () => {
+    const worker = await loadWorker();
+    const userDbStub = makeDOStub(() =>
+      Response.json({ id: 1, github_id: 42, username: 'alice', avatar_url: null })
+    );
+    const sshSessionStub = makeDOStub(() => new Response('ok', { status: 200 }));
+    const env = makeEnv({
+      ...githubBindings,
+      TURNSTILE_SECRET: 'supersecret',
+      userDbStub,
+      sshSessionStub,
+    });
+    const session = githubSession(42);
+
+    const sameOriginRes = await worker.fetch(
+      makeRequest('/api/ssh', {
+        headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
+        cookies: { session },
+      }),
+      env
+    );
+    expect(sameOriginRes.status).toBe(200);
+    expect(sshSessionStub.fetch).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const crossOriginRes = await worker.fetch(
+      makeRequest('/api/ssh', {
+        headers: { Upgrade: 'websocket', Origin: 'https://evil.attacker.com' },
+        cookies: { session },
+      }),
+      env
+    );
+    expect(crossOriginRes.status).toBe(403);
+  });
 });
 
 // =====================================================================

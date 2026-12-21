@@ -5,18 +5,91 @@
 #server-local-device[hidden],
 .local-device [hidden] { display: none; }
 
-#browser-devices {
-  padding: 12px 16px;
-  margin-bottom: 18px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: var(--card-radius, 10px);
+/* Browser records share the server card surface, never cloud management IDs. */
+.server-filters { flex-wrap: wrap; align-items: stretch; }
+.server-filters > .relative { min-width: min(100%, 12rem); }
+.device-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  min-height: 36px;
+  white-space: nowrap;
 }
-#browser-devices[hidden] { display: none; }
-#browser-local summary { list-style: disclosure-closed inside; }
-#browser-local[open] summary { list-style-type: disclosure-open; }
-#browser-local .local-device-status { font-size: 12px; margin: 4px 0; }
-#browser-local .local-device-frame { margin-top: 4px; }
+.device-switch input[type=checkbox] {
+  appearance: none;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 20px;
+  cursor: pointer;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+}
+.device-switch input::after {
+  content: '';
+  display: block;
+  border-radius: 50%;
+  height: 14px;
+  width: 14px;
+  background: var(--text-muted, currentColor);
+}
+.device-switch input[type=checkbox]:checked { background: var(--accent); border-color: var(--accent); }
+.device-switch input:checked::after { transform: translateX(14px); background: var(--bg); }
+.device-switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (prefers-reduced-motion: no-preference) {
+  .device-switch input::after { transition: transform var(--motion-fast) ease-out; }
+}
+.device-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: var(--panel-gap);
+  margin-top: 20px;
+}
+.device-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.device-fields[hidden], .device-grid[hidden], #server-local-cards[hidden] { display: none; }
+@media (min-width: 640px) {
+  .device-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.device-badge { color: var(--accent-secondary); border-color: currentColor; }
+.device-card .local-saved-edit,
+.device-card .local-saved-remove { display: grid; place-items: center; }
+.device-card .local-saved-use:hover { text-decoration: underline; }
+html.local-cards:not(:has(.terminal-active)) :is(#connection-form, .app-background) {
+  display: none;
+}
+html.local-cards:has(dialog[open]):not(:has(.terminal-active)) #local-saved {
+  visibility: hidden;
+}
+html.local-cards:not(:has(.terminal-active)),
+html.local-cards:not(:has(.terminal-active)) :is(body, #app) { background: transparent; overflow: auto; }
+html.local-embedded.local-cards #auth-section main > .cyber-box {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+html.local-cards #local-saved {
+  grid-template-columns: repeat(var(--device-columns, 1), minmax(0, 1fr));
+  margin: 0;
+  padding: 2px 1px 4px;
+}
+html.local-cards #local-saved > span { grid-column: 1 / -1; padding: 6px 0; }
+#server-card-layout { gap: var(--panel-gap); --device-columns: 1; }
+@media (min-width: 768px) { #server-card-layout { --device-columns: 2; } }
+@media (min-width: 1024px) { #server-card-layout { --device-columns: 3; } }
+#server-card-layout > #server-grid { grid-column: 1 / -1; }
+#server-card-layout:has(#server-local-cards:not([hidden])) > #server-grid { display: contents; }
+#server-local-cards {
+  min-width: 0;
+  grid-column: span min(var(--card-span, 1), var(--device-columns));
+}
+#server-local-cards .local-device-status { font-size: 12px; margin: 4px 0; }
 html:has(#local-saved-list), body:has(#local-saved-list) {
   overflow: auto;
   height: auto;
@@ -123,6 +196,20 @@ html:has(#local-saved-list), body:has(#local-saved-list) {
 }
 
 /* The SSH session remains inside its original isolated document. */
+#server-local-cards.local-device-session,
+#server-local-cards.local-device-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 105;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: var(--visual-viewport-height, 100dvh);
+  max-height: 100dvh;
+  padding: 0;
+}
+#server-local-cards.local-device-session { background: var(--bg); }
+#server-local-cards.local-device-dialog { background: transparent; }
 #server-modal.local-device-session,
 dialog.app-modal.local-device-session {
   width: 100%;
@@ -143,12 +230,15 @@ dialog.app-modal.local-device-session .app-modal__panel {
 }
 .local-device-session #server-kind-switch,
 .local-device-session #server-transport-selector,
-.local-device-session .local-device-status { display: none; }
+.local-device-session .local-device-status,
+.local-device-dialog .local-device-status { display: none; }
 #server-modal.local-device-session .server-modal-header { margin: 0; padding: 4px 12px; }
 #server-modal.local-device-session .server-modal-fields,
 .local-device-session #server-local-device,
 .local-device-session .local-device,
-.local-device-session .local-device > div:not(.local-device-status) {
+.local-device-session .local-device > div:not(.local-device-status),
+.local-device-dialog .local-device,
+.local-device-dialog .local-device > div:not(.local-device-status) {
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -158,7 +248,8 @@ dialog.app-modal.local-device-session .app-modal__panel {
   scrollbar-gutter: auto;
   min-height: 0;
 }
-.local-device-session .local-device-frame { flex: 1; min-height: 0; border-radius: 0; }
+.local-device-session .local-device-frame,
+.local-device-dialog .local-device-frame { flex: 1; min-height: 0; border-radius: 0; }
 
 /* Compact form in the local document. Keep it usable independently at /. */
 html.local-embedded:not(.local-display-ready) *,
@@ -181,10 +272,8 @@ html.local-embedded #auth-section .cyber-box { margin: 0; padding: 14px; box-sha
 html.local-embedded #connection-form > :not([hidden]) ~ :not([hidden]) { margin-top: 14px; }
 html.local-embedded #auth-section .ssh-endpoint-fields { grid-template-columns: minmax(0, 1fr) 94px; }
 html.local-embedded #app-loading { padding: 8px; }
+#connection-form > [hidden]:has(#remember-me) { display: none; }
 #remember-me:not(:checked) + label #local-remember-hint { display: none; }
-#local-saved { max-height: 11rem; overflow-y: auto; }
-#local-saved h3 { color: var(--accent-secondary); font-weight: 700; }
-#connection-form #local-saved[hidden],
 #connection-form #auth-password-section[hidden],
 #connection-form #auth-key-section[hidden] { display: none; }
 @media (min-width: 780px) {
@@ -202,9 +291,11 @@ html.local-embedded #app-loading { padding: 8px; }
     padding-inline-start: 24px;
     border-inline-start: 1px solid var(--border);
   }
-  html.local-embedded #connection-form > :has(> #connect-btn),
-  html.local-embedded #local-saved,
-  html.local-embedded #recent-connections-section { grid-column: span 2; }
+  html.local-embedded #connection-form > :has(> #remember-me),
+  html.local-embedded #connection-form > .local-use-new,
+  html.local-embedded #connection-form > .device-fields,
+  html.local-embedded #connection-form > :has(> #connect-btn) { grid-column: span 2; }
+  html.local-embedded #connection-form > .local-use-new { justify-self: start; }
   html.local-embedded #connection-form > :has(> #connect-btn) { padding-top: 4px; }
 }
 @media (min-width: 900px) {

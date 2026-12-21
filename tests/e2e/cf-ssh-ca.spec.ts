@@ -218,13 +218,12 @@ test('CA 正常签发只开一个连接且临时私钥不写入历史', async ({
     });
   });
   await openCaForm(page);
-  await page.locator('#remember-me').check();
+  await expect(page.locator('#remember-me')).toBeHidden();
   await page.locator('#connect-btn').click();
   await expect.poll(() => configs.length).toBe(1);
   expect(signRequests).toBe(1);
   expect(configs[0]).toMatchObject({ authMethod: 'publickey', certificate: 'short-lived-certificate' });
   const history = await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'));
-  expect(history).not.toContain('PRIVATE KEY');
-  expect(history).not.toContain('encryptedCred');
-  expect(history).not.toContain('short-lived-certificate');
+  expect(history).toBeNull();
+  await expect(page.locator('#local-saved')).toBeHidden();
 });

@@ -94,6 +94,11 @@ export async function checkSavedPassword(page, url) {
   const local = JSON.stringify(saved) + await page.evaluate(() => JSON.stringify(localStorage));
   assert.equal(local.includes(login), false);
   await page.reload();
+  await page.click('.local-saved-edit');
+  await page.fill('#device-edit-name', 'Password Box');
+  await page.fill('#device-edit-tags', 'lan, pwd');
+  await page.click('#device-edit-dialog button[type="submit"]');
+  await page.locator('.server-card-title').getByText('Password Box', { exact: true }).waitFor();
   await page.click('.local-saved-use');
   assert.equal(await page.inputValue('#password'), '');
   await page.fill('#port', '2222');
@@ -102,6 +107,7 @@ export async function checkSavedPassword(page, url) {
   await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
   await page.reload();
   await page.click('.local-saved-remove');
+  assert.ok((await page.locator('dialog[open]').innerText()).includes('Password Box'));
   await page.click('dialog[open] .app-dialog__button--confirm');
   await page.waitForSelector('.local-saved-use', { state: 'detached' });
   assert.deepEqual(await records(), { rows: [], keys: [] });

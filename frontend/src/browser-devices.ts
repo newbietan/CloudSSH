@@ -1,83 +1,114 @@
-import { localizedElement, onLocaleChange } from './i18n';
+import { migrateAnonymousDevices } from './anonymous-devices';
+import { createDeviceCard, deviceName, deviceTitle } from './device-card';
+import { editDevice } from './device-fields';
+import { t } from './i18n';
+import { removeDevice } from './local-device-form';
 import { supportsLocalDevice } from './local-platform';
 import { mountLocalDevice } from './local-setup';
+import { onDevicesChange, type SavedDevice, savedDevices } from './local-vault';
+import { notify } from './ui-feedback';
 
-// The anonymous form persists encryptedCred only when Remember is checked.
-// Project display fields only: no decryption, account IDs or server-model objects.
-export function rememberedAnonymous(raw: string | null): string[] {
-  try {
-    const rows = JSON.parse(raw ?? '[]');
-    if (!Array.isArray(rows)) return [];
-    const entries: string[] = [];
-    for (const row of rows.slice(0, 5)) {
-      if (typeof row?.encryptedCred !== 'string' || !row.encryptedCred ||
-          !['password', 'publickey', 'none'].includes(row.authMethod) ||
-          typeof row.username !== 'string' || !row.username || typeof row.host !== 'string' ||
-          !row.host || !Number.isInteger(row.port) || row.port < 1 || row.port > 65535) continue;
-      const host = row.host.includes(':') ? `[${row.host}]` : row.host;
-      entries.push(`${row.username}@${host}:${row.port}`);
-    }
-    return entries;
-  } catch { return []; }
-}
+/** Only site-origin anonymous records may participate in cloud-page sorting.
+ * LAN cards render in a separate origin, never as parent-owned server data. */
+export class BrowserDevices {
+  private toggle = document.querySelector<HTMLInputElement>('#show-local-devices')!;
+  private host = document.getElementById('server-local-cards')!;
+  private rows: SavedDevice[] = [];
+  private revision = 0;
+  private unmount?: () => void;
 
-/** A separate, read-only section. Keep browser entries out of ServerConfig[],
- * the cloud search/index, permissions, connection actions or management routes. */
-export function mountBrowserDevices(signal: AbortSignal): void {
-  const section = document.getElementById('browser-devices');
-  if (!section) return;
-  const header = localizedElement('h2', 'local.browser');
-  header.className = 'text-sm font-bold';
-  const hint = localizedElement('span', 'local.readOnly');
-  hint.className = 'text-muted text-xs';
-  const group = document.createElement('div');
-  group.className = 'flex flex-wrap items-center gap-2';
-  group.append(header, hint);
-  const anonymous = document.createElement('ul');
-  anonymous.id = 'browser-anonymous';
-  section.replaceChildren(group, anonymous);
-  const desktop = supportsLocalDevice();
-  const render = () => {
-    let rows: string[] = [];
-    try { rows = rememberedAnonymous(localStorage.getItem('cloudssh_recent_connections')); }
-    catch { /* Browser storage may be disabled. */ }
-    section.hidden = !desktop && !rows.length;
-    anonymous.replaceChildren(...rows.map(value => {
-      const line = document.createElement('li');
-      line.className = 'flex items-center gap-3 text-xs mt-2';
-      const label = document.createElement('span');
-      label.className = 'truncate';
-      label.textContent = label.title = value;
-      const tag = localizedElement('span', 'local.anonymous');
-      tag.className = 'text-muted shrink-0';
-      line.append(label, tag);
-      return line;
-    }));
-  };
-  render();
-  window.addEventListener('storage', event => {
-    if (!event.key || event.key === 'cloudssh_recent_connections') render();
-  }, { signal });
-  let close: (() => void) | undefined;
-  if (desktop) {
-    const details = document.createElement('details');
-    details.id = 'browser-local';
-    const toggle = localizedElement('summary', 'local.saved');
-    toggle.className = 'text-primary text-xs mt-2 cursor-pointer py-1';
-    const content = document.createElement('div');
-    details.append(toggle, content);
-    section.append(details);
-    details.addEventListener('toggle', () => {
-      close?.();
-      close = details.open ? mountLocalDevice(content, details, true) : undefined;
+  constructor(private signal: AbortSignal, private render: () => void,
+    private connect: (row: SavedDevice) => Promise<void>) {
+    this.toggle.checked = false;
+    this.toggle.addEventListener('change', () => {
+      this.stop();
+      if (this.enabled) {
+        void this.refresh();
+        if (supportsLocalDevice()) {
+          const content = document.createElement('div');
+          this.host.replaceChildren(content);
+          this.host.hidden = false;
+          this.unmount = mountLocalDevice(content, this.host, true);
+        }
+      }
+      this.render();
     }, { signal });
-    // A language change must not re-probe the service on its own.
-    const unbind = onLocaleChange(() => { details.open = false; });
-    signal.addEventListener('abort', unbind, { once: true });
+    onDevicesChange(() => { if (this.enabled) void this.refresh(); }, signal);
+    signal.addEventListener('abort', () => this.stop(), { once: true });
   }
-  signal.addEventListener('abort', () => {
-    close?.();
-    section.replaceChildren();
-    section.hidden = true;
-  }, { once: true });
+
+  get enabled(): boolean { return !this.signal.aborted && this.toggle.checked; }
+
+  get hasAny(): boolean { return this.enabled && this.rows.length > 0; }
+
+  get hasLocalHost(): boolean { return Boolean(this.unmount); }
+
+  tags(): string[] {
+    return this.enabled ? this.rows.flatMap(row => row.tags ?? []) : [];
+  }
+
+  private stop(): void {
+    this.revision++;
+    this.unmount?.();
+    this.unmount = undefined;
+    this.host.classList.remove('local-device-session', 'local-device-dialog');
+    this.host.hidden = true;
+    this.host.replaceChildren();
+    this.rows = [];
+  }
+
+  async refresh(): Promise<void> {
+    if (!this.enabled) return;
+    const revision = ++this.revision;
+    try {
+      await migrateAnonymousDevices();
+      const rows = await savedDevices();
+      if (revision !== this.revision) return;
+      this.rows = rows;
+    } catch {
+      if (revision !== this.revision) return;
+      this.rows = [];
+      notify(t('local.storageError'), { variant: 'danger' });
+    }
+    this.render();
+  }
+
+  entries(query: string, selectedTag: string, cloudOnly: boolean) {
+    // Never send a search term, tag filter or match count to the local origin.
+    const active = this.host.classList.contains('local-device-session') ||
+      this.host.classList.contains('local-device-dialog');
+    this.host.hidden = !this.unmount || (!active && (cloudOnly || !!query || !!selectedTag));
+    if (!this.enabled || cloudOnly) return [];
+    const tagLower = selectedTag.toLocaleLowerCase();
+    return this.rows.filter(row => {
+      const matchesTag = !tagLower || (row.tags ?? []).some(tag => tag.toLocaleLowerCase() === tagLower);
+      const matchesQuery = !query || [row.name ?? '', row.host, row.username, deviceName(row), ...(row.tags ?? [])]
+        .some(value => value.toLocaleLowerCase().includes(query));
+      return matchesTag && matchesQuery;
+    }).map(device => ({
+      device,
+      name: deviceTitle(device),
+      created_at: device.savedAt,
+      updated_at: device.updatedAt ?? device.savedAt,
+      last_connected_at: device.savedAt,
+    }));
+  }
+
+  card(row: SavedDevice): HTMLElement {
+    const legacy = Boolean(row.secret && row.secret.v !== 2);
+    return createDeviceCard(row, {
+      connect: legacy ? undefined : async button => {
+        if (!this.enabled || button.disabled) return;
+        button.disabled = true;
+        try { await this.connect(row); }
+        finally { button.disabled = false; }
+      },
+      edit: legacy ? undefined : () => {
+        if (this.enabled) editDevice(row, () => void this.refresh());
+      },
+      remove: async () => {
+        if (this.enabled && await removeDevice(row)) await this.refresh();
+      },
+    });
+  }
 }

@@ -31,26 +31,44 @@ export async function installCloudPage(page) {
   });
 }
 
-export async function checkInventory(page) {
-  // A shared installation does not imply sharing an encrypted vault across sites.
+export async function checkInventory(page, phrase) {
   await page.goto(sites[0] + '/');
-  await page.click('#browser-local summary');
-  const other = page.frameLocator('#browser-local iframe');
-  await other.locator('[data-i18n="local.noDevices"]').waitFor();
-  assert.equal(await other.locator('body').getByText('192.168.1.77', { exact: false }).count(), 0);
+  await page.check('#show-local-devices');
+  const other = page.frameLocator('#server-local-cards iframe');
+  await other.locator('[data-i18n="local.noLan"]').waitFor();
+  assert.equal(await other.locator('.device-card').count(), 0);
   await page.goto(sites[1] + '/');
-  await page.waitForSelector('#browser-local summary');
-  assert.equal(await page.locator('#browser-local iframe').count(), 0);
-  await page.click('#browser-local summary');
-  const panel = page.locator('#browser-local iframe');
+  await page.waitForSelector('#show-local-devices');
+  assert.equal(await page.locator('#server-local-cards iframe').count(), 0);
+  await page.check('#show-local-devices');
+  const panel = page.locator('#server-local-cards iframe');
   await panel.waitFor({ state: 'visible' });
   assert.equal(await panel.evaluate(node => node.contentDocument), null);
   const preview = panel.contentFrame();
-  await preview.locator('#local-saved-list').getByText('192.168.1.77', { exact: false }).waitFor();
-  assert.equal(await preview.locator('form, input, button, textarea').count(), 0);
+  await preview.locator('.device-card').getByText('Lab Node', { exact: false }).first().waitFor();
+  await preview.locator('.device-card .device-tags').getByText('#lan', { exact: true }).waitFor();
+  assert.equal(await preview.locator('#connection-form').isVisible(), false);
+  assert.equal(await preview.locator('.device-card .local-saved-connect').count(), 1);
   assert.equal(await page.evaluate(() => document.body.innerText.includes('192.168.1.77')), false);
   assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('192.168.1.77')), false);
-  await page.click('#browser-local summary');
+  // Metadata edit in /devices promotes to viewport dialog overlay and preserves key decryption.
+  await preview.locator('.device-card .local-saved-edit').click();
+  await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
+  await preview.locator('#device-edit-name').fill('Lab Renamed');
+  await preview.locator('#device-edit-tags').fill('lan, edited');
+  await preview.locator('#device-edit-dialog button[type="submit"]').click();
+  await preview.locator('.device-card .server-card-title').getByText('Lab Renamed', { exact: true }).waitFor();
+  await preview.locator('.device-card .device-tags').getByText('#edited', { exact: true }).waitFor();
+  // Direct connect from /devices promotes to full-viewport terminal overlay and reaches real shell.
+  await preview.locator('.device-card .local-saved-connect').click();
+  await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
+  await preview.locator('#app-dialog-input').fill(phrase);
+  await preview.locator('#app-dialog-input').press('Enter');
+  await page.locator('#server-local-cards.local-device-session').waitFor({ state: 'attached' });
+  await preview.locator('.tab-dot-connected').waitFor({ state: 'attached' });
+  await preview.locator('#disconnect-btn').click();
+  await page.waitForFunction(() => !document.querySelector('#server-local-cards')?.classList.contains('local-device-session'));
+  await page.uncheck('#show-local-devices');
   await panel.waitFor({ state: 'detached' });
 }
 

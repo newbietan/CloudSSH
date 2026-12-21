@@ -4,11 +4,12 @@ import { ExpiryReminderPanel } from './expiry-reminders';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
 import { ConnectionForm } from './auth-form';
+import { loadKnownHost } from './known-hosts';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
 import { initLocalFrame, LOCAL_APP } from './local-session';
-import { showLocalInventory } from './local-device-form';
+import { savedLogin, showLocalInventory } from './local-device-form';
 import { initLocalSetup } from './local-setup';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
@@ -402,7 +403,23 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
     (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => {
       showTerminalFromServer(wsUrl, serverName, hostInfo);
     },
-    config, id => { void rdpWorkspace?.open(id); }
+    config, async (row, signal) => {
+      const login = await savedLogin(row);
+      if (!login || signal.aborted || !isLoggedIn) return;
+      const { host, port, username, authMethod } = row;
+      let known;
+      try { known = await loadKnownHost(host, port, true); }
+      catch { notify(t('local.storageError'), { variant: 'danger' }); return; }
+      if (signal.aborted || !isLoggedIn) return;
+      const { terminal, tab } = showTerminalWithNewTab(row.name || `${username}@${host}`, { host, port, username });
+      try {
+        await terminal.connect({
+          host, port, username, authMethod, password: login.password, privateKey: login.privateKey,
+          expectedFingerprint: known?.fingerprint, expectedHostKeyType: known?.keyType,
+          locationHint: row.region,
+        });
+      } catch { getTabManager().closeTab(tab.id); }
+    }, id => { void rdpWorkspace?.open(id); }
   );
 }
 

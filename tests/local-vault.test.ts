@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { deviceId, type LocalTarget, openDevice, sealDevice } from '../frontend/src/local-vault';
+import { deviceDetails, deviceId, type LocalTarget, openDevice, sealDevice } from '../frontend/src/local-vault';
 
 const site = 'https://a.example';
 const target: LocalTarget = { host: '192.168.0.1', port: 22, username: 'operator', authMethod: 'password' };
@@ -40,6 +40,16 @@ describe('local credential envelopes', () => {
     await expect(openDevice(site, device, { ...a.row, secret: { v: 1 } }, a.key)).rejects.toThrow();
   });
 
+  it('keeps anonymous browser records separate, even for identical private endpoints', async () => {
+    const anon = 'anonymous:' + site;
+    const { row, key } = await sealDevice(anon, target, 'fixture');
+    expect(await openDevice(anon, target, row, key)).toBe('fixture');
+    await expect(openDevice(site, target, row, key)).rejects.toThrow();
+    const publicTarget = { ...target, host: 'ssh.example.org', region: 'eeur' };
+    expect((await sealDevice(anon, publicTarget, 'fixture')).row.region).toBe('eeur');
+    expect(() => deviceId(site, publicTarget)).toThrow();
+  });
+
   it('distinguishes none from an explicitly empty password and rejects invalid records', async () => {
     const empty = await sealDevice(site, target, '');
     expect(await openDevice(site, target, empty.row, empty.key)).toBe('');
@@ -48,5 +58,24 @@ describe('local credential envelopes', () => {
     expect(noAuth.key).toBeUndefined();
     expect(() => deviceId(site, { ...target, host: '127.0.0.1' })).toThrow();
     expect(() => deviceId(site, { ...target, port: 0 })).toThrow();
+  });
+
+  it('normalizes optional name and tags without breaking bound credential decryption on rename', async () => {
+    expect(deviceDetails('   ', ' , ， ')).toEqual({});
+    expect(deviceDetails('  Home Lab  ', 'lan, LAN，  edge  server , prod')).toEqual({
+      name: 'Home Lab',
+      tags: ['lan', 'edge server', 'prod'],
+    });
+    const { row, key } = await sealDevice(site, target, 'fixture-secret', {
+      name: '  Router  ',
+      tags: ['home', 'Home', 'lan'],
+    });
+    expect(row.name).toBe('Router');
+    expect(row.tags).toEqual(['home', 'lan']);
+    expect(await openDevice(site, target, row, key)).toBe('fixture-secret');
+    // Metadata edits never alter AAD (id + savedAt), while savedAt tampering still fails.
+    const renamed = { ...row, name: 'Core Switch', tags: ['ops'], updatedAt: row.savedAt + 1 };
+    expect(await openDevice(site, target, renamed, key)).toBe('fixture-secret');
+    await expect(openDevice(site, target, { ...renamed, savedAt: row.savedAt + 1 }, key)).rejects.toThrow();
   });
 });

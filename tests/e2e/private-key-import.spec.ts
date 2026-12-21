@@ -45,9 +45,19 @@ for (const name of ['id_ed25519_encrypted', 'id_rsa_pkcs8_aes256_encrypted.pem']
     expect(configs[0]).not.toHaveProperty('passphrase');
     expect(configs[0].privateKey).not.toContain('ENCRYPTED PRIVATE KEY');
     await expect(input).toHaveValue('');
-    const recent = await page.evaluate(() => JSON.parse(localStorage.getItem('cloudssh_recent_connections')!));
-    expect(recent[0]).not.toHaveProperty('encryptedCred');
-    expect(JSON.stringify(recent)).not.toContain(passphrase);
+    await expect(page.locator('#local-saved .local-saved-connect')).toHaveCount(1);
+    expect(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'))).toBeNull();
+    await page.reload();
+    await page.click('.local-saved-connect');
+    // Only the original encrypted file is reused; its own passphrase is still required.
+    await expect(input).toBeVisible();
+    await expect(input).toHaveValue('');
+    await expect(page.locator('#private-key')).toHaveValue('');
+    expect(configs).toHaveLength(1);
+    await input.fill(passphrase);
+    await input.press('Enter');
+    await expect.poll(() => configs.length).toBe(2);
+    expect(configs[1].privateKey).toBe(configs[0].privateKey);
   });
 }
 

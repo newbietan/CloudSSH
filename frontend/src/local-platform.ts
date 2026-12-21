@@ -1,5 +1,9 @@
 import { isIOSLike, type IOSNavigatorLike } from './mobile-input';
 
+// Build-time only. The site and loopback applications cannot select each other's vault.
+declare const __CLOUDSSH_LOCAL__: boolean;
+export const LOCAL_APP = typeof __CLOUDSSH_LOCAL__ !== 'undefined' && __CLOUDSSH_LOCAL__;
+
 interface DeviceNavigator extends IOSNavigatorLike {
   userAgentData?: { platform?: string; mobile?: boolean };
 }

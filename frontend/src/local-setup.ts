@@ -1,5 +1,5 @@
 import { LOCAL_ORIGIN } from '../../src/local-protocol';
-import { getLocale, localizedElement, t, type TranslationKey } from './i18n';
+import { getLocale, localizedElement, onLocaleChange, t, type TranslationKey } from './i18n';
 import { createModalHeader } from './modal-ui';
 import { supportsLocalDevice } from './local-platform';
 import { confirmAction } from './ui-feedback';
@@ -46,7 +46,7 @@ function installation(): HTMLElement {
 }
 
 /** Invoked only after an explicit click. No cloud API or SSH fields are involved. */
-export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, preview = false): () => void {
+export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, cards = false): () => void {
   if (!supportsLocalDevice()) return () => {};
   const events = new AbortController();
   const bar = document.createElement('div');
@@ -79,7 +79,7 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
     status.dataset.i18n = key;
     status.textContent = t(key);
     bar.classList.toggle('is-online', ready);
-    bar.hidden = preview && ready;
+    bar.hidden = cards && ready;
     retry.hidden = ready || key === 'local.checking';
   }
 
@@ -90,8 +90,8 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
     displaySent = false;
     frame?.remove();
     frame = undefined;
-    if (preview) return;
-    modal.classList.remove('local-device-session');
+    modal.classList.remove('local-device-session', 'local-device-dialog');
+    if (cards) return;
     const heading = modal.querySelector<HTMLElement>('#modal-title');
     if (heading) heading.textContent = t('server.add');
   }
@@ -101,7 +101,7 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
     online = false;
     checking = false;
     show(key);
-    if (preview || key === 'local.unavailable') content.replaceChildren();
+    if (cards || key === 'local.unavailable') content.replaceChildren();
     else content.replaceChildren(installation());
   }
 
@@ -123,16 +123,25 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
         frame.inert = false;
       });
     }
-    frame.style.height = preview ? `${Math.max(40, Math.min(260, Math.ceil(data.height)))}px` :
-      `${Math.max(240, Math.min(1400, Math.ceil(data.height)))}px`;
-    if (preview) return;
+    const overlayDialog = cards && !data.terminal && data.dialog === true;
     modal.classList.toggle('local-device-session', data.terminal);
+    modal.classList.toggle('local-device-dialog', overlayDialog);
+    if (data.terminal || overlayDialog) {
+      frame.style.removeProperty('height');
+    } else {
+      frame.style.height = `${Math.max(cards ? 32 : 240, Math.min(1400, Math.ceil(data.height)))}px`;
+    }
+    if (cards && [1, 2, 3].includes(data.span)) {
+      modal.style.setProperty('--card-span', String(data.span));
+    }
+    if (cards) return;
     const heading = modal.querySelector<HTMLElement>('#modal-title');
     if (heading) heading.textContent = t(data.terminal ? 'local.title' : 'server.add');
   }, { signal: events.signal });
 
   async function check(): Promise<void> {
-    if (checking || events.signal.aborted || modal.classList.contains('local-device-session')) return;
+    if (checking || events.signal.aborted || modal.classList.contains('local-device-session') ||
+        modal.classList.contains('local-device-dialog')) return;
     const signal = (pending = new AbortController()).signal;
     checking = true;
     lastCheck = Date.now();
@@ -158,27 +167,23 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
       if (mode !== 'embed-v1' || response.headers.get('X-CloudSSH-Session') !== 'single-use' ||
           response.headers.get('X-CloudSSH-Vault') !== 'v1' ||
           response.headers.get('X-CloudSSH-Credentials') !== 'browser-key' ||
-          (!preview && !features?.includes('early-pong'))) {
+          !features?.includes('early-pong') || !features.includes('device-cards')) {
         unavailable('local.update');
         return;
       }
       if (online) { checking = false; return; }
       frame = document.createElement('iframe');
-      frame.title = t(preview ? 'local.saved' : 'local.title');
+      frame.title = t(cards ? 'local.saved' : 'local.title');
       frame.className = 'local-device-frame';
       frame.inert = true;
       frame.referrerPolicy = 'origin';
       frame.sandbox.add('allow-scripts', 'allow-same-origin');
-      if (!preview) frame.sandbox.add('allow-forms', 'allow-downloads');
-      frame.src = LOCAL_ORIGIN + (preview ? '/saved' : '/');
+      frame.sandbox.add('allow-forms', 'allow-downloads');
+      frame.src = LOCAL_ORIGIN + (cards ? '/devices' : '/');
       frame.addEventListener('load', event => {
         if (event.target !== frame) return;
         displaySent = true;
-        // Allowlisted display preferences only. No credentials, account, target or custom CSS.
-        const theme = document.documentElement.dataset.theme ?? '';
-        frame?.contentWindow?.postMessage({
-          type: 'cloudssh-local-display', locale: getLocale(), theme: isBuiltInTheme(theme) ? theme : null,
-        }, LOCAL_ORIGIN);
+        syncDisplay();
       });
       content.replaceChildren(frame);
       timeout = setTimeout(() => unavailable('local.unavailable'), 9000);
@@ -190,7 +195,23 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
   const refresh = () => {
     if (!document.hidden && Date.now() - lastCheck > 1200) void check();
   };
-  if (!preview) {
+  function syncDisplay(): void {
+    if (!displaySent || !frame) return;
+    // Layout only. No credentials, search terms, account, target or custom CSS.
+    const theme = document.documentElement.dataset.theme ?? '';
+    const columns = window.innerWidth >= 1024 ? 3 : window.innerWidth >= 768 ? 2 : 1;
+    frame.contentWindow?.postMessage({
+      type: 'cloudssh-local-display', locale: getLocale(), theme: isBuiltInTheme(theme) ? theme : null,
+      ...(cards ? { columns } : {}),
+    }, LOCAL_ORIGIN);
+  }
+  if (cards) {
+    window.addEventListener('resize', syncDisplay, { signal: events.signal });
+    events.signal.addEventListener('abort', onLocaleChange(syncDisplay), { once: true });
+    const theme = new MutationObserver(syncDisplay);
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    events.signal.addEventListener('abort', () => theme.disconnect(), { once: true });
+  } else {
     window.addEventListener('focus', refresh, { signal: events.signal });
     document.addEventListener('visibilitychange', refresh, { signal: events.signal });
   }

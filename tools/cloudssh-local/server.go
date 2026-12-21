@@ -142,11 +142,11 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet && r.URL.Path != "/ssh" {
 		b.frameHeaders(h, r)
+		if (r.URL.Path == "/saved" || r.URL.Path == "/devices") && h.Get("X-Frame-Options") == "DENY" {
+			deny()
+			return
+		}
 		if r.URL.Path == "/saved" {
-			if h.Get("X-Frame-Options") == "DENY" {
-				deny()
-				return
-			}
 			// The read-only inventory cannot start an engine or open a connection.
 			h.Add("Content-Security-Policy", "connect-src 'none'; worker-src 'none'")
 		}
@@ -204,7 +204,7 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func serveAsset(w http.ResponseWriter, path string) {
 	var mime string
 	switch {
-	case path == "/" || path == "/saved":
+	case path == "/" || path == "/saved" || path == "/devices":
 		path = "/index.html"
 		mime = "text/html; charset=utf-8"
 	case strings.HasPrefix(path, "/assets/") && strings.HasSuffix(path, ".js"):

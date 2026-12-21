@@ -41,7 +41,7 @@ async function showChallenge(
   );
 }
 
-test('匿名 password 空密码可连接、重连并从历史恢复', async ({ page }) => {
+test('匿名 password 空密码可连接、重连并从已记住设备恢复', async ({ page }) => {
   const configs: Array<Record<string, unknown>> = [];
   const disconnect: Array<() => void> = [];
   await page.route('**/api/known-hosts?**', (route) => {
@@ -69,7 +69,9 @@ test('匿名 password 空密码可连接、重连并从历史恢复', async ({ p
   await page.locator('#private-key').fill('must-not-send-key');
   await page.locator('#auth-tab-password').click();
   await expect(page.locator('#password')).toHaveValue('');
+  await page.check('#remember-me');
   await page.locator('#connect-btn').click();
+  await expect.poll(() => configs.length).toBe(1);
   await expect(page.locator('#term-status')).toContainText('已连接');
   expect(configs[0]).toMatchObject({ authMethod: 'password', password: '' });
   expect(configs[0]).not.toHaveProperty('privateKey');
@@ -77,9 +79,14 @@ test('匿名 password 空密码可连接、重连并从历史恢复', async ({ p
   await expect.poll(() => configs.length, { timeout: 10_000 }).toBe(2);
   expect(configs[1]).toMatchObject({ authMethod: 'password', password: '' });
   await page.reload();
+  await expect(page.locator('#username')).toHaveValue('');
+  await page.click('.local-saved-use');
   await expect(page.locator('#auth-tab-password')).toHaveClass(/auth-tab-active/);
   await expect(page.locator('#username')).toHaveValue('alice');
   await expect(page.locator('#password')).toHaveValue('');
+  await page.click('.local-saved-connect');
+  await expect.poll(() => configs.length).toBe(3);
+  expect(configs[2]).toMatchObject({ authMethod: 'password', password: '' });
 });
 
 test('空密码连接可进入交互认证，单个空响应及零提示轮次均可直接回车', async ({ page }) => {

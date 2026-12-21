@@ -104,6 +104,8 @@ try {
       await page.click('#auth-tab-key');
       await page.fill('#private-key', readFileSync(embedded ? encrypted : join(temp, 'client'), 'utf8'));
       await page.check('#remember-me');
+      await page.fill('#device-remember-name', 'Lab Node');
+      await page.fill('#device-remember-tags', 'lan, ssh');
       await page.click('#connect-btn');
       const enter = async value => {
         await page.fill('#app-dialog-input', value);
@@ -152,10 +154,13 @@ try {
         if (embedded) await enter(phrase);
         await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
         assert.equal(approvals, 3);
-        if (embedded) await checkInventory(root);
-        assert.equal(approvals, 3);
+        if (embedded) await checkInventory(root, phrase);
+        assert.equal(approvals, embedded ? 4 : 3);
         if (embedded) page = await openEmbedded(root, 1);
         else await page.reload();
+        if (embedded) {
+          assert.equal(await page.locator('#local-saved .server-card-title').innerText(), 'Lab Renamed');
+        }
         if (engine === chromium && !embedded) {
           // Simulate a different machine previously occupying this LAN address.
           // Using a remembered credential must not bypass a changed host pin.
@@ -188,7 +193,7 @@ try {
       assert.deepEqual(errors, []);
       assert.equal([...endpoints].some(path => /\/(pair|check)$/.test(path)), false);
       for (const endpoint of endpoints) assert.ok(endpoint.startsWith(url + '/') && !endpoint.includes('/api/') || endpoint === 'ws://127.0.0.1:37629/ssh', 'Unexpected network endpoint');
-      assert.equal(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections')?.includes('encryptedCred')), false);
+      assert.equal(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections')), null);
       console.log(`${engine.name()}${embedded ? ' embedded (two sites)' : ''}: no manual setup, reload, private-only routing, rejected then accepted host, shell, SFTP read/write OK`);
     } catch (error) {
       console.error({ errors, endpoints: [...endpoints].map(endpoint => new URL(endpoint).pathname),

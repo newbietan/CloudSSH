@@ -17,12 +17,13 @@ import { CredentialManager } from './credential-manager';
 import { notifyServerRemoved, serverOwnerKey } from './server-removal';
 import { agentSessionDraftKey } from './agent/session-draft';
 import { type AppConfig, isInitialUser } from './app-bootstrap';
-import { copyTextToClipboard } from './clipboard';
+import { bindHostCopy } from './device-card';
+import type { SavedDevice } from './local-vault';
 import { isValidTunnelHostname, maskIPAddress } from './host-display';
 import { getLocale, onLocaleChange, t } from './i18n';
 import { confirmLocalClose, mountLocalDevice } from './local-setup';
 import { supportsLocalDevice } from './local-platform';
-import { mountBrowserDevices } from './browser-devices';
+import { BrowserDevices } from './browser-devices';
 import { osDisplayName, osIconSvg } from './os-icons';
 import { parsePort } from './port';
 import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
@@ -217,6 +218,7 @@ export function sortServers<T extends SortableServer>(
  */
 export class ServerList {
   private user: UserInfo;
+  private browserDevices: BrowserDevices;
   private servers: ServerConfig[] = [];
   private rdpProfiles: RdpCard[] = [];
   private readonly rdp?: RdpManager;
@@ -273,9 +275,14 @@ export class ServerList {
     onLogout: () => void,
     onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void,
     config: AppConfig,
+    onBrowserConnect: (row: SavedDevice, signal: AbortSignal) => Promise<void>,
     private readonly openRdp?: (id: string) => void,
   ) {
     this.user = user;
+    this.browserDevices = new BrowserDevices(this.modalEvents.signal, () => {
+      this.currentPage = 1;
+      this.renderServerGrid();
+    }, row => onBrowserConnect(row, this.modalEvents.signal));
     this.onLogout = onLogout;
     this.onConnect = onConnect;
     this.sharingEnabled = config.sshSharingEnabled === true;
@@ -331,7 +338,6 @@ export class ServerList {
   private async init(): Promise<void> {
     this.setAccountControlsDisabled(false);
     this.renderUserInfo();
-    mountBrowserDevices(this.modalEvents.signal);
     this.bindEvents();
     this.applyCfSshCaAvailability();
     this.renderSkeletonGrid();
@@ -378,6 +384,7 @@ export class ServerList {
 
   /** 用户切回主页或重新展示时调用：先使用内存状态即时重排，再静默拉取后台最新数据同步 */
   async refresh(): Promise<void> {
+    void this.browserDevices.refresh();
     this.renderServerGrid();
     await this.fetchServers();
   }
@@ -820,9 +827,22 @@ export class ServerList {
     this.renderListNotice();
     grid.removeAttribute('aria-busy');
 
-    if (this.servers.length === 0 && this.rdpProfiles.length === 0) {
+    // The device switch must be reachable even with no cloud servers.
+    searchWrapper.classList.toggle('hidden', this.listAccessDenied);
+    const query = this.searchQuery.trim().toLocaleLowerCase();
+    const allTags = [...new Set([
+      ...this.servers.flatMap((server) => server.tags || []),
+      ...this.rdpProfiles.flatMap((profile) => profile.tags || []),
+      ...(this.listAccessDenied ? [] : this.browserDevices.tags()),
+    ])].sort((a, b) => a.localeCompare(b));
+    if (this.selectedTag && !allTags.includes(this.selectedTag)) this.selectedTag = '';
+    const devices = this.browserDevices.entries(query, this.selectedTag, this.expiryFilterOnly || this.listAccessDenied);
+    const hasAnyItem = this.servers.length > 0 || this.rdpProfiles.length > 0 || this.browserDevices.hasAny;
+    if (!hasAnyItem && !query) {
       grid.innerHTML = '';
-      searchWrapper.classList.add('hidden');
+      document.getElementById('server-device-filter')?.classList.remove('hidden');
+      clearSearchButton?.classList.add('hidden');
+      tagFilterWrapper?.classList.add('hidden');
       document.getElementById('server-expiry-banner')?.classList.add('hidden');
       this.expiryFilterOnly = false;
       pagination?.classList.add('hidden');
@@ -830,23 +850,18 @@ export class ServerList {
       searchEmptyState.classList.add('hidden');
       searchEmptyState.classList.remove('flex');
       const listed = (s: typeof this.listState.ssh) => s.loaded && !s.failed;
-      const confirmedEmpty = !this.listAccessDenied && listed(this.listState.ssh) && (!this.rdp || listed(this.listState.rdp));
+      const confirmedEmpty = !this.listAccessDenied && !this.browserDevices.hasLocalHost && listed(this.listState.ssh) && (!this.rdp || listed(this.listState.rdp));
       emptyState.classList.toggle('hidden', !confirmedEmpty);
       emptyState.classList.toggle('flex', confirmedEmpty);
       return;
     }
 
-    searchWrapper.classList.remove('hidden');
     emptyState.classList.add('hidden');
     emptyState.classList.remove('flex');
     clearSearchButton?.classList.toggle('hidden', this.searchQuery.length === 0);
 
-    const allTags = [...new Set([...this.servers, ...this.rdpProfiles].flatMap((server) => server.tags || []))].sort((a, b) =>
-      a.localeCompare(b)
-    );
     tagFilterWrapper?.classList.toggle('hidden', allTags.length === 0);
     if (tagFilter) {
-      if (this.selectedTag && !allTags.includes(this.selectedTag)) this.selectedTag = '';
       tagFilter.replaceChildren(
         new Option(t('server.allTags'), ''),
         ...allTags.map((tag) => new Option(tag, tag))
@@ -866,7 +881,6 @@ export class ServerList {
     this.renderExpiryBanner(attentionCount);
 
     const filteredServers = filterServers(this.servers, this.searchQuery, this.selectedTag);
-    const query = this.searchQuery.trim().toLocaleLowerCase();
     const windows = this.rdpProfiles.filter((row) =>
       (!this.selectedTag || (row.tags ?? []).includes(this.selectedTag)) &&
       (!query || [row.name, row.host, row.username ?? '', 'Windows Server', 'RDP', ...(row.tags ?? [])].some((value) => value.toLocaleLowerCase().includes(query)))
@@ -874,8 +888,9 @@ export class ServerList {
     const combined = [...filteredServers, ...windows].filter(
       (row) => !this.expiryFilterOnly || evaluateExpiryStatus(row.expiry, todayIso, this.remindDaysBefore)?.needsAttention
     );
-    const entries = sortServers<ServerConfig | RdpCard>(combined, this.sortMode, todayIso)
-      .map(row => 'route' in row ? { kind: 'rdp' as const, row } : { kind: 'ssh' as const, row });
+    const entries = sortServers([...combined, ...devices], this.sortMode, todayIso)
+      .map(row => 'device' in row ? { kind: 'browser' as const, row: row.device }
+        : 'route' in row ? { kind: 'rdp' as const, row } : { kind: 'ssh' as const, row });
     if (entries.length === 0) {
       grid.innerHTML = '';
       pagination?.classList.add('hidden');
@@ -890,13 +905,16 @@ export class ServerList {
 
     const page = paginateServers(entries, this.currentPage, this.pageSize);
     this.currentPage = page.currentPage;
-    grid.innerHTML = page.items.map((entry, index) => entry.kind === 'ssh'
-      ? this.renderServerCard(entry.row, index, this.searchQuery === '', todayIso)
-      : this.renderRdpCard(entry.row, todayIso)).join('');
-
-    // Keep RDP out of all SSH-only card actions, sharing, and jump choices.
-    for (const entry of page.items) {
-      this.bindHostCopy(entry.row.id, entry.row.host);
+    grid.replaceChildren();
+    for (const [index, entry] of page.items.entries()) {
+      if (entry.kind === 'browser') {
+        grid.append(this.browserDevices.card(entry.row));
+        continue;
+      }
+      grid.insertAdjacentHTML('beforeend', entry.kind === 'ssh'
+        ? this.renderServerCard(entry.row, index, this.searchQuery === '', todayIso)
+        : this.renderRdpCard(entry.row, todayIso));
+      bindHostCopy(document.getElementById(`host-badge-${entry.row.id}`), entry.row.host);
       if (entry.kind === 'rdp') {
         const { row } = entry;
         const open = document.querySelector<HTMLButtonElement>(`#rdp-open-${row.id}`);
@@ -969,19 +987,6 @@ export class ServerList {
     return `<span class="material-symbols-outlined text-primary shrink-0" style="font-size: 20px; font-variation-settings: 'FILL' 0;">dns</span>`;
   }
 
-  private bindHostCopy(id: number | string, host: string): void {
-    const badge = document.getElementById(`host-badge-${id}`);
-    badge?.addEventListener('click', async () => {
-      const ok = await copyTextToClipboard(host); // Copy the actual host, never the mask or display port.
-      if (this.disposed) return;
-      const ip = maskIPAddress(host) !== null;
-      if (ok) {
-        badge.classList.add('host-ip-copied');
-        setTimeout(() => badge.classList.remove('host-ip-copied'), 800);
-        notify(t(ip ? 'server.ipCopied' : 'server.hostCopied'), { variant: 'success', duration: 1500 });
-      } else notify(t(ip ? 'server.ipCopyFailed' : 'server.hostCopyFailed'), { variant: 'danger' });
-    });
-  }
 
   private renderHostRow(id: string | number, host: string, port: number | null): string {
     const masked = maskIPAddress(host);

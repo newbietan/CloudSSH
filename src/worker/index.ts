@@ -388,7 +388,8 @@ export default {
           return await handleShareSSHConnection(request, env, shareRef, shareTicket);
         }
 
-        // Verify Turnstile if secret is configured
+        // Verify Turnstile if secret is configured (authenticated same-origin users already passed login)
+        let verifiedUser: Awaited<ReturnType<typeof getAuthenticatedUser>> | undefined;
         if (env.TURNSTILE_SECRET) {
           // Check if user has a valid verification cookie
           const cookies = request.headers.get('Cookie') || '';
@@ -401,23 +402,28 @@ export default {
             !verifiedToken ||
             !(await isVerifiedTokenValid(verifiedToken, env.TURNSTILE_SECRET))
           ) {
-            // No valid cookie, check Turnstile token
-            const turnstileToken = url.searchParams.get('turnstile_token');
-            if (!turnstileToken) {
-              return Response.json({ error: 'Missing Turnstile token' }, { status: 403 });
+            if (hasSameWebSocketOrigin(request, url)) {
+              verifiedUser = await getAuthenticatedUser(request, env);
             }
-            const isValid = await verifyTurnstile(
-              turnstileToken,
-              env.TURNSTILE_SECRET,
-              clientIP || ''
-            );
-            if (!isValid) {
-              return Response.json({ error: 'Turnstile verification failed' }, { status: 403 });
+            if (!verifiedUser) {
+              // No valid cookie or user session, check Turnstile token
+              const turnstileToken = url.searchParams.get('turnstile_token');
+              if (!turnstileToken) {
+                return Response.json({ error: 'Missing Turnstile token' }, { status: 403 });
+              }
+              const isValid = await verifyTurnstile(
+                turnstileToken,
+                env.TURNSTILE_SECRET,
+                clientIP || ''
+              );
+              if (!isValid) {
+                return Response.json({ error: 'Turnstile verification failed' }, { status: 403 });
+              }
             }
           }
         }
 
-        return await handleSSHConnection(request, env);
+        return await handleSSHConnection(request, env, verifiedUser);
       }
 
       if (url.pathname === '/api/health') {
@@ -1432,7 +1438,11 @@ function hasSameWebSocketOrigin(request: Request, url: URL): boolean {
   return request.headers.get('Origin') === url.origin;
 }
 
-async function handleSSHConnection(request: Request, env: Env): Promise<Response> {
+async function handleSSHConnection(
+  request: Request,
+  env: Env,
+  authenticatedUser?: Awaited<ReturnType<typeof getAuthenticatedUser>>
+): Promise<Response> {
   const upgradeHeader = request.headers.get('Upgrade');
   if (upgradeHeader !== 'websocket') {
     return Response.json({ error: 'Expected WebSocket upgrade' }, { status: 426 });
@@ -1447,7 +1457,7 @@ async function handleSSHConnection(request: Request, env: Env): Promise<Response
   }
 
   if ((isAuthRequired(env) || resolveAuthMode(env, request) === 'cf_access') &&
-      !(await getAuthenticatedUser(request, env))) {
+      !(authenticatedUser ?? await getAuthenticatedUser(request, env))) {
     return Response.json({ error: 'Authentication required' }, { status: 401 });
   }
 

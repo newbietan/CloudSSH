@@ -1,7 +1,11 @@
+import { normalizeServerTags } from '../../src/server-tags';
 import { LOCAL_ORIGIN, localAddress } from '../../src/local-protocol';
 import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
 
+import { LOCAL_APP } from './local-platform';
+
 export interface LocalTarget {
+  region?: string;
   host: string;
   port: number;
   username: string;
@@ -14,7 +18,19 @@ interface SealedSecret {
   ciphertext: ArrayBuffer;
 }
 
-export interface SavedDevice extends LocalTarget {
+export interface DeviceDetails {
+  name?: string;
+  tags?: string[];
+}
+
+export function deviceDetails(name: unknown, tags: unknown): DeviceDetails {
+  const label = typeof name === 'string' ? name.trim().slice(0, 100) : '';
+  const normalized = normalizeServerTags(tags);
+  return { ...(label ? { name: label } : {}), ...(normalized.length ? { tags: normalized } : {}) };
+}
+
+export interface SavedDevice extends LocalTarget, DeviceDetails {
+  updatedAt?: number;
   id: string;
   site: string;
   savedAt: number;
@@ -35,13 +51,18 @@ const keyStore = 'deviceKeys';
 
 // Never use a parent message, an account id or an arbitrary URL parameter as the namespace.
 export function localSite(): string {
+  if (!LOCAL_APP) return 'anonymous:' + location.origin;
   if (location.origin !== LOCAL_ORIGIN) throw new Error('Not a local page');
   return window.parent === window ? LOCAL_ORIGIN : new URL(document.referrer).origin;
 }
 
 export function deviceId(site: string, target: LocalTarget): string {
   const { host, port, username, authMethod } = target;
-  if (typeof host !== 'string' || localAddress(host) !== host || !Number.isInteger(port) ||
+  // Only the site-origin anonymous vault accepts public hosts. The local engine
+  // still validates canonical LAN literals here, at dial time and in the bridge.
+  const anonymous = site.startsWith('anonymous:');
+  if (typeof host !== 'string' || !host || host.length > 1024 || /[\s/?#@]/.test(host) ||
+      (!anonymous && localAddress(host) !== host) || !Number.isInteger(port) ||
       port < 1 || port > 65535 || isRestrictedTcpPort(port) || typeof username !== 'string' ||
       !username.length || username.length > 1024 || !['password', 'publickey', 'none'].includes(authMethod)) {
     throw new Error('Invalid local device');
@@ -62,10 +83,21 @@ function validKey(key: CryptoKey | undefined): key is CryptoKey {
 
 // Each successful save receives a new browser-generated key. IndexedDB clones
 // the non-exportable CryptoKey directly; no raw key, JWK or localStorage fallback.
-export async function sealDevice(site: string, target: LocalTarget, value: string): Promise<PendingDevice> {
+export async function sealDevice(
+  site: string,
+  target: LocalTarget,
+  value: string,
+  details?: DeviceDetails
+): Promise<PendingDevice> {
   const { host, port, username, authMethod } = target;
   const id = deviceId(site, target);
-  const row: SavedDevice = { id, site, host, port, username, authMethod, savedAt: Date.now() };
+  const row: SavedDevice = {
+    id, site, host, port, username, authMethod, savedAt: Date.now(),
+    ...deviceDetails(details?.name, details?.tags),
+  };
+  if (site.startsWith('anonymous:') && target.region && /^[a-z-]{2,10}$/.test(target.region)) {
+    row.region = target.region;
+  }
   if (authMethod === 'none') return { row };
   if (value.length > maxBytes || (authMethod === 'publickey' && !value.trim())) {
     throw new Error('Invalid local credential');
@@ -102,12 +134,45 @@ export async function openDevice(site: string, target: LocalTarget, row: SavedDe
   }
 }
 
+export class DeviceChangedError extends Error {
+  constructor() { super('Device changed'); }
+}
+
+function vaultName(): string {
+  return LOCAL_APP ? 'cloudssh-local-vault' : 'cloudssh-anonymous-vault';
+}
+
+function broadcastVault(site: string): void {
+  if (typeof BroadcastChannel !== 'function') return;
+  try {
+    const bus = new BroadcastChannel(vaultName());
+    bus.postMessage({ site });
+    bus.close();
+  } catch { /* Ignore environments without BroadcastChannel. */ }
+}
+
+/** Same-origin refresh signal only; never carries endpoints, names or secrets. */
+export function onDevicesChange(listener: () => void, signal?: AbortSignal): () => void {
+  if (typeof BroadcastChannel !== 'function') return () => {};
+  let bus: BroadcastChannel;
+  try { bus = new BroadcastChannel(vaultName()); }
+  catch { return () => {}; }
+  bus.onmessage = event => {
+    try {
+      if (event.data?.site === localSite()) listener();
+    } catch { /* Ignore invalid site context. */ }
+  };
+  const stop = () => bus.close();
+  signal?.addEventListener('abort', stop, { once: true });
+  return stop;
+}
+
 // Bump the schema without rewriting v1 ciphertext. No saved secret is replaced
 // until the user supplies the original credential and SSH succeeds again.
 async function transaction<T>(mode: IDBTransactionMode,
   action: (rows: IDBObjectStore, tx: IDBTransaction) => IDBRequest<T>, includeKeys = false) {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open('cloudssh-local-vault', 2);
+    const req = indexedDB.open(vaultName(), 2);
     req.onupgradeneeded = event => {
       if (event.oldVersion === 0) {
         req.result.createObjectStore(store, { keyPath: 'id' }).createIndex('site', 'site');
@@ -120,7 +185,7 @@ async function transaction<T>(mode: IDBTransactionMode,
   try {
     return await new Promise<T>((resolve, reject) => {
       const tx = db.transaction(includeKeys ? [store, keyStore] : store, mode);
-      tx.onabort = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('Transaction aborted'));
       try {
         const request = action(tx.objectStore(store), tx);
         tx.oncomplete = () => resolve(request.result);
@@ -160,25 +225,61 @@ export async function savedDevices(): Promise<SavedDevice[]> {
       return row.site === site && deviceId(site, row) === row.id &&
         (row.authMethod === 'none' ? !row.secret : !!row.secret);
     } catch { return false; }
+  }).map(row => {
+    const { name, tags, ...rest } = row;
+    return { ...rest, ...deviceDetails(name, tags) };
   }).sort((a, b) => b.savedAt - a.savedAt);
 }
 
-export async function saveDevice({ row, key }: PendingDevice): Promise<void> {
+export async function saveDevice({ row, key }: PendingDevice, onlyIfMissing = false): Promise<void> {
   const site = localSite();
   const valid = row.authMethod === 'none' ? !key && !row.secret : row.secret?.v === 2 && validKey(key);
   if (!valid || row.site !== site || deviceId(site, row) !== row.id) throw new Error('Mismatched device');
   await transaction('readwrite', (rows, tx) => {
     if (key) tx.objectStore(keyStore).put(key, row.id);
-    return rows.put(row);
+    // Legacy import cannot replace a newer, explicitly saved record. A duplicate
+    // key aborts the transaction, including the key write above.
+    return onlyIfMissing ? rows.add(row) : rows.put(row);
   }, true);
+  broadcastVault(site);
 }
 
-export async function forgetDevice(row: SavedDevice): Promise<void> {
-  const id = deviceId(localSite(), row);
-  await transaction('readwrite', (rows, tx) => {
-    tx.objectStore(keyStore).delete(id);
-    return rows.delete(id);
-  }, true);
+/** Compare the exact version in the same transaction as the edit or removal.
+ * Renaming never decrypts or rewrites the secret, its key or the bound savedAt. */
+export async function changeDevice(row: SavedDevice, details: DeviceDetails | null): Promise<void> {
+  const site = localSite();
+  const id = deviceId(site, row);
+  if (id !== row.id || row.site !== site) throw new Error('Mismatched device');
+  let changed = false;
+  try {
+    await transaction('readwrite', (rows, tx) => {
+      const request = rows.get(id);
+      request.onsuccess = () => {
+        const current: SavedDevice | undefined = request.result;
+        if (!current || current.savedAt !== row.savedAt || current.updatedAt !== row.updatedAt) {
+          changed = true;
+          tx.abort();
+          return;
+        }
+        if (details) {
+          const { name: _name, tags: _tags, ...rest } = current;
+          rows.put({
+            ...rest,
+            ...deviceDetails(details.name, details.tags),
+            updatedAt: Math.max(Date.now(), (current.updatedAt ?? 0) + 1),
+          });
+        } else {
+          tx.objectStore(keyStore).delete(id);
+          rows.delete(id);
+        }
+      };
+      return request;
+    }, details === null);
+  } catch (error) {
+    if (changed) throw new DeviceChangedError();
+    throw error;
+  }
+  broadcastVault(site);
 }
 
 export async function currentDevice(target: LocalTarget): Promise<SavedDevice | undefined> {

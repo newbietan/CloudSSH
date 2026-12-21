@@ -13,35 +13,240 @@ async function openAddServer(page: Page): Promise<void> {
   await page.click('#add-server-btn');
 }
 
-test('browser group is read-only across accounts and excludes ordinary recent entries', async ({ page }) => {
-  await page.addInitScript(() => {
-    const row = { host: 'saved.example', port: 2201, username: 'guest', authMethod: 'password' };
-    localStorage.setItem('cloudssh_recent_connections', JSON.stringify([
-      { ...row, encryptedCred: 'never-render-this' },
-      { ...row, host: 'recent.example' },
-      { ...row, host: 'ca.example', authMethod: 'cf_ca', encryptedCred: 'ignored' },
-    ]));
-  });
+test('remembered anonymous credentials support name/tags, editing, sorting and switching across accounts', async ({ page }) => {
+  await mockAnonymousSession(page);
   const probes: string[] = [];
+  const logins: Record<string, unknown>[] = [];
+  const cloudServers = [
+    {
+      id: 101, user_id: 1, name: 'Alpha Cloud', host: 'alpha.example', port: 22, username: 'ops',
+      auth_method: 'password', region: null, inferred_hint: 'apac', tags: ['cloud'],
+      last_connected_at: 1000, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-02T00:00:00Z',
+    },
+  ];
   await page.route(local, route => { probes.push(route.request().method()); return route.abort(); });
-  await openAddServer(page);
-  await page.click('#modal-close-btn');
-  const list = page.locator('#browser-anonymous');
-  await expect(list.locator('li')).toHaveCount(1);
-  await expect(list).toContainText('guest@saved.example:2201');
-  await expect(list).not.toContainText('never-render-this');
-  await expect(list.locator('button, a, input')).toHaveCount(0);
-  await expect(page.locator('#server-grid')).not.toContainText('saved.example');
+  await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 401, json: {} }));
+  await page.routeWebSocket('**/api/ssh*', socket => {
+    socket.onMessage(data => {
+      if (typeof data !== 'string') return;
+      const config = JSON.parse(data);
+      if (config.type === 'ping') socket.send(JSON.stringify({ type: 'pong', id: config.id }));
+      if (!config.host) return;
+      logins.push(config);
+      socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
+    });
+  });
+  await page.goto('/?lang=zh-CN');
+  await page.fill('#host', 'saved.example');
+  await page.fill('#username', 'guest');
+  await page.fill('#password', 'browser-test-password');
+  await page.fill('#port', '2201');
+  await expect(page.locator('#device-remember-name')).toBeHidden();
+  await page.check('#remember-me');
+  await expect(page.locator('#device-remember-name')).toBeVisible();
+  await page.fill('#device-remember-name', 'Edge Jump');
+  await page.fill('#device-remember-tags', 'prod, edge');
+  await page.click('#connect-btn');
+  await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
+  await page.reload();
+  await expect(page.locator('#password')).toHaveValue('');
+  await expect(page.locator('#recent-connections-section')).toHaveCount(0);
+  await expect(page.locator('#local-saved .server-card-title')).toHaveText('Edge Jump');
+  await expect(page.locator('#local-saved .device-badge')).toHaveText('本地设备');
+  await expect(page.locator('#local-saved .device-tags')).toContainText('#prod');
+  await expect(page.locator('#local-saved .device-tags')).toContainText('#edge');
+  await expect(page.locator('#local-saved')).not.toContainText('browser-test-password');
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('browser-test-password');
+
+  // Metadata-only edit on anonymous page: dirty-checked and preserves saved credential.
+  await page.click('#local-saved .local-saved-edit');
+  const editDialog = page.locator('#device-edit-dialog[open]');
+  await expect(editDialog).toBeVisible();
+  await expect(editDialog.locator('button[type="submit"]')).toBeDisabled();
+  await page.fill('#device-edit-name', 'Zeta Bastion');
+  await page.fill('#device-edit-tags', 'prod, ops');
+  await expect(editDialog.locator('button[type="submit"]')).toBeEnabled();
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(editDialog).toHaveCount(0);
+  await expect(page.locator('#local-saved .server-card-title')).toHaveText('Zeta Bastion');
+  await expect(page.locator('#local-saved .device-tags')).toContainText('#ops');
+
+  await page.route('**/api/auth/me', route => route.fulfill({
+    json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
+  }));
+  await page.route('**/api/servers', route => route.fulfill({ json: cloudServers }));
+  await page.goto('/?lang=zh-CN');
+  const toggle = page.locator('#show-local-devices');
+  const list = page.locator('#server-grid .device-card');
+  const sort = page.locator('#server-sort');
+  await expect(page.locator('#browser-devices')).toHaveCount(0);
+  await expect(sort.locator('option')).toHaveCount(5);
+  expect(await sort.locator('option').evaluateAll(els => els.map(el => (el as HTMLOptionElement).value))).toEqual([
+    'recent', 'updated', 'created', 'expiry', 'name',
+  ]);
+  await expect(toggle).not.toBeChecked();
+  await expect(list).toHaveCount(0);
+  expect(probes).toEqual([]);
+  await toggle.check();
+  await expect(list).toHaveCount(1);
+  await expect(list.locator('.server-card-title')).toHaveText('Zeta Bastion');
+  await expect(list.locator('.device-badge')).toHaveText('本地设备');
+  await expect(list.locator('.device-tags')).toContainText('#ops');
+  await expect(list.locator('[id^="share-"], [id^="clone-"], [id^="edit-"]')).toHaveCount(0);
+  await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
+  expect(probes).toEqual(['HEAD']);
+
+  // Time and alphabetical sorts work across cloud and browser cards.
+  await sort.selectOption('recent');
+  await expect(page.locator('#server-grid .server-card .server-card-title').first()).toHaveText('Zeta Bastion');
+  await sort.selectOption('name');
+  await expect(page.locator('#server-grid .server-card .server-card-title').first()).toHaveText('Alpha Cloud');
+  await sort.selectOption('created');
+  await expect(page.locator('#server-grid .server-card .server-card-title').first()).toHaveText('Zeta Bastion');
+
+  // Search and tag filter include browser device name, host, and tags.
+  await page.selectOption('#server-tag-filter', 'ops');
+  await expect(list).toHaveCount(1);
+  await expect(page.locator('#card-101')).toHaveCount(0);
+  await page.selectOption('#server-tag-filter', '');
+  await page.fill('#server-search', 'other');
+  await expect(list).toHaveCount(0);
+  await page.fill('#server-search', 'Zeta');
+  await expect(list).toHaveCount(1);
+  await page.fill('#server-search', '');
+
+  // Edit from user space, then connect across accounts with the unchanged encrypted credential.
+  await list.locator('.local-saved-edit').click();
+  await page.fill('#device-edit-name', 'Renamed Jump');
+  await page.click('#device-edit-dialog button[type="submit"]');
+  await expect(list.locator('.server-card-title')).toHaveText('Renamed Jump');
+
+  await toggle.uncheck();
+  await expect(list).toHaveCount(0);
   await page.route('**/api/auth/me', route => route.fulfill({
     json: { id: 2, github_id: 2, username: 'second', avatar_url: '' },
   }));
+  await page.route('**/api/servers', route => route.fulfill({ json: [] }));
   await page.reload();
-  await expect(list).toContainText('guest@saved.example:2201');
-  expect(probes).toEqual([]);
-  await page.click('#browser-local summary');
-  await expect(page.locator('#browser-local [data-i18n="local.notDetected"]')).toBeVisible();
-  expect(probes).toEqual(['HEAD']);
-  await expect(page.locator('#browser-local a, #browser-local .local-install')).toHaveCount(0);
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await list.locator('.local-saved-connect').click();
+  await expect.poll(() => logins.length).toBe(2);
+  expect(logins[1]).toMatchObject({ host: 'saved.example', port: 2201, username: 'guest', password: 'browser-test-password' });
+  await expect(page.locator('#tab-bar .tab-label')).toHaveText('Renamed Jump');
+
+  // Cancel delete preserves the card; confirm deletes it permanently.
+  await page.reload();
+  await toggle.check();
+  await list.locator('.local-saved-remove').click();
+  await expect(page.locator('dialog[open]')).toContainText('Renamed Jump');
+  await page.click('dialog[open] .app-dialog__button--cancel');
+  await expect(list).toHaveCount(1);
+  await list.locator('.local-saved-remove').click();
+  await page.click('dialog[open] .app-dialog__button--confirm');
+  await expect(list).toHaveCount(0);
+  await page.reload();
+  await toggle.check();
+  await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
+  await expect(list).toHaveCount(0);
+});
+
+test('legacy remembered anonymous credentials migrate cleanly while unsaved history is dropped', async ({ page }) => {
+  await mockAnonymousSession(page);
+  const logins: Record<string, unknown>[] = [];
+  await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 401, json: {} }));
+  await page.routeWebSocket('**/api/ssh*', socket => {
+    socket.onMessage(data => {
+      if (typeof data !== 'string') return;
+      const config = JSON.parse(data);
+      if (!config.host) return;
+      logins.push(config);
+      socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
+    });
+  });
+  await page.goto('/?lang=zh-CN');
+  await page.evaluate(async () => {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const raw = new TextEncoder().encode(window.location.origin + ':cloudssh');
+    const baseKey = await crypto.subtle.importKey('raw', raw, 'PBKDF2', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+      baseKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']
+    );
+    const payload = JSON.stringify({
+      host: 'legacy.example', port: '2222', username: 'migrated', password: 'legacy-secret', authMethod: 'password',
+    });
+    const enc = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(payload)));
+    const combined = new Uint8Array(salt.length + iv.length + enc.length);
+    combined.set(salt, 0); combined.set(iv, 16); combined.set(enc, 28);
+    let bin = '';
+    for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
+    localStorage.setItem('cloudssh_recent_connections', JSON.stringify([
+      { host: 'legacy.example', port: 2222, username: 'migrated', authMethod: 'password', encryptedCred: btoa(bin) },
+      { host: 'unsaved.example', port: 22, username: 'ignored', authMethod: 'password' },
+    ]));
+  });
+  await page.reload();
+  const cards = page.locator('#local-saved .device-card');
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toContainText('migrated@legacy.example:2222');
+  await expect(page.locator('#local-saved')).not.toContainText('unsaved.example');
+  expect(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'))).toBeNull();
+  await cards.locator('.local-saved-connect').click();
+  await expect.poll(() => logins.length).toBe(1);
+  expect(logins[0]).toMatchObject({ host: 'legacy.example', port: 2222, username: 'migrated', password: 'legacy-secret' });
+});
+
+test('LAN /devices iframe promotes dialogs and active sessions to viewport overlays in user space', async ({ page }) => {
+  await mockAnonymousSession(page);
+  await page.route('**/api/auth/me', route => route.fulfill({
+    json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
+  }));
+  await page.route('**/api/servers', route => route.fulfill({ json: [] }));
+  await page.route(local, route => {
+    if (route.request().method() === 'HEAD') {
+      return route.fulfill({ status: 204, headers: {
+        'Access-Control-Allow-Origin': new URL(page.url()).origin,
+        'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
+        'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards',
+        'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
+      } });
+    }
+    return route.fallback();
+  });
+  await page.route(local + 'devices', route => route.fulfill({ contentType: 'text/html', body: `<script>
+    onmessage = ({ data }) => {
+      if (data?.type === 'cloudssh-local-display') {
+        document.body.id = 'synced';
+        parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, dialog: false, height: 220, span: 1 },
+          new URL(document.referrer).origin);
+      }
+    };
+  </script><body></body>` }));
+  await page.goto('/?lang=zh-CN');
+  await page.check('#show-local-devices');
+  const host = page.locator('#server-local-cards');
+  const frame = page.frameLocator('#server-local-cards iframe');
+  await frame.locator('body#synced').waitFor({ state: 'attached' });
+  await expect(host).not.toHaveClass(/local-device-(dialog|session)/);
+  await frame.locator('body').evaluate(() => {
+    parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, dialog: true, height: 430, span: 1 },
+      new URL(document.referrer).origin);
+  });
+  await expect(host).toHaveClass(/local-device-dialog/);
+  await expect(host).not.toHaveClass(/local-device-session/);
+  await frame.locator('body').evaluate(() => {
+    parent.postMessage({ type: 'cloudssh-local-layout', terminal: true, dialog: false, height: 600, span: 1 },
+      new URL(document.referrer).origin);
+  });
+  await expect(host).toHaveClass(/local-device-session/);
+  await expect(host).not.toHaveClass(/local-device-dialog/);
+  await frame.locator('body').evaluate(() => {
+    parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, dialog: false, height: 220, span: 1 },
+      new URL(document.referrer).origin);
+  });
+  await expect(host).not.toHaveClass(/local-device-(dialog|session)/);
 });
 
 for (const source of ['direct', 'tunnel']) {
@@ -54,7 +259,7 @@ for (const source of ['direct', 'tunnel']) {
         return route.fulfill({ status: 204, headers: {
           'Access-Control-Allow-Origin': new URL(page.url()).origin,
           'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
-          'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong',
+          'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards',
           'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
         } });
       }
@@ -156,13 +361,14 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
   await expect(setup.locator('iframe')).toHaveCount(0);
 });
 
-for (const missing of ['browser-key', 'early-pong']) {
+for (const missing of ['browser-key', 'early-pong', 'device-cards']) {
   test(`a local component without ${missing} support prompts to update before connecting`, async ({ page }) => {
     await page.route(local, route => route.fulfill({ status: 204, headers: {
       'Access-Control-Allow-Origin': new URL(page.url()).origin,
       'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
       'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
-      ...(missing === 'browser-key' ? { 'X-CloudSSH-Features': 'early-pong' } : { 'X-CloudSSH-Credentials': 'browser-key' }),
+      'X-CloudSSH-Features': ['early-pong', 'device-cards'].filter(value => value !== missing).join(' '),
+      ...(missing === 'browser-key' ? {} : { 'X-CloudSSH-Credentials': 'browser-key' }),
     } }));
     await openAddServer(page);
     await page.click('#modal-transport-tab-local');

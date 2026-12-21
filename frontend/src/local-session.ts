@@ -4,9 +4,10 @@ import { setLocale, t } from './i18n';
 import { confirmAction, notify } from './ui-feedback';
 import { applyBuiltInTheme, isBuiltInTheme } from './theme';
 
-// Defined only by the companion build. A URL, fragment or server config cannot switch modes.
-declare const __CLOUDSSH_LOCAL__: boolean;
-export const LOCAL_APP = typeof __CLOUDSSH_LOCAL__ !== 'undefined' && __CLOUDSSH_LOCAL__;
+import { LOCAL_APP } from './local-platform';
+
+export { LOCAL_APP };
+export const LOCAL_CARDS = LOCAL_APP && location.pathname === '/devices';
 
 export interface SessionSocket {
   readyState: number;
@@ -27,21 +28,29 @@ export function initLocalFrame(preview?: HTMLElement): void {
   const site = new URL(document.referrer).origin;
   if (!window.isSecureContext || window.parent !== window.top) throw new Error('Invalid local context');
   document.documentElement.classList.add('local-embedded');
+  if (LOCAL_CARDS) document.documentElement.classList.add('local-cards');
   const surface = preview ?? document.querySelector<HTMLElement>('#auth-section main')!;
   // Measure only after the parent's theme and locale arrive. A fallback
   // height during bootstrap would briefly resize the whole server dialog.
   let synchronized = false;
+  let columns = 1;
   const report = () => {
     if (!synchronized) return;
     const terminal = document.body.classList.contains('terminal-active');
+    const dialog = Boolean(document.querySelector('dialog[open]'));
+    // Negotiate only a bounded grid span. The parent cannot read card data.
+    const span = LOCAL_CARDS ? Math.min(columns,
+      Math.max(1, document.querySelectorAll('#local-saved .device-card').length)) : 1;
+    if (LOCAL_CARDS) document.documentElement.style.setProperty('--device-columns', String(span));
     const measured = surface.getBoundingClientRect().height;
-    if (!terminal && !measured) return;
+    if (!terminal && !dialog && !measured) return;
     const formHeight = measured || 400;
-    const height = document.querySelector('dialog[open]') ? Math.max(formHeight, 430) : formHeight;
-    window.parent.postMessage({ type: 'cloudssh-local-layout', terminal, height }, site);
+    const height = dialog ? Math.max(formHeight, 430) : formHeight;
+    window.parent.postMessage({ type: 'cloudssh-local-layout', terminal, dialog, height, span }, site);
   };
   const layout = new ResizeObserver(report);
   layout.observe(surface);
+  if (LOCAL_CARDS) new MutationObserver(report).observe(surface, { childList: true, subtree: true });
   new MutationObserver(report).observe(document.body, { attributes: true, attributeFilter: ['class'] });
   new MutationObserver(report).observe(document.body, {
     subtree: true, attributes: true, attributeFilter: ['open'],
@@ -49,6 +58,9 @@ export function initLocalFrame(preview?: HTMLElement): void {
   window.addEventListener('message', event => {
     if (event.source !== window.parent || event.origin !== site ||
         event.data?.type !== 'cloudssh-local-display') return;
+    if (LOCAL_CARDS && [1, 2, 3].includes(event.data.columns)) {
+      columns = event.data.columns;
+    }
     const theme = event.data.theme;
     if (typeof theme === 'string' && isBuiltInTheme(theme)) applyBuiltInTheme(theme);
     const locale = event.data.locale;
