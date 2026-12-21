@@ -90,13 +90,23 @@ try {
       await page.fill('#username', username);
       await page.click('#auth-tab-key');
       await page.fill('#private-key', readFileSync(join(temp, 'client'), 'utf8'));
+      if (embedded) await root.fill('#server-name', 'Draft before verification');
       await page.click('#connect-btn');
       await page.waitForSelector('dialog[open] .app-dialog__button--confirm');
       const fingerprint = execFileSync('ssh-keygen', ['-lf', join(temp, 'host.pub')], { encoding: 'utf8' }).split(' ')[1];
       assert.ok((await page.locator('dialog[open]').innerText()).includes(fingerprint));
-      await page.click('.app-dialog__button--cancel');
+      if (embedded) {
+        // Before handoff the dialog belongs to the frame. The surrounding form must
+        // yield its scrollport so both trust actions are reachable without forcing clicks.
+        await root.locator('#server-modal.local-device-dialog').waitFor();
+        assert.equal(await root.isVisible('#server-name'), false);
+      }
+      await page.click('dialog[open] .app-dialog__button--cancel');
       if (embedded) {
         await page.waitForSelector('dialog[open]', { state: 'detached' });
+        await root.locator('#server-name').waitFor();
+        assert.equal(await root.inputValue('#server-name'), 'Draft before verification');
+        assert.equal(await page.inputValue('#host'), '192.168.1.77');
         assert.equal(await root.locator('#tab-bar .tab-item').count(), 0);
       } else {
         await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });

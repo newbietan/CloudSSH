@@ -270,19 +270,22 @@ dialog.app-modal.local-device-session .app-modal__panel {
   padding: 0;
   border-radius: 0;
 }
-.local-device-session #server-kind-switch,
-.local-device-session .server-identity-fields,
-.local-device-session #server-transport-selector,
-.local-device-session .local-device-status,
-.local-device-dialog .local-device-status,
+/* An iframe's native dialog cannot escape the parent form's scrollport.
+   Reserve the bounded panel for the same frame until the prompt closes. */
+:is(#server-modal.local-device-mode, dialog.app-modal).local-device-dialog > .app-modal__panel {
+  display: flex;
+  flex-direction: column;
+  height: var(--local-start-height, 36rem);
+}
+#server-modal.local-device-mode:is(.local-device-session, .local-device-dialog)
+  :is(#server-kind-switch, .server-identity-fields, #server-transport-selector),
+:is(.local-device-session, .local-device-dialog) .local-device-status,
 #server-modal.local-device-session .server-modal-header,
 dialog.app-modal.local-device-session .app-modal__header { display: none; }
-#server-modal.local-device-session .server-modal-fields,
-.local-device-session #server-local-device,
-.local-device-session .local-device,
-.local-device-session .local-device > div:not(.local-device-status),
-.local-device-dialog .local-device,
-.local-device-dialog .local-device > div:not(.local-device-status) {
+#server-modal.local-device-mode:is(.local-device-session, .local-device-dialog)
+  :is(.server-modal-fields, #server-local-device),
+:is(.local-device-session, .local-device-dialog) .local-device,
+:is(.local-device-session, .local-device-dialog) .local-device > div:not(.local-device-status) {
   flex: 1;
   display: flex;
   flex-direction: column;

@@ -390,7 +390,9 @@ export function mountLocalDevice(
         frame.inert = false;
       });
     }
-    const overlayDialog = cards && !data.terminal && data.dialog === true;
+    // A pre-handoff trust or key prompt lives in the iframe, not the terminal.
+    // Give it the visible panel even when the surrounding form is scrolled.
+    const overlayDialog = !data.terminal && data.dialog === true;
     modal.classList.toggle('local-device-session', data.terminal);
     modal.classList.toggle('local-device-dialog', overlayDialog);
     if (data.terminal || overlayDialog) {
