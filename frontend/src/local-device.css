@@ -60,7 +60,67 @@ html:has(#local-saved-list), body:has(#local-saved-list) {
   padding-top: 16px;
 }
 .local-install select { font-size: 13px; }
-.local-device-frame { display: block; width: 100%; border: 0; border-radius: 8px; }
+.local-device-content { position: relative; min-width: 0; }
+.local-device-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 8px;
+  transition: opacity var(--motion-fast) ease-out;
+}
+/* Unlike display:none, an inert off-flow frame gets the final viewport width.
+   It can measure its responsive form without moving the outer dialog. */
+.local-device-frame[inert] {
+  position: absolute;
+  inset: 0 0 auto;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Keep both the dialog and the transport tabs anchored until we have a form
+   or a definite offline result. Never constrain terminal / fullscreen mode. */
+#server-modal.local-device-mode:not(.local-device-session) .server-modal-fields { flex: 1 1 auto; }
+#server-modal.local-device-pending .server-modal-panel { height: var(--local-start-height); }
+#server-modal.local-device-pending #server-transport-selector { max-width: var(--local-tab-width); }
+#server-modal.local-device-pending #server-local-device {
+  translate: 0 var(--local-tab-inset);
+  --local-placeholder: color-mix(in srgb, var(--on-surface) 7%, transparent);
+}
+#server-modal.local-device-pending #server-local-device::before,
+#server-modal.local-device-pending .local-device-content::before {
+  content: '';
+  display: block;
+  height: 38px;
+  border-radius: var(--control-radius);
+  background: var(--local-placeholder);
+  pointer-events: none;
+}
+#server-modal.local-device-pending #server-local-device::before {
+  position: absolute;
+  bottom: calc(100% + 24px);
+  width: 100%;
+  max-height: max(0px, var(--local-tab-inset) - 24px);
+}
+#server-modal.local-device-pending .local-device-content::before {
+  box-shadow: 0 54px var(--local-placeholder);
+}
+@media (min-width: 900px) {
+  #server-modal.local-device-pending #server-local-device::before,
+  #server-modal.local-device-pending .local-device-content::before {
+    mask-image: linear-gradient(to right, #000 calc(50% - 12px), transparent calc(50% - 12px),
+      transparent calc(50% + 12px), #000 calc(50% + 12px));
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #server-modal.local-device-mode:not(.local-device-pending, .local-device-session) .server-modal-panel {
+    interpolate-size: allow-keywords;
+    transition: height var(--motion-normal) ease-out;
+  }
+  #server-modal.local-device-mode:not(.local-device-pending, .local-device-session) #server-local-device {
+    transition: translate var(--motion-normal) ease-out;
+  }
+}
 
 /* The SSH session remains inside its original isolated document. */
 #server-modal.local-device-session,
@@ -101,7 +161,11 @@ dialog.app-modal.local-device-session .app-modal__panel {
 .local-device-session .local-device-frame { flex: 1; min-height: 0; border-radius: 0; }
 
 /* Compact form in the local document. Keep it usable independently at /. */
+html.local-embedded:not(.local-display-ready) *,
+html.local-embedded:not(.local-display-ready) *::before,
+html.local-embedded:not(.local-display-ready) *::after { transition: none !important; }
 html.local-embedded #auth-section {
+  animation: none;
   min-height: 0;
   height: auto;
   padding: 0;

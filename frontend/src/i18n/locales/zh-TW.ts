@@ -10,7 +10,7 @@ export const zhTW = {
   'local.platform': '系統和處理器',
   'local.download': '下載 {name}',
   'local.find': '在最近成功的建置中下載 {name}',
-  'local.rememberPassword': '在此瀏覽器加密儲存密碼',
+  'local.rememberPassword': '記住裝置',
   'local.rememberKey': '在此瀏覽器加密儲存私鑰',
   'local.rememberDevice': '在此瀏覽器儲存裝置',
   'local.useNew': '已選加密憑證 · 改為手動輸入',

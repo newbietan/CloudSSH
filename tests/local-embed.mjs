@@ -71,6 +71,8 @@ export async function openEmbedded(page, index = 0) {
   const device = page.frame({ url: 'http://127.0.0.1:37629/' });
   assert.ok(device);
   await device.waitForSelector('#host');
+  assert.equal(await device.locator('label[for="remember-me"]').textContent(), 'Remember device');
+  assert.equal(await device.locator('#auth-section').evaluate(el => getComputedStyle(el).animationName), 'none');
   assert.equal(await device.inputValue('#host'), '');
   assert.equal(await device.inputValue('#username'), '');
   assert.equal(await device.locator('dialog[open]').count(), 0);

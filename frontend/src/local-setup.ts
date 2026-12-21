@@ -58,6 +58,7 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
   retry.className = 'cyber-button px-3 py-2 text-primary text-xs';
   bar.append(status, retry);
   const content = document.createElement('div');
+  content.className = 'local-device-content';
   container.classList.add('local-device');
   container.replaceChildren(bar, content);
   let pending: AbortController | undefined;
@@ -66,8 +67,15 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
   let online = false;
   let checking = false;
   let lastCheck = 0;
+  let displaySent = false;
+  let reveal = 0;
 
   function show(key: TranslationKey, ready = false): void {
+    container.setAttribute('aria-busy', String(key === 'local.checking'));
+    if (key !== 'local.checking') {
+      modal.classList.remove('local-device-pending');
+      container.style.removeProperty('min-height');
+    }
     status.dataset.i18n = key;
     status.textContent = t(key);
     bar.classList.toggle('is-online', ready);
@@ -77,6 +85,9 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
 
   function removeFrame(): void {
     clearTimeout(timeout);
+    cancelAnimationFrame(reveal);
+    reveal = 0;
+    displaySent = false;
     frame?.remove();
     frame = undefined;
     if (preview) return;
@@ -95,15 +106,23 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
   }
 
   window.addEventListener('message', event => {
-    if (!frame || event.origin !== LOCAL_ORIGIN || event.source !== frame.contentWindow) return;
+    if (!frame || !displaySent || event.origin !== LOCAL_ORIGIN || event.source !== frame.contentWindow) return;
     const data = event.data;
     if (data?.type !== 'cloudssh-local-layout' || typeof data.terminal !== 'boolean' ||
         !Number.isFinite(data.height)) return;
     clearTimeout(timeout);
-    checking = false;
-    online = true;
-    show('local.ready', true);
-    frame.hidden = false;
+    // Lay out the frame at its actual width before revealing it. Coalesce any
+    // initial reports from older companions into a single visible commit.
+    if (!online && !reveal) {
+      reveal = requestAnimationFrame(() => {
+        reveal = 0;
+        if (!frame || events.signal.aborted) return;
+        checking = false;
+        online = true;
+        show('local.ready', true);
+        frame.inert = false;
+      });
+    }
     frame.style.height = preview ? `${Math.max(40, Math.min(260, Math.ceil(data.height)))}px` :
       `${Math.max(240, Math.min(1400, Math.ceil(data.height)))}px`;
     if (preview) return;
@@ -118,6 +137,8 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
     checking = true;
     lastCheck = Date.now();
     if (!online) {
+      // Preserve the existing offline card while checking again on focus or retry.
+      if (content.firstChild) container.style.minHeight = `${container.offsetHeight}px`;
       show('local.checking');
       content.replaceChildren();
     }
@@ -141,12 +162,14 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
       frame = document.createElement('iframe');
       frame.title = t(preview ? 'local.saved' : 'local.title');
       frame.className = 'local-device-frame';
-      frame.hidden = true;
+      frame.inert = true;
       frame.referrerPolicy = 'origin';
       frame.sandbox.add('allow-scripts', 'allow-same-origin');
       if (!preview) frame.sandbox.add('allow-forms', 'allow-downloads');
       frame.src = LOCAL_ORIGIN + (preview ? '/saved' : '/');
-      frame.addEventListener('load', () => {
+      frame.addEventListener('load', event => {
+        if (event.target !== frame) return;
+        displaySent = true;
         // Allowlisted display preferences only. No credentials, account, target or custom CSS.
         const theme = document.documentElement.dataset.theme ?? '';
         frame?.contentWindow?.postMessage({
@@ -172,6 +195,8 @@ export function mountLocalDevice(container: HTMLElement, modal: HTMLElement, pre
     events.abort();
     pending?.abort();
     removeFrame();
+    container.removeAttribute('aria-busy');
+    container.style.removeProperty('min-height');
     container.replaceChildren();
   };
 }

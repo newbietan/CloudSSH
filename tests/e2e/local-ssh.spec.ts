@@ -44,6 +44,81 @@ test('browser group is read-only across accounts and excludes ordinary recent en
   await expect(page.locator('#browser-local a, #browser-local .local-install')).toHaveCount(0);
 });
 
+for (const source of ['direct', 'tunnel']) {
+  test(`local switch from ${source} keeps its geometry until the frame is ready`, async ({ page }) => {
+    let allowProbe!: () => void;
+    const pending = new Promise<void>(resolve => { allowProbe = resolve; });
+    await page.route(local, async route => {
+      if (route.request().method() === 'HEAD') {
+        await pending;
+        return route.fulfill({ status: 204, headers: {
+          'Access-Control-Allow-Origin': new URL(page.url()).origin,
+          'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault',
+          'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
+        } });
+      }
+      return route.fulfill({ contentType: 'text/html', body: `<script>
+        onmessage = ({ data }) => {
+          if (data?.type === 'cloudssh-local-display') document.body.id = 'synced';
+        };
+      </script><body></body>` });
+    });
+    await openAddServer(page);
+    await page.click('#modal-transport-tab-' + source);
+    const measure = () => page.evaluate(() => {
+      const panel = document.querySelector('.server-modal-panel')!.getBoundingClientRect();
+      const tab = document.querySelector('#modal-transport-tab-local')!.getBoundingClientRect();
+      const fields = document.querySelector('.server-modal-fields')!.getBoundingClientRect();
+      return { height: Math.round(panel.height), y: Math.round(tab.y), clipped: tab.bottom > fields.bottom };
+    });
+    const before = await measure();
+    await page.click('#modal-transport-tab-local');
+    const during = await measure();
+    allowProbe();
+    expect(during).toEqual(before);
+    const frame = page.frameLocator('.local-device-frame');
+    await frame.locator('body#synced').waitFor({ state: 'attached' });
+    const element = page.locator('.local-device-frame');
+    await expect(element).toBeHidden();
+    expect(await element.evaluate(el => el.getBoundingClientRect().width)).toBeGreaterThan(500);
+    expect(await measure()).toEqual(before);
+    await frame.locator('body').evaluate(() => {
+      parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, height: 280 },
+        new URL(document.referrer).origin);
+    });
+    await expect(element).toBeVisible();
+    await expect(element).toHaveCSS('height', '280px');
+    await expect(page.locator('#server-local-content')).toHaveAttribute('aria-busy', 'false');
+    await page.click('#modal-transport-tab-direct');
+    await expect(element).toHaveCount(0);
+    await expect(page.locator('#server-host')).toBeEnabled();
+  });
+}
+
+test('cancelling an outstanding local check restores the draft without a late panel swap', async ({ page }) => {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route(local, async route => {
+    await pending;
+    await route.abort();
+  });
+  await openAddServer(page);
+  await page.fill('#server-host', 'draft.example');
+  const probing = page.waitForRequest(request => request.url() === local);
+  await page.click('#modal-transport-tab-local');
+  await probing;
+  await expect(page.locator('#server-local-content')).toHaveAttribute('aria-busy', 'true');
+  await expect(page.locator('#server-submit-btn')).toBeDisabled();
+  await page.click('#modal-transport-tab-tunnel');
+  release();
+  await expect(page.locator('#modal-transport-tab-tunnel')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#server-local-content')).toBeEmpty();
+  await expect(page.locator('#server-local-device')).toBeHidden();
+  await expect(page.locator('#server-modal')).not.toHaveClass(/local-device-/);
+  await page.click('#modal-transport-tab-direct');
+  await expect(page.locator('#server-host')).toHaveValue('draft.example');
+});
+
 test('only an explicit Local Devices selection probes loopback; setup has all six packages', async ({ page }) => {
   const methods: string[] = [];
   await page.route(local, route => { methods.push(route.request().method()); return route.abort(); });

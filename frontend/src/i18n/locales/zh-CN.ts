@@ -10,7 +10,7 @@ export const zhCN = {
   'local.platform': '系统和处理器',
   'local.download': '下载 {name}',
   'local.find': '在最近成功的构建中下载 {name}',
-  'local.rememberPassword': '在此浏览器加密保存密码',
+  'local.rememberPassword': '记住设备',
   'local.rememberKey': '在此浏览器加密保存私钥',
   'local.rememberDevice': '在此浏览器保存设备',
   'local.useNew': '已选加密凭据 · 改为手动输入',

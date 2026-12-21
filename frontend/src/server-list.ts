@@ -1734,12 +1734,22 @@ export class ServerList {
     // Only the tab strip changes parents. The cloud draft stays in a disabled fieldset; the
     // local device owns a separate form, credential fields and submit handler.
     this.resetKeyPicker?.();
-    local.prepend(document.getElementById('server-transport-selector')!);
+    const selector = document.getElementById('server-transport-selector')!;
+    const fields = modal.querySelector<HTMLElement>('.server-modal-fields')!;
+    // Reserve the actual dialog geometry while the loopback document loads.
+    // The selector otherwise jumps over the name/tag row when reparented.
+    const panel = modal.querySelector<HTMLElement>('.server-modal-panel')!;
+    const strip = selector.getBoundingClientRect();
+    const inset = strip.top - ssh.getBoundingClientRect().top - fields.scrollTop;
+    modal.style.setProperty('--local-tab-width', `${strip.width}px`);
+    modal.style.setProperty('--local-start-height', `${panel.getBoundingClientRect().height}px`);
+    modal.style.setProperty('--local-tab-inset', `${Math.max(0, inset)}px`);
+    local.prepend(selector);
     local.hidden = false;
     ssh.disabled = true;
     ssh.classList.add('hidden');
-    modal.classList.add('local-device-mode');
-    modal.querySelector<HTMLElement>('.server-modal-fields')!.scrollTop = 0;
+    modal.classList.add('local-device-mode', 'local-device-pending');
+    fields.scrollTop = 0;
     this.selectTransportTab('local');
     this.unmountDevice = mountLocalDevice(document.getElementById('server-local-content')!, modal);
     this.syncModalSubmit();
@@ -1755,7 +1765,11 @@ export class ServerList {
       document.getElementById('server-transport-selector')!
     );
     document.getElementById('server-local-device')!.hidden = true;
-    document.getElementById('server-modal')!.classList.remove('local-device-mode');
+    const modal = document.getElementById('server-modal')!;
+    modal.classList.remove('local-device-mode', 'local-device-pending');
+    modal.style.removeProperty('--local-start-height');
+    modal.style.removeProperty('--local-tab-inset');
+    modal.style.removeProperty('--local-tab-width');
     ssh.classList.remove('hidden');
     ssh.disabled = false;
     this.selectTransportTab(this.modalTransportMode);

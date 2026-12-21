@@ -12,7 +12,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'local.platform': 'Operating system and processor',
   'local.download': 'Download {name}',
   'local.find': 'Find {name} in the latest successful build',
-  'local.rememberPassword': 'Encrypt and save password in this browser',
+  'local.rememberPassword': 'Remember device',
   'local.rememberKey': 'Encrypt and save private key in this browser',
   'local.rememberDevice': 'Save device in this browser',
   'local.useNew': 'Saved credential selected · Enter manually instead',

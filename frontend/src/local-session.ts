@@ -28,9 +28,15 @@ export function initLocalFrame(preview?: HTMLElement): void {
   if (!window.isSecureContext || window.parent !== window.top) throw new Error('Invalid local context');
   document.documentElement.classList.add('local-embedded');
   const surface = preview ?? document.querySelector<HTMLElement>('#auth-section main')!;
+  // Measure only after the parent's theme and locale arrive. A fallback
+  // height during bootstrap would briefly resize the whole server dialog.
+  let synchronized = false;
   const report = () => {
+    if (!synchronized) return;
     const terminal = document.body.classList.contains('terminal-active');
-    const formHeight = surface.getBoundingClientRect().height || 400;
+    const measured = surface.getBoundingClientRect().height;
+    if (!terminal && !measured) return;
+    const formHeight = measured || 400;
     const height = document.querySelector('dialog[open]') ? Math.max(formHeight, 430) : formHeight;
     window.parent.postMessage({ type: 'cloudssh-local-layout', terminal, height }, site);
   };
@@ -49,10 +55,12 @@ export function initLocalFrame(preview?: HTMLElement): void {
     if (locale === 'zh-CN' || locale === 'zh-TW' || locale === 'en-US') {
       setLocale(locale, { persist: false });
     }
+    synchronized = true;
     report();
+    // The layout read above applies initial theme styles without tweening
+    // from the independent loopback page's previous appearance.
+    document.documentElement.classList.add('local-display-ready');
   });
-
-  report();
 }
 
 class Channel implements SessionSocket {
