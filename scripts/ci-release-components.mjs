@@ -2,11 +2,11 @@
 // never check out test, install dependencies, unpack arbitrary paths or run an installer.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { rdpConnectorTag } from './component-build-id.js';
+import { rdpBuildId } from './component-build-id.js';
 
 const repo = 'newbietan/CloudSSH';
 const web = `https://github.com/${repo}`;
@@ -16,14 +16,17 @@ const maxBuffer = 32 * 1024 * 1024;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const manifest = entries => entries.map(([name, hash]) => `${hash}  ${name}\n`).join('');
 
-async function api(path, allowMissing = false) {
+async function api(path, method = 'GET', data) {
   const response = await fetch(`https://api.github.com/repos/${repo}/${path}`, {
-    headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json' },
+    method, body: JSON.stringify(data),
+    headers: {
+      Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
+    },
     redirect: 'error', signal: AbortSignal.timeout(30_000),
   });
-  if (allowMissing && response.status === 404) return null;
-  if (!response.ok) throw Error(`${path}: HTTP ${response.status}`);
-  return response.json();
+  if (!response.ok) throw Error(`${method} ${path}: HTTP ${response.status}`);
+  return response.status === 204 ? null : response.json();
 }
 
 export function artifactFor(artifacts, name, run, sha, branch) {
@@ -94,8 +97,8 @@ async function prepare(dir, env) {
   return { id, packages, windows };
 }
 
-// Existing tags are immutable. Different test run numbers, compiler versions and ZIP
-// timestamps can change the bytes; verify the published set against its OWN manifest.
+// The same build can be packaged with different ZIP timestamps or run numbers.
+// Validate its published files against their own manifest before deciding to reuse it.
 export function verifyRelease(release, tag, files) {
   const assets = release.assets;
   if (release.tag_name !== tag || release.draft || release.prerelease || assets.length !== files.length + 1 ||
@@ -109,36 +112,117 @@ export function verifyRelease(release, tag, files) {
   }
 }
 
-// Only the public title is date-based. Same-day builds still have distinct content tags.
-export function localReleaseTitle(now = new Date()) {
-  const date = now.toLocaleDateString('zh-CN', {
-    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-  });
-  return `CloudSSH Local v${date.replace(/\D/g, '')}`;
+// These two public releases already exist. Never create a release, delete a release,
+// move a Git ref, or guess at another release if one of the two is missing.
+const localTag = 'cloudssh-local';
+const rdpTag = 'rdp-connector-v3'; // Deployed Workers already use this path.
+const marker = id => `<!-- cloudssh-checksums:${id} -->`;
+const asset = (release, name) => release.assets.find(a => a.name === name);
+
+export function releasePair(releases) {
+  const pair = [rdpTag, localTag].map(tag => releases.find(r => r.tag_name === tag));
+  if (releases.length !== 2 || pair.some(r => !r || r.draft || r.prerelease || r.immutable)) {
+    throw Error('Expected exactly two editable public releases: cloudssh-local and rdp-connector-v3');
+  }
+  return pair;
 }
 
-async function publish(dir, tag, packages, title, instructions, doc, run, latest) {
-  const files = packages.map(([file]) => file);
-  const endpoint = `releases/tags/${tag}`;
-  let release = await api(endpoint, true);
-  if (!release) {
-    if (await api(`git/ref/tags/${tag}`, true)) throw Error(`Tag already exists without release: ${tag}`);
-    const sha = process.env.GITHUB_SHA;
-    const notes = `${instructions}\n\n安装前请使用 SHA256SUMS 校验 ZIP。` +
-      `\n\n[安装与更新说明](${web}/blob/${sha}/docs/${doc}.md) · [源码](${web}/commit/${sha}) · [官方构建](${web}/actions/runs/${run})`;
-    writeFileSync(join(dir, 'SHA256SUMS'), manifest(packages));
-    execFileSync('gh', ['release', 'create', tag, '--repo', repo, '--target', sha,
-      '--title', title, '--notes', notes, `--latest=${latest}`,
-      ...files, 'SHA256SUMS'], { cwd: dir, stdio: 'inherit' });
-    release = await api(endpoint);
-    for (const [file, hash] of packages) {
-      if (!release.assets.some(a => a.name === file && a.digest === `sha256:${hash}`)) {
-        throw Error(`Uploaded asset digest mismatch: ${file}`);
-      }
+function githubStore(dir) {
+  return {
+    read: id => api(`releases/${id}`),
+    rename: (id, name) => api(`releases/assets/${id}`, 'PATCH', { name }),
+    remove: id => api(`releases/assets/${id}`, 'DELETE'),
+    edit: (id, data) => api(`releases/${id}`, 'PATCH', data),
+    upload(tag, names) {
+      for (const name of names) copyFileSync(join(dir, name), join(dir, 'next-' + name));
+      execFileSync('gh', ['release', 'upload', tag, '--repo', repo, ...names.map(name => 'next-' + name)],
+        { cwd: dir, stdio: 'inherit' });
+    },
+  };
+}
+
+// GitHub has no atomic multi-file swap. Keep originals until the new files have
+// been checked AND the new SHA256SUMS asset ID has been committed in the notes.
+// The checksum backup is always the last backup removed after a successful swap.
+async function recover(store, release, names) {
+  const checksums = asset(release, 'SHA256SUMS');
+  const committed = asset(release, 'previous-SHA256SUMS') && checksums &&
+    release.body?.includes(marker(checksums.id));
+  // Never discard the only good copy if a previous run or a manual edit left a damaged set.
+  const restored = names.map(name => {
+    const original = !committed && asset(release, 'previous-' + name);
+    return { ...(original || asset(release, name)), name };
+  });
+  verifyRelease({ ...release, assets: restored }, release.tag_name, names.slice(0, -1));
+  for (const name of names) {
+    const backup = asset(release, 'previous-' + name);
+    if (!backup) continue;
+    if (committed) {
+      await store.remove(backup.id);
+    } else {
+      const current = asset(release, name);
+      if (current) await store.remove(current.id);
+      await store.rename(backup.id, name);
     }
   }
+  for (const name of names) {
+    const pending = asset(release, 'next-' + name);
+    if (pending) await store.remove(pending.id);
+  }
+}
+
+export async function updateRelease(store, release, packages, build, title, notes) {
+  const { id, tag_name: tag } = release;
+  const files = packages.map(([file]) => file);
+  const entries = [...packages, ['SHA256SUMS', sha256(manifest(packages))]];
+  const names = entries.map(([name]) => name);
+  const buildInfo = `构建标识：\`${build}\``;
+  // A cancelled previous job may have stopped at any point during the swap.
+  if (release.assets.some(a => /^(next|previous)-/.test(a.name))) {
+    await recover(store, release, names);
+    release = await store.read(id);
+  }
   verifyRelease(release, tag, files);
-  const message = `Verified [${tag}](${web}/releases/tag/${tag})`;
+  if (release.body?.includes(buildInfo)) return false;
+
+  try {
+    await store.upload(tag, names);
+    const staged = await store.read(id);
+    for (const [name, hash] of entries) {
+      const next = asset(staged, 'next-' + name);
+      if (next?.state !== 'uploaded' || next.digest !== `sha256:${hash}` ||
+          asset(staged, name)?.id !== asset(release, name).id) {
+        throw Error(`Staged file mismatch or concurrent change: ${name}`);
+      }
+    }
+    for (const name of names) {
+      await store.rename(asset(release, name).id, 'previous-' + name);
+      await store.rename(asset(staged, 'next-' + name).id, name);
+    }
+    const swapped = await store.read(id);
+    const live = swapped.assets.filter(a => names.includes(a.name));
+    verifyRelease({ ...swapped, assets: live }, tag, files);
+    for (const [name, hash] of entries) {
+      if (asset(swapped, name).digest !== `sha256:${hash}`) throw Error(`Published file mismatch: ${name}`);
+    }
+    const receipt = marker(asset(swapped, 'SHA256SUMS').id);
+    await store.edit(id, { name: title, body: `${notes}\n\n${buildInfo}\n\n${receipt}` });
+  } finally {
+    await recover(store, await store.read(id), names);
+  }
+  const published = await store.read(id);
+  verifyRelease(published, tag, files);
+  if (!published.body?.includes(buildInfo)) throw Error(`Release update not committed: ${tag}`);
+  return true;
+}
+
+async function publish(dir, release, packages, build, title, instructions, doc, run) {
+  const sha = process.env.GITHUB_SHA;
+  const notes = `${instructions}\n\n安装前请使用 SHA256SUMS 校验 ZIP。` +
+    `\n\n[安装与更新说明](${web}/blob/${sha}/docs/${doc}.md) · [源码](${web}/commit/${sha}) · [官方构建](${web}/actions/runs/${run})`;
+  writeFileSync(join(dir, 'SHA256SUMS'), manifest(packages));
+  const changed = await updateRelease(githubStore(dir), release, packages, build, title, notes);
+  const message = `${changed ? 'Updated' : 'Reused'} [${title}](${web}/releases/tag/${release.tag_name}) · ${build}`;
   console.log(message);
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${message}\n`);
 }
@@ -150,20 +234,18 @@ async function main(env) {
       execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== env.GITHUB_SHA) {
     throw Error('Expected verified main push and test run metadata');
   }
-  const mainRef = await api('git/ref/heads/main');
-  if (mainRef.object?.sha !== env.GITHUB_SHA) throw Error('Refusing to publish a superseded main push');
   const dir = mkdtempSync(join(tmpdir(), 'cloudssh-release-'));
   try {
     const { id, packages, windows } = await prepare(dir, env);
-    const version = JSON.parse(readFileSync('package.json', 'utf8')).version;
-    // Only Local owns /releases/latest, for universal downloads from self-hosted sites.
-    await publish(dir, rdpConnectorTag(), windows, `CloudSSH RDP Connector · Windows x64 (v${version})`,
+    const mainRef = await api('git/ref/heads/main');
+    if (mainRef.object?.sha !== env.GITHUB_SHA) throw Error('Refusing to publish a superseded main push');
+    const [rdp, local] = releasePair(await api('releases?per_page=3'));
+    await publish(dir, rdp, windows, rdpBuildId(), 'CloudSSH RDP Connector (Windows x64)',
       '通用安装包不含设备授权。配置新设备时，请从站内 WebRTC 直连配置下载专用 ZIP。',
-      'rdp-peer', env.GITHUB_RUN_ID, false);
-    await publish(dir, `cloudssh-local-${id}`, packages, localReleaseTitle(),
-      `适用于 CloudSSH v${version}，构建标识：\`${id}\`。\n\n` +
+      'rdp-peer', env.GITHUB_RUN_ID);
+    await publish(dir, local, packages, id, 'CloudSSH Local',
       '通用本地 SSH / SFTP 组件。macOS 请选择 darwin；Apple 芯片选 arm64，Intel / AMD x64 选 amd64。升级前请结束本地会话。',
-      'local-ssh', env.TESTED_RUN_ID, true);
+      'local-ssh', env.TESTED_RUN_ID);
     appendFileSync(env.GITHUB_OUTPUT, `local_id=${id}\n`);
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -21,14 +21,13 @@ function componentBuildId(service, assets, prefix) {
 
 exports.localBuildId = (service, assets) => componentBuildId(service, assets, 'web');
 
-// Pin Worker downloads to the matching installer, not GitHub's shared latest release.
-// A clean frontend/Worker build can derive this tag without Go, Git or network access.
-exports.rdpConnectorTag = (root = join(__dirname, '..')) => {
+// Skip replacements when only the site changed, regardless of ZIP timestamps.
+exports.rdpBuildId = (root = join(__dirname, '..')) => {
   const packaging = new Map();
   for (const path of ['LICENSE', 'NOTICE', 'scripts/build-rdp-peer.sh', 'scripts/package-rdp-connector.sh']) {
     packaging.set(path, readFileSync(join(root, path), 'utf8').replace(/\r\n/g, '\n'));
   }
-  return 'rdp-connector-' + componentBuildId(join(root, 'tools/rdp-peer'), packaging, 'package');
+  return componentBuildId(join(root, 'tools/rdp-peer'), packaging, 'package');
 };
 
 // Only official builds have a common ordering. Never order opaque hashes or

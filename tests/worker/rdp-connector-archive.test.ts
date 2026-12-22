@@ -3,12 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   RDP_CLIENT_REVISION,
   RDP_CONNECTOR_BINDING_FILENAME,
+  RDP_CONNECTOR_DOWNLOAD,
   RDP_CONNECTOR_MAX_DOWNLOAD,
   rdpConnectorSetupFilename,
 } from '../../src/rdp-schema';
 import type { Env } from '../../src/types';
 import { inspectRdpConnectorArchive, personalRdpConnectorArchive } from '../../src/worker/rdp-connector-archive';
-import { downloadRdpConnector, RDP_CONNECTOR_DOWNLOAD } from '../../src/worker/rdp-connector-download';
+import { downloadRdpConnector } from '../../src/worker/rdp-connector-download';
 import { handleRdp, type RdpAssets } from '../../src/worker/rdp-routes';
 import { githubSessionCookie } from './github-session-fixture';
 

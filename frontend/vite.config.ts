@@ -20,7 +20,7 @@ function localBuildInfo(): Plugin {
         }
       );
       const build = JSON.parse(stdout);
-      const published = process.env.CLOUDSSH_LOCAL_RELEASE_ID;
+      const published = process.env.CLOUDSSH_LOCAL_PUBLISHED_BUILD;
       if (published !== undefined && build.id !== published) {
         throw new Error('The website and published CloudSSH Local build IDs differ.');
       }
@@ -45,8 +45,9 @@ export default defineConfig(({ mode }) => {
     define: {
       __CLOUDSSH_LOCAL__: JSON.stringify(local),
       __LOCAL_BUILD__: 'null',
-      __LOCAL_ARTIFACTS__: JSON.stringify(local ? '' : process.env.CLOUDSSH_LOCAL_ARTIFACTS ?? ''),
-      __LOCAL_RELEASE_ID__: JSON.stringify(local ? '' : process.env.CLOUDSSH_LOCAL_RELEASE_ID ?? ''),
+      __LOCAL_ARTIFACTS__: JSON.stringify(
+        local || process.env.CLOUDSSH_LOCAL_PUBLISHED_BUILD ? '' : process.env.CLOUDSSH_LOCAL_ARTIFACTS ?? ''
+      ),
     },
     plugins: [...(local ? [] : [localBuildInfo()]), ...(isE2E ? [e2eApiIsolation()] : [])],
     server: {

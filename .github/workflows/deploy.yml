@@ -266,7 +266,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: "22"
-      - name: Verify ZIPs and publish only new component builds
+      - name: Verify ZIPs and refresh the two component releases
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -297,7 +297,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build verified source
         env:
-          CLOUDSSH_LOCAL_RELEASE_ID: ${{ needs.release-components.outputs.local_id }}
+          CLOUDSSH_LOCAL_PUBLISHED_BUILD: ${{ needs.release-components.outputs.local_id }}
           CLOUDSSH_LOCAL_TEST_RUN_NUMBER: ${{ needs.verify-production.outputs.tested_run_number }}
         run: pnpm run build:frontend
       - name: Deploy verified artifact (production)

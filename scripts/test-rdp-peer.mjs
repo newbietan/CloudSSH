@@ -10,7 +10,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, webkit } from '@playwright/test';
-import { rdpConnectorTag } from './component-build-id.js';
 
 const require = createRequire(createRequire(import.meta.url).resolve('wrangler'));
 const { Miniflare, convertV4MiniflareOptions, Log, LogLevel } = require('miniflare');
@@ -32,7 +31,7 @@ const exe = 'cloudssh-rdp-connector-windows-amd64.exe';
 const meter = '.rdp-latency > summary';
 const metric = name => `.rdp-latency-panel [data-metric="${name}"] dd`;
 const bindingName = 'cloudssh-binding.cloudssh-rdp.json';
-const upstream = `https://github.com/newbietan/CloudSSH/releases/download/${rdpConnectorTag()}/cloudssh-rdp-connector-windows-amd64.zip`;
+const upstream = 'https://github.com/newbietan/CloudSSH/releases/download/rdp-connector-v3/cloudssh-rdp-connector-windows-amd64.zip';
 let mf, browser, agent, iceSink;
 let dropPort = 0, dropped = 0;
 

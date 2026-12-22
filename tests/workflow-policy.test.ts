@@ -81,7 +81,7 @@ describe('CI 验证和部署边界', () => {
     expect(verify).not.toContain('\n          ref:');
     const production = readDeployJob('deploy-production');
     expect(production).toContain('needs: [verify-production, release-components]');
-    expect(production).toContain('CLOUDSSH_LOCAL_RELEASE_ID: ${{ needs.release-components.outputs.local_id }}');
+    expect(production).toContain('CLOUDSSH_LOCAL_PUBLISHED_BUILD: ${{ needs.release-components.outputs.local_id }}');
     expect(production).toMatch(/^    if: github\.repository_owner == 'newbietan' && github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'$/m);
     expect(production).toContain('pnpm install --frozen-lockfile');
     expect(production).not.toMatch(/playwright|pnpm test|typecheck|test:e2e|always\(\)/i);

@@ -3,12 +3,9 @@ import { expect, type Page, test } from './fixtures';
 
 const local = 'http://127.0.0.1:37629/';
 const releases = 'https://github.com/newbietan/CloudSSH/releases';
-const releaseId = process.env.CLOUDSSH_LOCAL_RELEASE_ID;
-const releasePage = releaseId ? `${releases}/tag/cloudssh-local-${releaseId}` : `${releases}/latest`;
-const releaseZip = (target: string) => {
-  const base = releaseId ? `download/cloudssh-local-${releaseId}` : 'latest/download';
-  return `${releases}/${base}/cloudssh-local-${target}.zip`;
-};
+const releasePage = `${releases}/tag/cloudssh-local`;
+const releaseZip = (target: string) =>
+  `${releases}/download/cloudssh-local/cloudssh-local-${target}.zip`;
 
 async function openAddServer(page: Page): Promise<void> {
   await page.route('**/api/auth/me', route => route.fulfill({
@@ -624,7 +621,7 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
       '.\\cloudssh-local.exe install' : 'chmod +x ./cloudssh-local\n./cloudssh-local install');
   }
   await expect(setup.locator('a').nth(1)).toHaveAttribute('href', releasePage);
-  if (!process.env.CLOUDSSH_LOCAL_ARTIFACTS || releaseId) {
+  if (!process.env.CLOUDSSH_LOCAL_ARTIFACTS || process.env.CLOUDSSH_LOCAL_PUBLISHED_BUILD) {
     await expect(setup.locator('a[href*="/actions/"]')).toHaveCount(0);
   }
   await expect(setup.locator('p, h3, .local-device-open')).toHaveCount(0);

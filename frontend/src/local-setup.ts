@@ -10,8 +10,7 @@ import { type LocalBuild, localUpdateState, supportsLocalDevice } from './local-
 import { confirmAction, notify } from './ui-feedback';
 import { isBuiltInTheme } from './theme';
 
-// Only official production builds specify a verified Release. Never use loopback data in URLs.
-declare const __LOCAL_RELEASE_ID__: string;
+// Never use loopback data in download URLs. Only test builds add preview artifact IDs.
 declare const __LOCAL_ARTIFACTS__: string;
 declare const __LOCAL_BUILD__: LocalBuild | null;
 const targets = [
@@ -244,19 +243,16 @@ function installation(): HTMLElement {
   download.className = 'block break-all text-primary underline underline-offset-4';
   const command = document.createElement('code');
   command.className = 'block p-3 bg-black/10 text-xs select-all whitespace-pre-wrap break-all';
-  const release = /^[a-f0-9]{24}$/.test(__LOCAL_RELEASE_ID__)
-    ? `cloudssh-local-${__LOCAL_RELEASE_ID__}`
-    : null;
   const notes = document.createElement('a');
   notes.rel = download.rel;
   notes.target = download.target;
   notes.className = 'block text-xs text-muted underline underline-offset-4';
-  notes.href = `${repo}/releases/${release ? `tag/${release}` : 'latest'}`;
+  notes.href = `${repo}/releases/tag/cloudssh-local`;
   notes.textContent = t('local.releaseNotes');
 
   // The test site also offers its own candidate build for compatibility testing.
   const [run, ...ids] = __LOCAL_ARTIFACTS__.split(',');
-  const preview = !release && ids.length === targets.length &&
+  const preview = ids.length === targets.length &&
     [run, ...ids].every(id => /^[1-9]\d*$/.test(id)) ? notes.cloneNode() as HTMLAnchorElement : null;
   if (preview) preview.textContent = t('local.preview');
   const update = () => {
@@ -264,7 +260,7 @@ function installation(): HTMLElement {
     if (!target) return;
     const name = `cloudssh-local-${target}.zip`;
     download.textContent = t('local.download', { name });
-    download.href = `${repo}/releases/${release ? `download/${release}` : 'latest/download'}/${name}`;
+    download.href = `${repo}/releases/download/cloudssh-local/${name}`;
     if (preview) preview.href = `${repo}/actions/runs/${run}/artifacts/${ids[platform.selectedIndex]}`;
     command.textContent = target.startsWith('windows') ? '.\\cloudssh-local.exe install' :
       'chmod +x ./cloudssh-local\n./cloudssh-local install';
