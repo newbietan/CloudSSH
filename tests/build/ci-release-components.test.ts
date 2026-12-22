@@ -8,9 +8,15 @@ import { expect, it } from 'vitest';
 import { RDP_CONNECTOR_DOWNLOAD } from '../../src/worker/rdp-connector-download';
 
 const script = (file: string) => import(pathToFileURL(join(process.cwd(), 'scripts', file)).href);
-const { artifactFor, verifyInstaller, verifyRelease } = await script('ci-release-components.mjs');
+const { artifactFor, localReleaseTitle, verifyInstaller, verifyRelease } = await script('ci-release-components.mjs');
 const { rdpConnectorTag } = await script('component-build-id.js');
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+
+it('names Local releases by the publication date in Beijing, independent of the runner timezone', () => {
+  expect(localReleaseTitle(new Date('2026-12-22T09:49:14Z'))).toBe('CloudSSH Local v20261222');
+  expect(localReleaseTitle(new Date('2026-12-31T15:59:59Z'))).toBe('CloudSSH Local v20261231');
+  expect(localReleaseTitle(new Date('2026-12-31T16:00:00Z'))).toBe('CloudSSH Local v20270101');
+});
 
 it('accepts only a single valid artifact from the proven run, repository, branch and commit', () => {
   const run = { id: 42, head_sha: 'a'.repeat(40), head_branch: 'test', repository_id: 5, head_repository_id: 5 };

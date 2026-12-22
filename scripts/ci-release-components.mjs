@@ -109,6 +109,14 @@ export function verifyRelease(release, tag, files) {
   }
 }
 
+// Only the public title is date-based. Same-day builds still have distinct content tags.
+export function localReleaseTitle(now = new Date()) {
+  const date = now.toLocaleDateString('zh-CN', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  });
+  return `CloudSSH Local v${date.replace(/\D/g, '')}`;
+}
+
 async function publish(dir, tag, packages, title, instructions, doc, run, latest) {
   const files = packages.map(([file]) => file);
   const endpoint = `releases/tags/${tag}`;
@@ -116,12 +124,11 @@ async function publish(dir, tag, packages, title, instructions, doc, run, latest
   if (!release) {
     if (await api(`git/ref/tags/${tag}`, true)) throw Error(`Tag already exists without release: ${tag}`);
     const sha = process.env.GITHUB_SHA;
-    const version = JSON.parse(readFileSync('package.json', 'utf8')).version;
     const notes = `${instructions}\n\n安装前请使用 SHA256SUMS 校验 ZIP。` +
       `\n\n[安装与更新说明](${web}/blob/${sha}/docs/${doc}.md) · [源码](${web}/commit/${sha}) · [官方构建](${web}/actions/runs/${run})`;
     writeFileSync(join(dir, 'SHA256SUMS'), manifest(packages));
     execFileSync('gh', ['release', 'create', tag, '--repo', repo, '--target', sha,
-      '--title', `${title} (v${version})`, '--notes', notes, `--latest=${latest}`,
+      '--title', title, '--notes', notes, `--latest=${latest}`,
       ...files, 'SHA256SUMS'], { cwd: dir, stdio: 'inherit' });
     release = await api(endpoint);
     for (const [file, hash] of packages) {
@@ -148,11 +155,13 @@ async function main(env) {
   const dir = mkdtempSync(join(tmpdir(), 'cloudssh-release-'));
   try {
     const { id, packages, windows } = await prepare(dir, env);
+    const version = JSON.parse(readFileSync('package.json', 'utf8')).version;
     // Only Local owns /releases/latest, for universal downloads from self-hosted sites.
-    await publish(dir, rdpConnectorTag(), windows, 'CloudSSH RDP Connector · Windows x64',
+    await publish(dir, rdpConnectorTag(), windows, `CloudSSH RDP Connector · Windows x64 (v${version})`,
       '通用安装包不含设备授权。配置新设备时，请从站内 WebRTC 直连配置下载专用 ZIP。',
       'rdp-peer', env.GITHUB_RUN_ID, false);
-    await publish(dir, `cloudssh-local-${id}`, packages, `CloudSSH Local · ${id}`,
+    await publish(dir, `cloudssh-local-${id}`, packages, localReleaseTitle(),
+      `适用于 CloudSSH v${version}，构建标识：\`${id}\`。\n\n` +
       '通用本地 SSH / SFTP 组件。macOS 请选择 darwin；Apple 芯片选 arm64，Intel / AMD x64 选 amd64。升级前请结束本地会话。',
       'local-ssh', env.TESTED_RUN_ID, true);
     appendFileSync(env.GITHUB_OUTPUT, `local_id=${id}\n`);
