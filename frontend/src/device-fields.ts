@@ -81,16 +81,22 @@ export function editDevice(
   // Share the server editor's layout without copying any live cloud form values.
   const panel = document.createElement('div');
   panel.className = 'app-modal__panel app-modal__inset responsive-modal-panel server-modal-panel';
-  const { header } = createModalHeader('device-edit-title', 'local.editDevice', () => dialog.close());
+  const anonymous = source === 'anonymous';
+  const { header } = createModalHeader(
+    'device-edit-title', anonymous ? 'auth.editConnection' : 'local.editDevice', () => dialog.close()
+  );
   header.classList.add('server-modal-header');
   const form = document.createElement('form');
   form.className = 'server-modal-form';
   form.noValidate = true;
   const fields = document.createElement('div');
   fields.className = 'server-modal-fields';
-  const controls = deviceFields('device-edit');
-  controls.fields.className = 'server-identity-fields';
-  controls.fill(row);
+  const controls = anonymous ? undefined : deviceFields('device-edit');
+  if (controls) {
+    controls.fields.className = 'server-identity-fields';
+    controls.fill(row);
+    fields.append(controls.fields);
+  }
   const columns = document.createElement('div');
   columns.className = 'server-settings-columns';
   const connection = document.createElement('section');
@@ -138,7 +144,7 @@ export function editDevice(
 
   // Only anonymous site-origin connections can select a Worker region.
   let regionSelect: HTMLSelectElement | undefined;
-  if (!LOCAL_APP && source === 'anonymous') {
+  if (!LOCAL_APP && anonymous) {
     const regionWrap = document.createElement('div');
     const regionLabel = localizedElement('label', 'auth.regionHint');
     regionLabel.htmlFor = 'device-edit-region';
@@ -226,10 +232,10 @@ export function editDevice(
   icon.style.fontSize = '18px';
   icon.setAttribute('aria-hidden', 'true');
   icon.textContent = 'save';
-  save.append(icon, localizedElement('span', 'local.saveDevice'));
+  save.append(icon, localizedElement('span', anonymous ? 'common.save' : 'local.saveDevice'));
 
   const snapshot = () => JSON.stringify({
-    details: controls.read(),
+    details: controls?.read(),
     host: hostInput.value.replace(/^\[|\]$/g, '').trim(),
     port: portInput.value.trim(),
     username: userInput.value,
@@ -345,7 +351,7 @@ export function editDevice(
     // Editing a browser card in User Space must not reset its anonymous routing preference.
     const region = regionSelect ? regionSelect.value : row.region;
     const next: DeviceUpdate = {
-      ...controls.read(),
+      ...(controls?.read() ?? { name: row.name, tags: row.tags }),
       host,
       port,
       username,
@@ -396,7 +402,7 @@ export function editDevice(
 
   authentication.prepend(authWrap);
   columns.append(connection, authentication);
-  fields.append(controls.fields, columns);
+  fields.append(columns);
   actions.append(save);
   form.append(fields, actions);
   panel.append(header, form);
@@ -409,5 +415,5 @@ export function editDevice(
   }, { once: true });
   document.body.append(dialog);
   dialog.showModal();
-  controls.name.focus();
+  (controls?.name ?? hostInput).focus();
 }

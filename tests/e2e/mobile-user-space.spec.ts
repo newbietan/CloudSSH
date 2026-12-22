@@ -66,7 +66,9 @@ test('移动端隐藏本地设备，且不尝试探测回环服务', async ({ pa
   await page.route('**/api/auth/me', route => route.fulfill({ status: 401, json: {} }));
   await page.reload();
   await expect(page.locator('#connection-form')).toBeVisible();
-  await expect(page.locator('#local-anonymous-btn')).toHaveCount(0);
+  await page.check('#remember-me');
+  await expect(page.locator('#local-anonymous-btn, #device-remember-name, #device-remember-tags')).toHaveCount(0);
+  await expect(page.locator('#recent-connections-section')).toBeHidden();
   expect(requests).toEqual([]);
 });
 

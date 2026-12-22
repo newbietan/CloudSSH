@@ -16,7 +16,7 @@ async function openAddServer(page: Page): Promise<void> {
   await page.click('#add-server-btn');
 }
 
-test('remembered anonymous credentials support unsaved tab labels, name/tags, editing, sorting and switching across accounts', async ({ page }) => {
+test('compact anonymous connections use tab labels and support metadata and sorting in user space', async ({ page }) => {
   const probes: string[] = [];
   const logins: Record<string, unknown>[] = [];
   const cloudServers = [
@@ -39,70 +39,50 @@ test('remembered anonymous credentials support unsaved tab labels, name/tags, ed
     });
   });
   await page.goto('/?lang=zh-CN');
-  // Unsaved anonymous connection uses entered name for tab label without saving credentials.
-  await page.fill('#device-remember-name', '临时跳板');
-  await page.fill('#device-remember-tags', 'tmp');
+  // Anonymous sessions always use username@host, without saving unless requested.
+  await expect(page.locator('#device-remember-name, #device-remember-tags, #local-anonymous-btn')).toHaveCount(0);
+  await expect(page.locator('label[for="remember-me"]')).toContainText('保存设备');
   await page.fill('#host', 'temp.example');
   await page.fill('#username', 'alice');
   await page.fill('#password', 'temp-secret');
   await expect(page.locator('#remember-me')).not.toBeChecked();
   await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('建立连接');
   await page.click('#connect-btn');
-  await expect(page.locator('#tab-bar .tab-label')).toHaveText('临时跳板');
+  await expect(page.locator('#tab-bar .tab-label')).toHaveText('alice@temp.example');
   await expect.poll(() => logins.length).toBe(1);
   await page.reload();
-  await expect(page.locator('#local-saved')).toBeHidden();
+  await expect(page.locator('#recent-connections-section')).toBeHidden();
 
   await page.fill('#host', 'saved.example');
   await page.fill('#username', 'guest');
   await page.fill('#password', 'browser-test-password');
   await page.fill('#port', '2201');
   await page.selectOption('#anon-region', 'apac');
-  // Name and tags stay visible without "· 可选", survive auth switches,
-  // and checking Remember device switches the submit label to "保存设备并连接".
-  await expect(page.locator('#device-remember-name')).toBeVisible();
-  await expect(page.locator('#device-remember-tags')).toBeVisible();
-  await expect(page.locator('.device-fields')).not.toContainText('可选');
-  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('建立连接');
-  await page.fill('#device-remember-name', 'Edge Jump');
-  await page.fill('#device-remember-tags', 'prod, edge');
   await page.click('#auth-tab-key');
   await page.click('#auth-tab-password');
-  await expect(page.locator('#device-remember-name')).toHaveValue('Edge Jump');
-  await expect(page.locator('#device-remember-tags')).toHaveValue('prod, edge');
   await page.fill('#password', 'browser-test-password');
   await page.check('#remember-me');
-  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('保存设备并连接');
+  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('保存并连接');
+  await expect(page.locator('#local-remember-hint')).toBeVisible();
+  await expect(page.locator('#connection-form .device-fields')).toHaveCount(0);
   await page.uncheck('#remember-me');
   await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('建立连接');
-  await expect(page.locator('#device-remember-name')).toHaveValue('Edge Jump');
   await page.check('#remember-me');
-  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('保存设备并连接');
   await page.click('#connect-btn');
   await expect.poll(() => logins.length).toBe(2);
-  await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
+  await expect(page.locator('#tab-bar .tab-label')).toHaveText('guest@saved.example');
+  const recent = page.locator('#recent-connections-list');
+  await expect(recent.locator('.recent-connection-label')).toHaveCount(1);
   await page.reload();
   await expect(page.locator('#password')).toHaveValue('');
-  await expect(page.locator('#recent-connections-section')).toHaveCount(0);
-  await expect(page.locator('#local-saved .server-card-title')).toHaveText('Edge Jump');
-  await expect(page.locator('#local-saved .device-badge')).toHaveText('本地设备');
-  await expect(page.locator('#local-saved .device-tags')).toContainText('#prod');
-  await expect(page.locator('#local-saved .device-tags')).toContainText('#edge');
-  await expect(page.locator('#local-saved')).not.toContainText('browser-test-password');
+  await expect(page.locator('#recent-connections-section')).toBeVisible();
+  await expect(recent.locator('.recent-connection-label')).toHaveText('guest@saved.example:2201');
+  await expect(recent).toContainText('PWD');
+  await expect(page.locator('#auth-section .device-card, #local-saved')).toHaveCount(0);
+  await expect(recent).not.toContainText('browser-test-password');
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('browser-test-password');
 
-  // Metadata-only edit on anonymous page: dirty-checked and preserves saved credential.
-  await page.click('#local-saved .local-saved-edit');
   const editDialog = page.locator('#device-edit-dialog[open]');
-  await expect(editDialog).toBeVisible();
-  await expect(editDialog.locator('button[type="submit"]')).toBeDisabled();
-  await page.fill('#device-edit-name', 'Zeta Bastion');
-  await page.fill('#device-edit-tags', 'prod, ops');
-  await expect(editDialog.locator('button[type="submit"]')).toBeEnabled();
-  await editDialog.locator('button[type="submit"]').click();
-  await expect(editDialog).toHaveCount(0);
-  await expect(page.locator('#local-saved .server-card-title')).toHaveText('Zeta Bastion');
-  await expect(page.locator('#local-saved .device-tags')).toContainText('#ops');
 
   await page.route('**/api/auth/me', route => route.fulfill({
     json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
@@ -122,6 +102,14 @@ test('remembered anonymous credentials support unsaved tab labels, name/tags, ed
   expect(probes).toEqual([]);
   await toggle.check();
   await expect(list).toHaveCount(1);
+  await expect(list.locator('.server-card-title')).toHaveText('guest@saved.example');
+  await list.locator('.local-saved-edit').click();
+  await expect(editDialog.locator('button[type="submit"]')).toBeDisabled();
+  await page.fill('#device-edit-name', 'Zeta Bastion');
+  await page.fill('#device-edit-tags', 'prod, ops');
+  await expect(editDialog.locator('button[type="submit"]')).toBeEnabled();
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(editDialog).toHaveCount(0);
   await expect(list.locator('.server-card-title')).toHaveText('Zeta Bastion');
   await expect(list.locator('.device-badge')).toHaveText('本地设备');
   await expect(list.locator('.device-tags')).toContainText('#ops');
@@ -187,6 +175,29 @@ test('remembered anonymous credentials support unsaved tab labels, name/tags, ed
   await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
   expect(probes).toEqual(['HEAD', 'HEAD', 'HEAD']);
   expect(logins).toHaveLength(3);
+
+  // The signed-in preference must not probe loopback when returning to the anonymous form.
+  await page.route('**/api/auth/me', route => route.fulfill({ status: 401, json: {} }));
+  await page.reload();
+  await expect(recent.locator('.recent-connection-label')).toHaveText('guest@saved.example:2201');
+  await expect(recent).not.toContainText('Renamed Jump');
+  await recent.locator('.local-saved-edit').click();
+  await expect(editDialog.locator('#device-edit-name, #device-edit-tags')).toHaveCount(0);
+  await page.selectOption('#device-edit-region', 'eeur');
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(editDialog).toHaveCount(0);
+  await recent.locator('.local-saved-connect').click();
+  await expect.poll(() => logins.length).toBe(4);
+  expect(logins[3]).toMatchObject({ password: 'browser-test-password', region: 'eeur' });
+  await expect(page.locator('#tab-bar .tab-label')).toHaveText('guest@saved.example');
+  expect(probes).toEqual(['HEAD', 'HEAD', 'HEAD']);
+
+  await page.route('**/api/auth/me', route => route.fulfill({
+    json: { id: 2, github_id: 2, username: 'second', avatar_url: '' },
+  }));
+  await page.reload();
+  await expect(list.locator('.server-card-title')).toHaveText('Renamed Jump');
+  await expect(list.locator('.device-tags')).toContainText('#ops');
 
   // Cancel delete preserves the card; confirm deletes it permanently.
   await list.locator('.local-saved-remove').click();
@@ -273,14 +284,19 @@ test('legacy remembered anonymous credentials migrate cleanly while unsaved hist
     ]));
   });
   await page.reload();
-  const cards = page.locator('#local-saved .device-card');
-  await expect(cards).toHaveCount(1);
-  await expect(cards).toContainText('migrated@legacy.example:2222');
-  await expect(page.locator('#local-saved')).not.toContainText('unsaved.example');
+  const recent = page.locator('#recent-connections-list');
+  await expect(recent.locator('.recent-connection-label')).toHaveCount(1);
+  await expect(recent).toContainText('migrated@legacy.example:2222');
+  await expect(recent).not.toContainText('unsaved.example');
   expect(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'))).toBeNull();
-  await cards.locator('.local-saved-connect').click();
+  await recent.locator('.local-saved-connect').click();
   await expect.poll(() => logins.length).toBe(1);
   expect(logins[0]).toMatchObject({ host: 'legacy.example', port: 2222, username: 'migrated', password: 'legacy-secret' });
+  await page.reload();
+  await recent.locator('.delete-history-btn').click();
+  await page.click('dialog[open] .app-dialog__button--confirm');
+  await expect(page.locator('#recent-connections-section')).toBeHidden();
+  await expect(recent.locator('.recent-connection-label')).toHaveCount(0);
 });
 
 test('LAN /devices iframe promotes dialogs and active sessions to viewport overlays in user space', async ({ page }) => {
@@ -374,14 +390,12 @@ test('all server card types in a row share identical card and action-button heig
   });
   // Save one browser device so SSH + RDP + browser device render side-by-side in one row.
   await page.goto('/?lang=zh-CN');
-  await page.fill('#device-remember-name', '浏览器设备');
-  await page.fill('#device-remember-tags', '测试');
   await page.fill('#host', 'saved.example');
   await page.fill('#username', 'guest');
   await page.fill('#password', 'secret');
   await page.check('#remember-me');
   await page.click('#connect-btn');
-  await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
+  await expect(page.locator('#recent-connections-list .recent-connection-label')).toHaveCount(1);
 
   await page.route('**/api/config', route => route.fulfill({ json: {
     authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true, turnstileEnabled: false, rdpEnabled: true,
@@ -666,8 +680,6 @@ test('full device editing supports endpoint, credentials, auth switches and coll
 
   await page.goto('/?lang=zh-CN');
   // Save Device A (password) and Device B (none).
-  await page.fill('#device-remember-name', 'Alpha');
-  await page.fill('#device-remember-tags', 'a');
   await page.fill('#host', 'alpha-edit.example');
   await page.fill('#port', '2201');
   await page.fill('#username', 'alice');
@@ -680,25 +692,26 @@ test('full device editing supports endpoint, credentials, auth switches and coll
   await expect(page.locator('#password')).toHaveValue('pw-old');
   await page.fill('#port', '2201');
   await page.click('#connect-btn');
-  await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
+  const recent = page.locator('#recent-connections-list > div');
+  await expect(recent).toHaveCount(1);
 
   await page.reload();
-  await page.fill('#device-remember-name', 'Beta');
   await page.fill('#host', 'beta-edit.example');
   await page.fill('#port', '2202');
   await page.fill('#username', 'bob');
   await page.click('#auth-tab-none');
   await page.check('#remember-me');
   await page.click('#connect-btn');
-  await expect(page.locator('#local-saved .device-card')).toHaveCount(2);
+  await expect(recent).toHaveCount(2);
   await page.reload();
 
-  const alphaCard = page.locator('#local-saved .device-card').filter({ hasText: 'Alpha' });
+  const alphaCard = recent.filter({ hasText: '@alpha-' });
   const editDialog = page.locator('#device-edit-dialog[open]');
 
   // 1. Endpoint & region change with blank password preserves and re-seals original password.
   await alphaCard.locator('.local-saved-edit').click();
   await expect(editDialog).toBeVisible();
+  await expect(editDialog.locator('#device-edit-name, #device-edit-tags')).toHaveCount(0);
   await expect(page.locator('#device-edit-host')).toHaveValue('alpha-edit.example');
   await expect(page.locator('#device-edit-port')).toHaveValue('2201');
   await expect(page.locator('#device-edit-username')).toHaveValue('alice');
@@ -769,7 +782,6 @@ test('full device editing supports endpoint, credentials, auth switches and coll
   await alphaCard.locator('.local-saved-edit').click();
   await page.click('#device-edit-auth-none');
   await expect(page.locator('#device-edit-empty-password')).toBeHidden();
-  await page.fill('#device-edit-name', 'Merged Beta');
   await page.fill('#device-edit-host', 'beta-edit.example');
   await page.fill('#device-edit-port', '2202');
   await page.fill('#device-edit-username', 'bob');
@@ -779,14 +791,14 @@ test('full device editing supports endpoint, credentials, auth switches and coll
   await confirmDialog.locator('.app-dialog__button--cancel').click();
   await expect(confirmDialog).toHaveCount(0);
   await expect(editDialog).toBeVisible();
-  await expect(page.locator('#local-saved .device-card')).toHaveCount(2);
+  await expect(recent).toHaveCount(2);
   await editDialog.locator('button[type="submit"]').click();
   await expect(confirmDialog).toBeVisible();
   await confirmDialog.locator('.app-dialog__button--confirm').click();
   await expect(editDialog).toHaveCount(0);
-  await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
-  await expect(page.locator('#local-saved .server-card-title')).toHaveText('Merged Beta');
-  await page.locator('#local-saved .local-saved-connect').click();
+  await expect(recent).toHaveCount(1);
+  await expect(recent.locator('.recent-connection-label')).toHaveText('bob@beta-edit.example:2202');
+  await recent.locator('.local-saved-connect').click();
   await expect.poll(() => logins.length).toBe(7);
   expect(logins[6]).toMatchObject({
     host: 'beta-edit.example', port: 2202, username: 'bob', authMethod: 'none',
@@ -965,20 +977,16 @@ test('unified tab bar hosts cloud and local devices together and runs cloud AI A
   await expect.poll(() => frame.locator('body').evaluate(() => (window as any).__closed)).toBe(true);
 });
 
-test('anonymous deployments keep an opt-in setup without passing credentials or URL parameters', async ({ page }) => {
+test('anonymous deployments never offer LAN setup or probe a remembered loopback preference', async ({ page }) => {
   const requests: string[] = [];
-  await page.route(local, route => { requests.push(route.request().url()); return route.abort(); });
+  await page.route(local + '**', route => { requests.push(route.request().url()); return route.abort(); });
+  await page.addInitScript(() => localStorage.setItem('cloudssh_show_local_devices', 'true'));
   await page.goto('/?local=1');
   await page.fill('#host', '192.168.20.45');
   await page.fill('#username', 'local-test');
   await page.fill('#password', 'not-a-real-secret');
+  await page.check('#remember-me');
+  await expect(page.locator('#local-anonymous-btn, #device-remember-name, #device-remember-tags')).toHaveCount(0);
+  await expect(page.locator('#auth-section .local-install, iframe[src^="http://127.0.0.1:37629"]')).toHaveCount(0);
   expect(requests).toEqual([]);
-  await page.click('#local-anonymous-btn');
-  const dialog = page.locator('dialog[open][aria-labelledby="local-title"]');
-  await expect(dialog.locator('.local-install')).toBeVisible();
-  await expect(dialog.locator('a').nth(1)).toHaveAttribute('href', releasePage);
-  await expect(dialog.locator('.local-device-open, .local-install p')).toHaveCount(0);
-  expect(requests).toEqual([local]);
-  await page.keyboard.press('Escape');
-  await expect(dialog).toHaveCount(0);
 });

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.17.2] - 2026-12-22
+
+### Changed
+
+- **恢复匿名连接页紧凑布局**。匿名连接页不再显示名称/标签输入框或「最近连接」卡片网格，改为紧凑行列表（展示 `用户名@主机:端口`、认证方式徽章与填入/直连/编辑/删除按钮）；未命名的匿名连接在终端标签与用户空间卡片中统一使用 `用户名@主机`，在匿名页编辑连接或更新凭据时会保留用户空间中已有的名称与标签。
+- **局域网设备入口限于登录后**。匿名连接页不再提供「本地设备」入口、不探测本机回环组件，也不会因为浏览器曾开启「显示本地设备」偏好而在匿名页发起探测。
+- **统一「保存设备」文案并精简提示**。将本地设备与匿名连接页的复选框文案统一为「保存设备」（繁中「儲存裝置」、英文 `Save device`），同步更新主题编辑器、相关文档与测试；将行内提示精简为「（请只在个人设备上保存）」及对应繁中/英文。
+
 ## [2.17.1] - 2026-12-22
 
 ### Added

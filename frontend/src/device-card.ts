@@ -21,13 +21,18 @@ export function bindHostCopy(badge: HTMLElement | null, host: string): void {
   });
 }
 
-export function deviceName(row: LocalTarget): string {
+function deviceAddress(row: LocalTarget): string {
   const host = row.host.includes(':') ? `[${row.host}]` : row.host;
-  return `${row.username}@${host}:${row.port}`;
+  return `${row.username}@${host}`;
+}
+
+export function deviceName(row: LocalTarget): string {
+  return `${deviceAddress(row)}:${row.port}`;
 }
 
 export function deviceTitle(row: Pick<SavedDevice, 'name' | 'host' | 'port' | 'username' | 'authMethod'>): string {
-  return row.name || deviceName(row);
+  // Unnamed site-origin connections use the same label as their terminal tab.
+  return row.name || (LOCAL_APP ? deviceName(row) : `${row.username}@${row.host}`);
 }
 
 interface Actions {
@@ -44,7 +49,67 @@ export function setDeviceConnecting(button: HTMLButtonElement, busy: boolean): v
   icon.setAttribute('aria-hidden', 'true');
   icon.className = busy ? 'app-loading-spinner' : 'material-symbols-outlined';
   if (!busy) icon.textContent = 'power_settings_new';
-  button.replaceChildren(icon, t(busy ? 'server.connecting' : 'common.connect'));
+  const label = t(busy ? 'server.connecting' : 'common.connect');
+  if (button.classList.contains('recent-connect')) {
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.replaceChildren(icon);
+  } else button.replaceChildren(icon, label);
+}
+
+function bindConnect(button: HTMLButtonElement, connect: NonNullable<Actions['connect']>): void {
+  button.addEventListener('click', event => {
+    if (event.isTrusted && !document.hidden) connect(button);
+  });
+}
+
+function authBadge(row: SavedDevice): string {
+  return row.authMethod === 'none' ? 'NONE' : row.authMethod === 'publickey' ? 'KEY' : 'PWD';
+}
+
+/** Compact anonymous history; credentials and actions still use the shared vault. */
+export function createRecentConnection(row: SavedDevice, actions: Actions): HTMLElement {
+  const item = document.createElement('div');
+  item.className = 'flex items-center text-xs px-2 py-1 border border-dim bg-surface/50 hover:bg-surface hover:border-[var(--accent)] transition-all';
+  item.innerHTML = `
+    <button type="button" class="local-saved-use flex items-center gap-1 sm:gap-2 min-w-0 mr-2 flex-1 py-1">
+      <span class="material-symbols-outlined text-muted" aria-hidden="true">history</span>
+      <span class="recent-connection-label text-on-surface flex min-w-0"></span>
+      <span class="text-[9px] font-bold tracking-[0.05em] text-muted border border-dim px-1.5 shrink-0">${authBadge(row)}</span>
+    </button>`;
+  const label = item.querySelector<HTMLElement>('.recent-connection-label')!;
+  // Keep the port visible even when two long, otherwise identical endpoints truncate.
+  const address = document.createElement('span');
+  address.className = 'truncate';
+  address.textContent = deviceAddress(row);
+  label.append(address, `:${row.port}`);
+  label.title = deviceName(row);
+  if (actions.select) item.querySelector('button')!.addEventListener('click', actions.select);
+
+  const action = (className: string, title: string, icon: string) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `flex items-center justify-center w-7 h-7 shrink-0 text-muted ${className}`;
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    const symbol = document.createElement('span');
+    symbol.className = 'material-symbols-outlined';
+    symbol.setAttribute('aria-hidden', 'true');
+    symbol.textContent = icon;
+    button.append(symbol);
+    item.append(button);
+    return button;
+  };
+  if (actions.connect) {
+    const connect = action('local-saved-connect recent-connect hover:text-primary', t('common.connect'), 'power_settings_new');
+    bindConnect(connect, actions.connect);
+  }
+  if (actions.edit) {
+    action('local-saved-edit hover:text-primary', t('common.edit'), 'edit').addEventListener('click', actions.edit);
+  }
+  action('local-saved-remove delete-history-btn hover:text-error', t('auth.removeHistory'), 'close')
+    .addEventListener('click', actions.remove);
+  return item;
 }
 
 // Present browser devices like server cards without giving them a cloud ID or
@@ -52,7 +117,7 @@ export function setDeviceConnecting(button: HTMLButtonElement, busy: boolean): v
 export function createDeviceCard(row: SavedDevice, actions: Actions): HTMLElement {
   const card = document.createElement('div');
   card.className = 'server-card device-card p-5 relative group min-w-0';
-  const auth = row.authMethod === 'none' ? 'NONE' : row.authMethod === 'publickey' ? 'KEY' : 'PWD';
+  const auth = authBadge(row);
   const authIcon = row.authMethod === 'none' ? 'person' : row.authMethod === 'publickey' ? 'vpn_key' : 'password';
   const masked = maskIPAddress(row.host);
   const copyLabel = t(masked ? 'server.clickToCopyIP' : 'server.clickToCopyHost');
@@ -147,9 +212,7 @@ export function createDeviceCard(row: SavedDevice, actions: Actions): HTMLElemen
   if (actions.connect) {
     connect.classList.add('local-saved-connect');
     setDeviceConnecting(connect, false);
-    connect.addEventListener('click', event => {
-      if (event.isTrusted && !document.hidden) actions.connect?.(connect);
-    });
+    bindConnect(connect, actions.connect);
   } else {
     connect.dataset.i18n = 'local.needsSave';
     connect.textContent = t('local.needsSave');

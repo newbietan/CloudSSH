@@ -61,7 +61,7 @@ test('匿名 none 连接不发送残留凭据，重连及已记住的设备保�
   await expect(page.locator('#auth-tab-none')).toHaveClass(/auth-tab-active/);
   await expect(page.locator('#username')).toHaveValue('token-user');
   await expect(page.locator('#auth-none-section')).toBeVisible();
-  await expect(page.locator('#recent-connections-list')).toHaveCount(0);
+  await expect(page.locator('#recent-connections-list .recent-connection-label')).toHaveText('token-user@ssh.example.com:22');
   expect(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'))).toBeNull();
 });
 
