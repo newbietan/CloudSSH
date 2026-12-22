@@ -125,7 +125,7 @@
 
 - **Theme V4 & Liquid Glass Controls**: Built-in Standard Dark, Standard Light, Cyberpunk, and Liquid Glass themes, liquid segmented drawer switches with spring-driven sliders, `prefers-reduced-motion` support, and unified `:focus-visible` focus rings.
 - **Custom Theme Library & Editor**: Store up to 20 custom themes (cloud-synced for signed-in users, local for anonymous users) alongside the companion [GitHub Pages theme editor](https://newbietan.github.io/CloudSSH/theme-editor/) with live previews and JSON export.
-- **Self-Hosted Fonts, i18n & Responsive Forms**: Bundles Material Symbols Outlined and JetBrains Mono locally without Google Fonts ([docs/local-fonts.md](docs/local-fonts.md)); supports Simplified Chinese, Traditional Chinese, and English; unifies saved SSH and Windows cards under tag filtering, search, sorting, and responsive pagination (6 on desktop/tablet, 3 on mobile), plus optional AES-256-GCM local history for the last 5 anonymous connections.
+- **Self-Hosted Fonts, i18n & Responsive Forms**: Bundles Material Symbols Outlined and JetBrains Mono locally without Google Fonts ([docs/local-fonts.md](docs/local-fonts.md)); supports Simplified Chinese, Traditional Chinese, and English; unifies saved SSH and Windows cards under tag filtering, search, sorting, and responsive pagination (6 on desktop/tablet, 3 on mobile), and stores opted-in anonymous devices in browser IndexedDB using per-record non-exportable AES-256-GCM keys (migrating up to 5 legacy explicitly encrypted entries without importing plain history).
 - **Server Expiry & Auto-Renewal Reminders**: Covers both saved Linux (SSH) and Windows Server (RDP) hosts with optional expiry dates and monthly/quarterly/yearly auto-renewal rollover (preserving billing anchor days with month-end clamping). Highlights servers expiring/renewing within 1 day or already expired on cards and a top alert banner with quick filtering and expiry sorting; optionally sends grouped 09:00 local-time digest notifications via `UserDBDO` Alarms to **Telegram Bot** or **Feishu/Lark official custom bots** (credentials encrypted with AES-256-GCM; messages contain only server names and dates).
 
 ### Windows Remote Desktop (Built-In)
@@ -410,16 +410,19 @@ Run sshd -t, then sshd -T -C user=<UNIX_USER> and review effective values. On va
 ```text
 CloudSSH/
 ├── src/                      # Shared modules & Cloudflare Worker source
+│   ├── local/                # Offline SSH/SFTP/Agent-exec Web Worker bundled into CloudSSH Local
 │   ├── ssh/                  # Pure TypeScript SSH-2.0 & SFTP v3 implementation
 │   ├── worker/               # Worker entry, 5 Durable Objects, Agent, MCP, and RDP relay/assets
 │   │   ├── agent/            # Responses client, tool execution, guardrails, and memory extraction
 │   │   └── rdp-client/       # FreeRDP WASM client and browser glue
 │   └── *-schema.ts           # Shared validation schemas across Worker and frontend
 ├── frontend/                 # Frontend workspace (TypeScript + Vite + Tailwind + xterm.js + CodeMirror 6)
-│   └── src/                  # Terminal, SFTP, RDP workspace, themes, snippets/MCP UI, and i18n
-├── tools/rdp-peer/           # Resident Windows WebRTC connector (Go, separate release packaging)
+│   └── src/                  # Terminal, SFTP, RDP workspace, local-device UI, themes, snippets/MCP UI, and i18n
+├── tools/
+│   ├── cloudssh-local/       # Local loopback helper (Go, built separately with automated fixed Release updates)
+│   └── rdp-peer/             # Resident Windows WebRTC connector (Go, built separately with automated fixed Release updates)
 ├── docs/                     # Feature guides & GitHub Pages theme editor assets
-├── scripts/                  # Build, HTML inlining, font subsetting, FreeRDP/connector, and release scripts
+├── scripts/                  # Build, HTML inlining, font subsetting, Local/FreeRDP/connector, and release scripts
 ├── tests/                    # Vitest unit/integration, Playwright E2E + axe, and tests/interop/ Go tooling
 ├── .github/workflows/        # CI/CD (deploy / github-pages / ssh-interop / rdp-connector / sync-upstream)
 └── wrangler.toml             # Cloudflare Workers & Durable Objects configuration
@@ -454,7 +457,7 @@ CloudSSH/
 #### Branching & CI Policy
 
 - **No feature branches**: Commit all development and documentation changes directly to `test` (`main` is protected for production).
-- **Official CI workflow**: Pushes to `test` run full validation and deploy to `cloudssh-test`. Production deployments on `main` verify exact tree parity with a passing full `test` push without rerunning tests, then realign `test` if untouched. PRs and manual runs never receive deployment secrets; forks deploy via Cloudflare Git integration and skip owner-restricted official workflows.
+- **Official CI workflow**: Pushes to `test` run full validation (including CloudSSH Local loopback tests and six-platform packaging) and deploy to `cloudssh-test`. On `main`, CI verifies exact tree parity with a passing full `test` push without rerunning browser tests, validates the Windows connector, updates the two fixed Releases (`cloudssh-local` and `rdp-connector-v3`) when component contents change, verifies the published Local build ID during production frontend build, deploys production, and then realigns `test` if untouched. PRs and manual runs never receive deployment secrets; forks deploy via Cloudflare Git integration and skip owner-restricted official workflows.
 
 </details>
 
