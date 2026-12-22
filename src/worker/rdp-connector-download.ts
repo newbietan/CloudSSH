@@ -1,8 +1,10 @@
 import {
-  RDP_CONNECTOR_DOWNLOAD,
   RDP_CONNECTOR_FILENAME,
   RDP_CONNECTOR_MAX_DOWNLOAD,
 } from '../rdp-schema';
+import { RDP_CONNECTOR_TAG } from './html';
+
+export const RDP_CONNECTOR_DOWNLOAD = `https://github.com/newbietan/CloudSSH/releases/download/${RDP_CONNECTOR_TAG}/${RDP_CONNECTOR_FILENAME}`;
 
 const assetPath = /^\/[a-z0-9/_-]{12,350}$/i;
 const assetHosts = new Set([

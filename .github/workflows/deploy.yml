@@ -218,6 +218,7 @@ jobs:
       contents: read
     outputs:
       tested_sha: ${{ steps.proof.outputs.tested_sha }}
+      tested_run_id: ${{ steps.proof.outputs.tested_run_id }}
       tested_run_number: ${{ steps.proof.outputs.tested_run_number }}
     steps:
       # On PRs this is the prospective merge tree, not just the PR's head.
@@ -235,9 +236,47 @@ jobs:
           WAIT_TEST_HEAD: ${{ github.event_name == 'pull_request' && github.head_ref == 'test' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || '' }}
         run: node scripts/ci-verify-tested-release.mjs
 
+  verify-connector:
+    needs: verify-production
+    if: >-
+      github.repository_owner == 'newbietan' && github.repository == 'newbietan/CloudSSH' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rdp-connector.yml
+
+  release-components:
+    name: Publish verified component releases
+    needs: [verify-production, verify-connector]
+    if: >-
+      github.repository_owner == 'newbietan' && github.repository == 'newbietan/CloudSSH' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      local_id: ${{ steps.publish.outputs.local_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "22"
+      - name: Verify ZIPs and publish only new component builds
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_RUN_ID: ${{ needs.verify-production.outputs.tested_run_id }}
+          TESTED_SHA: ${{ needs.verify-production.outputs.tested_sha }}
+        run: node scripts/ci-release-components.mjs
+
   deploy-production:
     name: Deploy production
-    needs: verify-production
+    needs: [verify-production, release-components]
     if: github.repository_owner == 'newbietan' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -258,6 +297,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build verified source
         env:
+          CLOUDSSH_LOCAL_RELEASE_ID: ${{ needs.release-components.outputs.local_id }}
           CLOUDSSH_LOCAL_TEST_RUN_NUMBER: ${{ needs.verify-production.outputs.tested_run_number }}
         run: pnpm run build:frontend
       - name: Deploy verified artifact (production)

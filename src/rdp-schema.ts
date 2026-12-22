@@ -4,7 +4,6 @@ import { isRestrictedTcpPort } from './tcp-port-policy';
 
 export type RdpRoute = 'direct' | 'tunnel' | 'connector';
 export const RDP_CONNECTOR_FILENAME = 'cloudssh-rdp-connector-windows-amd64.zip';
-export const RDP_CONNECTOR_DOWNLOAD = `https://github.com/newbietan/CloudSSH/releases/download/rdp-connector-v3/${RDP_CONNECTOR_FILENAME}`;
 export const RDP_CONNECTOR_MAX_DOWNLOAD = 16 * 1024 * 1024;
 export const RDP_CONNECTOR_BINDING_FILENAME = 'cloudssh-binding.cloudssh-rdp.json';
 export const rdpConnectorSetupFilename = (profile: string) => `cloudssh-windows-setup-${profile.slice(0, 8)}.zip`;

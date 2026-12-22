@@ -6,8 +6,8 @@
 
 ## 下载安装
 
-1. 在桌面端打开 **添加服务器 → Linux → 网络连接 → 本地设备**（匿名模式在连接页选择 **本地设备**），允许浏览器的本地网络访问请求。首次安装时选择操作系统及处理器。iOS、iPadOS 和 Android 没有对应的组件，默认隐藏入口。测试站链接指向同一次 `test` 推送的 GitHub Actions 产物，需要登录 GitHub。无直链或产物过期时，打开[近期成功的 test 构建](https://github.com/newbietan/CloudSSH/actions/workflows/deploy.yml?query=branch%3Atest+is%3Asuccess)，在 **Artifacts** 下载匹配的 `cloudssh-local-系统-架构`。测试产物保留最多 90 天，不是签名发行版。
-2. 解压，在解压目录打开终端。核对仓库 `newbietan/CloudSSH`、提交、成功状态和 **Test CloudSSH Local security and build offline workspace** 步骤打印的该平台 SHA-256。包内 `SHA256SUMS` 便于检测文件损坏，不能代替独立来源认证。测试二进制未做 Apple 公证或 Windows Authenticode 签名；若系统或组织策略阻止运行，请从审核过的源代码构建，不要关闭系统保护。
+1. 在桌面端打开 **添加服务器 → Linux → 网络连接 → 本地设备**（匿名模式在连接页选择 **本地设备**），允许浏览器的本地网络访问请求。首次安装时选择操作系统及处理器。iOS、iPadOS 和 Android 没有对应的组件，默认隐藏入口。点击下载即可从官方 GitHub Releases 获取 `cloudssh-local-系统-架构.zip`，无需登录 GitHub。也可直接打开[最新版与校验文件](https://github.com/newbietan/CloudSSH/releases/latest)。同一台电脑的不同站点共用组件，无需逐站安装。
+2. 核对仓库 `newbietan/CloudSSH` 和对应 Release，用同一发布页的 `SHA256SUMS` 核验 ZIP，然后解压并在解压目录打开终端。包内另有一份 `SHA256SUMS` 用于核验程序；校验和不能代替独立来源认证。二进制未做 Apple 公证或 Windows Authenticode 签名；若系统或组织策略阻止运行，请从审核过的源代码构建，不要关闭系统保护。
 3. 以当前桌面用户执行，**不用 sudo，不以管理员身份运行**。安装会复制程序到用户主目录下的 `.cloudssh-local`，注册用户登录启动项并立即启动。保留解压目录，供升级或卸载时使用。
 
 | 平台 | 选择 | 登录项 |
@@ -84,7 +84,9 @@ Get-FileHash .\cloudssh-local.exe -Algorithm SHA256
 
 ## 从源代码构建和验收
 
-组件构建标识独立于网站版本。`scripts/local-build-id.mjs` 根据生产 Go 源码、模块依赖和实际内嵌的离线 HTML/JS/CSS、SSH 引擎生成同一套六平台共用的内容标识（下载包内的 `BUILD.txt`）。网站构建只在内存中计算期望标识，不需要 Go，也不依赖预先生成的本地包。页面只在原有无凭据 HEAD 检测中读取 `X-CloudSSH-Build`，不增加网络请求。官方构建内容不同时另用 `X-CloudSSH-Build-Order` 避免旧部署提示降级（生产复用匹配源码树且通过全量门禁的测试构建序号）；自建版本无法排序时仅提示有不同的可用构建，不强制更新。标识不用于认证或选择下载地址。
+组件构建标识独立于网站版本。`scripts/component-build-id.js` 根据生产 Go 源码、模块依赖和实际内嵌的离线 HTML/JS/CSS、SSH 引擎生成同一套六平台共用的内容标识（下载包内的 `BUILD.txt`）。网站构建只在内存中计算期望标识，不需要 Go，也不依赖预先生成的本地包。页面只在原有无凭据 HEAD 检测中读取 `X-CloudSSH-Build`，不增加网络请求。官方构建内容不同时另用 `X-CloudSSH-Build-Order` 避免旧部署提示降级（生产复用匹配源码树且通过全量门禁的测试构建序号）；自建版本无法排序时仅提示有不同的可用构建，不强制更新。回环服务返回的标识不能用于认证或选择下载地址。
+
+官方 `main` 通过同源码树的全量测试核验后，在生产部署前从对应的 `test` 推送原样提取六个 ZIP，校验来源、摘要、包内文件、程序哈希与共同的构建标识，再发布为 `cloudssh-local-<构建标识>`，同时附上所有 ZIP 的 `SHA256SUMS`。内容未变时复用已发布的版本，不覆盖原文件。正式站固定下载对应版本，构建标识不匹配时停止部署。自建站和测试站默认下载官方最新版。官方测试站额外提供同次推送的预览包（GitHub Actions，需登录，保留最多 90 天），用于验证尚未发布的功能。
 
 在仓库根目录使用项目要求的 Node.js / pnpm 与 Go 1.24+（CI 用 Go 1.26）：
 

@@ -2,6 +2,13 @@ import { generateKeyPairSync } from 'node:crypto';
 import { expect, type Page, test } from './fixtures';
 
 const local = 'http://127.0.0.1:37629/';
+const releases = 'https://github.com/newbietan/CloudSSH/releases';
+const releaseId = process.env.CLOUDSSH_LOCAL_RELEASE_ID;
+const releasePage = releaseId ? `${releases}/tag/cloudssh-local-${releaseId}` : `${releases}/latest`;
+const releaseZip = (target: string) => {
+  const base = releaseId ? `download/cloudssh-local-${releaseId}` : 'latest/download';
+  return `${releases}/${base}/cloudssh-local-${target}.zip`;
+};
 
 async function openAddServer(page: Page): Promise<void> {
   await page.route('**/api/auth/me', route => route.fulfill({
@@ -331,7 +338,7 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
   await expect(upgrade).toContainText('当前组件仍可正常使用，但建议升级，运行下方命令后刷新页面。');
   await expect(upgrade.locator('select option')).toHaveCount(6);
   await upgrade.locator('select').selectOption('windows-arm64');
-  await expect(upgrade.locator('a')).toHaveAttribute('href', /^https:\/\/github\.com\/newbietan\/CloudSSH\/actions\//);
+  await expect(upgrade.locator('a').first()).toHaveAttribute('href', releaseZip('windows-arm64'));
   await expect(upgrade.locator('code')).toHaveText('.\\cloudssh-local.exe install');
   await page.keyboard.press('Escape');
   await expect(upgrade).toHaveCount(0);
@@ -607,15 +614,19 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
   await expect(page.locator('#server-submit-btn')).toBeDisabled();
   await expect(page.locator('#server-submit-btn')).toBeHidden();
   await expect(setup.locator('select option')).toHaveCount(6);
-  for (const target of ['windows-arm64', 'linux-amd64', 'darwin-arm64']) {
+  for (const target of ['windows-arm64', 'windows-amd64', 'linux-amd64', 'linux-arm64', 'darwin-arm64', 'darwin-amd64']) {
     await setup.locator('select').selectOption(target);
     const download = setup.locator('.local-install a').first();
     await expect(download).toContainText('cloudssh-local-' + target);
-    await expect(download).toHaveAttribute('href', /^https:\/\/github\.com\/newbietan\/CloudSSH\/actions\//);
+    await expect(download).toHaveAttribute('href', releaseZip(target));
+    await expect(download).toHaveAttribute('rel', 'noopener noreferrer');
     await expect(setup.locator('code')).toHaveText(target.startsWith('windows') ?
       '.\\cloudssh-local.exe install' : 'chmod +x ./cloudssh-local\n./cloudssh-local install');
   }
-  await expect(setup.locator('a')).toHaveCount(1);
+  await expect(setup.locator('a').nth(1)).toHaveAttribute('href', releasePage);
+  if (!process.env.CLOUDSSH_LOCAL_ARTIFACTS || releaseId) {
+    await expect(setup.locator('a[href*="/actions/"]')).toHaveCount(0);
+  }
   await expect(setup.locator('p, h3, .local-device-open')).toHaveCount(0);
   await page.click('#modal-transport-tab-direct');
   await expect(page.locator('#server-host')).toHaveValue('example.com');
@@ -968,7 +979,7 @@ test('anonymous deployments keep an opt-in setup without passing credentials or 
   await page.click('#local-anonymous-btn');
   const dialog = page.locator('dialog[open][aria-labelledby="local-title"]');
   await expect(dialog.locator('.local-install')).toBeVisible();
-  await expect(dialog.locator('a')).toHaveCount(1);
+  await expect(dialog.locator('a').nth(1)).toHaveAttribute('href', releasePage);
   await expect(dialog.locator('.local-device-open, .local-install p')).toHaveCount(0);
   expect(requests).toEqual([local]);
   await page.keyboard.press('Escape');

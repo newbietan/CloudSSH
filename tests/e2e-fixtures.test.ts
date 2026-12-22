@@ -71,9 +71,11 @@ describe('E2E 网络隔离门禁', () => {
   it('离线构建不递归读取自身标识，也不嵌入云端下载编号', () => {
     vi.stubEnv('E2E_TEST', '');
     vi.stubEnv('CLOUDSSH_LOCAL_ARTIFACTS', '123,456');
+    vi.stubEnv('CLOUDSSH_LOCAL_RELEASE_ID', 'a'.repeat(24));
     const local = viteConfig({ command: 'build', mode: 'local-ssh' });
     expect(local.plugins).toEqual([]);
     expect(local.define?.__LOCAL_BUILD__).toBe('null');
     expect(local.define?.__LOCAL_ARTIFACTS__).toBe('""');
+    expect(local.define?.__LOCAL_RELEASE_ID__).toBe('""');
   });
 });
