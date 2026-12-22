@@ -10,7 +10,7 @@ import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './ag
 import { initI18n, onLocaleChange, t } from './i18n';
 import { initLocalFrame, LOCAL_APP } from './local-session';
 import { savedLogin, showLocalInventory } from './local-device-form';
-import { initLocalSetup, registerLocalSessionHandler } from './local-setup';
+import { registerLocalSessionHandler } from './local-setup';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
 import { ServerList } from './server-list';
@@ -300,6 +300,7 @@ function deactivateTerminalView(reason: 'leave' | 'server-picker' = 'leave'): vo
 }
 
 function showAuthSection(): boolean {
+  registerLocalSessionHandler(null);
   closeAdminGitHubBinding();
   expiryReminderPanel.close();
   const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement | null;
@@ -322,9 +323,6 @@ function showAuthSection(): boolean {
   document.getElementById('server-modal')!.classList.add('hidden');
   document.getElementById('server-modal')!.classList.remove('flex');
 
-  document.getElementById('local-anonymous-btn')?.classList.toggle('hidden',
-    appConfig.githubAuthRequired || (appConfig.authMode === 'password' &&
-      (appConfig.passwordHashInvalid || !appConfig.passwordAuth)));
   // 匿名模式/退出登录：隐藏 AI Agent 按钮（桌面分段条与移动端菜单）
   document.getElementById('agent-toggle-btn')?.classList.add('hidden');
   document.getElementById('mobile-agent-btn')?.classList.add('hidden');
@@ -353,6 +351,17 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
   mcpManager.setIdentity(serverOwnerKey(user), config.authMode);
   const previousGithubId = currentGithubId;
   isLoggedIn = true;
+  registerLocalSessionHandler(session => {
+    const hostInfo: SSHHostInfo = {
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      isLocal: true,
+    };
+    const { terminal } = showTerminalWithNewTab(session.label, hostInfo);
+    terminal.mount();
+    terminal.connectWithWebSocket(session.socket, hostInfo);
+  });
   currentGithubId = user.github_id;
   tabManager?.setUser(currentGithubId);
   if (previousGithubId !== null && previousGithubId !== currentGithubId) {
@@ -1163,19 +1172,6 @@ async function init(): Promise<void> {
   consumeAdminSetupRoute();
   window.addEventListener('hashchange', consumeAdminSetupRoute);
 
-  registerLocalSessionHandler(session => {
-    const hostInfo: SSHHostInfo = {
-      host: session.host,
-      port: session.port,
-      username: session.username,
-      isLocal: true,
-    };
-    const { terminal } = showTerminalWithNewTab(session.label, hostInfo);
-    terminal.mount();
-    terminal.connectWithWebSocket(session.socket, hostInfo);
-  });
-
-  initLocalSetup();
   const loadingStatus = document.getElementById('app-loading-status')!;
   const loadingError = document.getElementById('app-loading-error')!;
   const retryButton = document.getElementById('app-loading-retry') as HTMLButtonElement;

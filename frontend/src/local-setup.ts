@@ -40,7 +40,7 @@ export interface LocalDeviceMount {
 
 let localSessionHandler: ((session: BridgedLocalSession) => void) | null = null;
 
-export function registerLocalSessionHandler(handler: (session: BridgedLocalSession) => void): void {
+export function registerLocalSessionHandler(handler: typeof localSessionHandler): void {
   localSessionHandler = handler;
 }
 
@@ -291,7 +291,7 @@ function showOptionalUpdate(): HTMLDialogElement {
   return dialog;
 }
 
-export type LocalMountMode = 'dialog' | 'add' | 'cards';
+export type LocalMountMode = 'add' | 'cards';
 
 const noopMount: LocalDeviceMount = {
   dispose() {},
@@ -306,13 +306,14 @@ const noopMount: LocalDeviceMount = {
 export function mountLocalDevice(
   container: HTMLElement,
   modal: HTMLElement,
-  mode: LocalMountMode = 'dialog',
-  options: { initialDetails?: { name: string; tags: string }; onSessionStarted?: () => void } = {}
+  mode: LocalMountMode,
+  options: { initialDetails?: { name: string; tags: string } } = {}
 ): LocalDeviceMount {
   const cards = mode === 'cards';
   const hideSaved = mode === 'add';
   const hideDetails = mode === 'add';
-  if (!supportsLocalDevice()) return noopMount;
+  // Only signed-in User Space registers a handler, even if a saved preference exists.
+  if (!localSessionHandler || !supportsLocalDevice()) return noopMount;
   const events = new AbortController();
   const bar = document.createElement('div');
   bar.className = 'local-device-status';
@@ -414,7 +415,6 @@ export function mountLocalDevice(
       }
       const socket = new BridgedLocalSocket(event.ports[0], () => releaseSession(sessionId));
       activeSessions.set(sessionId, socket);
-      options.onSessionStarted?.();
       localSessionHandler({
         sessionId,
         label: data.label,
@@ -583,56 +583,4 @@ export function confirmLocalClose(): Promise<boolean> {
     title: t('local.title'), message: t('local.closeSession'),
     confirmText: t('terminal.disconnect'), variant: 'warning',
   });
-}
-
-// Anonymous deployments have no server manager; keep their original entry point.
-export function initLocalSetup(): void {
-  if (!supportsLocalDevice()) return;
-  const target = document.getElementById('connection-form-container');
-  if (!target) return;
-  const button = localizedElement('button', 'local.title');
-  button.type = 'button';
-  button.id = 'local-anonymous-btn';
-  button.className = 'cyber-button text-primary py-2 px-3 text-xs font-bold mt-4 w-full';
-  let activeDialog: HTMLDialogElement | null = null;
-  let activeMount: LocalDeviceMount | null = null;
-  const cleanupDialog = () => {
-    if (!activeDialog || activeDialog.open || activeMount?.hasActiveSessions()) return;
-    activeMount?.dispose();
-    activeMount = null;
-    activeDialog.remove();
-    activeDialog = null;
-  };
-  button.addEventListener('click', () => {
-    if (activeDialog && activeMount) {
-      activeMount.resetForm();
-      if (!activeDialog.open) activeDialog.showModal();
-      return;
-    }
-    const dialog = document.createElement('dialog');
-    dialog.className = 'app-modal';
-    dialog.setAttribute('aria-labelledby', 'local-title');
-    dialog.style.setProperty('--app-modal-width', '34rem');
-    const panel = document.createElement('section');
-    panel.className = 'app-modal__panel';
-    const dismiss = async () => {
-      if (!dialog.classList.contains('local-device-session') || await confirmLocalClose()) dialog.close();
-    };
-    dialog.addEventListener('cancel', event => { event.preventDefault(); void dismiss(); });
-    const { header } = createModalHeader('local-title', 'local.title', () => void dismiss());
-    header.classList.add('app-modal__header--bar');
-    const body = document.createElement('div');
-    body.className = 'app-modal__inset';
-    panel.append(header, body);
-    dialog.append(panel);
-    document.body.append(dialog);
-    activeDialog = dialog;
-    dialog.showModal();
-    activeMount = mountLocalDevice(body, dialog, 'dialog', {
-      onSessionStarted: () => { if (dialog.open) dialog.close(); },
-    });
-    activeMount.onSessionsEmpty(cleanupDialog);
-    dialog.addEventListener('close', cleanupDialog);
-  });
-  target.after(button);
 }

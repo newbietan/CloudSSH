@@ -1,6 +1,6 @@
 import { isDetectedOS } from '../../src/os-key';
 import { localizedElement, onLocaleChange, t } from './i18n';
-import { createDeviceCard, deviceName, setDeviceConnecting } from './device-card';
+import { createDeviceCard, createRecentConnection, deviceName, setDeviceConnecting } from './device-card';
 import { deviceFields, editDevice } from './device-fields';
 import { migrateAnonymousDevices } from './anonymous-devices';
 import {
@@ -99,8 +99,9 @@ export async function savedLogin(row: SavedDevice): Promise<LocalLogin | null> {
 // targets nor credential actions can be supplied through postMessage.
 export class BrowserDeviceForm {
   private remember = document.querySelector<HTMLInputElement>('#remember-me')!;
-  private details = deviceFields('device-remember');
+  private details = LOCAL_APP ? deviceFields('device-remember') : undefined;
   private saved = document.createElement('section');
+  private list: HTMLElement = this.saved;
   private useNew = localizedElement('button', 'local.useNew');
   private selected?: Pick<SavedDevice, 'id' | 'savedAt' | 'name'>;
   private chosen?: Pick<SavedDevice, 'id' | 'savedAt' | 'name' | 'os'>;
@@ -109,39 +110,54 @@ export class BrowserDeviceForm {
   private revision = 0;
 
   constructor(private fill: (item: LocalTarget) => void) {
-    this.saved.id = 'local-saved';
     this.saved.hidden = true;
-    this.saved.className = 'device-grid';
-    this.saved.setAttribute('aria-label', t('local.saved'));
-    this.remember.form!.after(this.saved);
+    const form = this.remember.form!;
+    if (this.details) {
+      form.prepend(this.details.fields);
+      this.saved.id = 'local-saved';
+      this.saved.className = 'device-grid';
+      this.saved.setAttribute('aria-label', t('local.saved'));
+      form.after(this.saved);
+    } else {
+      this.saved.id = 'recent-connections-section';
+      this.saved.className = 'mt-6 pt-4 border-t border-dim';
+      const title = localizedElement('h3', 'auth.recent');
+      title.className = 'text-xs font-bold tracking-[0.1em] text-[var(--accent-secondary)] mb-3';
+      this.list = document.createElement('div');
+      this.list.id = 'recent-connections-list';
+      this.list.className = 'space-y-2 max-h-[160px] overflow-y-auto custom-scrollbar pr-1';
+      this.saved.append(title, this.list);
+      form.append(this.saved);
+    }
     this.remember.autocomplete = 'off';
     this.remember.classList.add('shrink-0');
     const label = document.querySelector<HTMLLabelElement>('label[for="remember-me"]')!;
     label.removeAttribute('data-i18n');
     const hint = localizedElement('span', 'local.sharedDevice');
     hint.id = 'local-remember-hint';
-    label.replaceChildren(localizedElement('span', 'local.rememberDevice'), hint);
+    label.replaceChildren(localizedElement('span', LOCAL_APP ? 'local.rememberDevice' : 'auth.remember'), hint);
     this.useNew.type = 'button';
     this.useNew.className = 'local-use-new text-xs text-primary underline';
-    this.remember.form!.prepend(this.details.fields);
     this.remember.parentElement!.after(this.useNew);
     this.useNew.addEventListener('click', () => this.clear());
     this.remember.addEventListener('change', () => this.syncSaveState());
     for (const id of ['host', 'port', 'username']) {
       document.getElementById(id)!.addEventListener('input', () => {
-        if (this.selected || this.chosen) this.details.fill({});
+        if (this.selected || this.chosen) this.details?.fill({});
         this.clear();
       });
     }
     onDevicesChange(() => void this.refresh());
-    setParentDetailsHandler(details => {
-      if (!this.selected) this.details.fill(details);
-    });
-    setParentResetHandler(() => {
-      this.remember.form?.reset();
-      this.details.fill({});
-      this.reset();
-    });
+    if (LOCAL_APP) {
+      setParentDetailsHandler(details => {
+        if (!this.selected) this.details?.fill(details);
+      });
+      setParentResetHandler(() => {
+        form.reset();
+        this.details?.fill({});
+        this.reset();
+      });
+    }
     this.reset();
     void this.refresh();
   }
@@ -163,6 +179,7 @@ export class BrowserDeviceForm {
   }
 
   private readDetails(): DeviceDetails {
+    if (!this.details) return {};
     return isParentDetailsHidden() ? getParentDeviceDetails() : this.details.read();
   }
 
@@ -170,11 +187,11 @@ export class BrowserDeviceForm {
 
   private syncSaveState(): void {
     const rememberHidden = this.remember.parentElement!.hidden;
-    this.details.fields.hidden = rememberHidden;
+    if (this.details) this.details.fields.hidden = rememberHidden;
     const willSave = !this.selected && this.remember.checked && !rememberHidden;
     const connectLabel = document.querySelector<HTMLElement>('#connect-btn [data-i18n]');
     if (connectLabel) {
-      const key = willSave ? 'local.saveAndConnect' : 'auth.execute';
+      const key = willSave ? (LOCAL_APP ? 'local.saveAndConnect' : 'auth.saveAndConnect') : 'auth.execute';
       connectLabel.dataset.i18n = key;
       connectLabel.textContent = t(key);
     }
@@ -207,22 +224,23 @@ export class BrowserDeviceForm {
       // Private browsing may disable IndexedDB. Ordinary unsaved connections still work.
       if (revision !== this.revision) return;
       this.saved.hidden = !LOCAL_CARDS;
-      this.saved.replaceChildren(localizedElement('span', 'local.storageError'));
+      this.list.replaceChildren(localizedElement('span', 'local.storageError'));
       return;
     }
     if (revision !== this.revision) return;
     this.saved.hidden = !LOCAL_CARDS && rows.length === 0;
-    this.saved.replaceChildren();
+    this.list.replaceChildren();
     if (LOCAL_CARDS && !rows.length) {
       const empty = localizedElement('span', 'local.noLan');
       empty.className = 'text-xs text-muted';
-      this.saved.append(empty);
+      this.list.append(empty);
     }
+    const render = LOCAL_APP ? createDeviceCard : createRecentConnection;
     for (const row of rows) {
       const legacy = Boolean(row.secret && row.secret.v !== 2);
       const choose = () => {
         this.fill(row);
-        this.details.fill(row);
+        this.details?.fill(row);
         this.chosen = { id: row.id, savedAt: row.savedAt, name: row.name, os: row.os };
         if (!row.secret) {
           this.syncSaveState();
@@ -243,7 +261,7 @@ export class BrowserDeviceForm {
         document.getElementById('auth-key-section')!.hidden = true;
         document.getElementById('connect-btn')!.focus();
       };
-      const card = createDeviceCard(row, {
+      const card = render(row, {
         select: LOCAL_CARDS ? undefined : choose,
         connect: legacy ? undefined : button => {
           if (this.connectingCard || document.querySelector<HTMLButtonElement>('#connect-btn')!.disabled) return;
@@ -271,7 +289,7 @@ export class BrowserDeviceForm {
         this.connectingCard.button = card.querySelector<HTMLButtonElement>('.local-saved-connect')!;
         setDeviceConnecting(this.connectingCard.button, true);
       }
-      this.saved.append(card);
+      this.list.append(card);
     }
   }
 
@@ -302,10 +320,11 @@ export class BrowserDeviceForm {
     const details = this.readDetails();
     const detailsKey = save ? JSON.stringify(details) : '';
     const chosen = this.chosen;
-    const label = selected?.name || details.name || chosen?.name;
+    const label = LOCAL_APP ? selected?.name || details.name || chosen?.name : undefined;
     const site = localSite();
     try {
       let value = entered;
+      let saveDetails = details;
       if (selected) {
         const row = await currentDevice(target);
         if (!row || selected.id !== deviceId(site, target) || row.savedAt !== selected.savedAt ||
@@ -328,11 +347,13 @@ export class BrowserDeviceForm {
         if (existing && !await confirmAction({
           title: t('local.replace'), message: deviceLabel(existing), variant: 'warning',
         })) return null;
+        // Replacing an anonymous credential must not clear metadata edited in User Space.
+        if (!LOCAL_APP && existing) saveDetails = { name: existing.name, tags: existing.tags };
       }
 
       const result = await prepareLogin(target, value);
       if (!result) return null;
-      const pending = save ? await sealDevice(site, target, entered, details) : undefined;
+      const pending = save ? await sealDevice(site, target, entered, saveDetails) : undefined;
       if (chosen !== this.chosen || selected !== this.selected || save !== (!selected && this.remember.checked) ||
           (save && JSON.stringify(this.readDetails()) !== detailsKey)) return null;
       const source = pending?.row ?? (selected || target.authMethod === 'none' ? chosen : undefined);

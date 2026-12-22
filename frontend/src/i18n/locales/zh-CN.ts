@@ -218,6 +218,8 @@ export const zhCN = {
   'auth.regionHint': '连接区域',
   'auth.regionOptional': '可选；自动模式由 Cloudflare 调度',
   'auth.remember': '记住连接信息',
+  'auth.saveAndConnect': '保存并连接',
+  'auth.editConnection': '编辑连接',
   'auth.execute': '建立连接',
   'auth.statusOffline': '状态：离线',
   'auth.statusOnline': '状态：在线',

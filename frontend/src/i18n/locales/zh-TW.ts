@@ -218,6 +218,8 @@ export const zhTW = {
   'auth.regionHint': '連線區域',
   'auth.regionOptional': '可選；自動模式由 Cloudflare 排程',
   'auth.remember': '記住連線資訊',
+  'auth.saveAndConnect': '儲存並連線',
+  'auth.editConnection': '編輯連線',
   'auth.execute': '建立連線',
   'auth.statusOffline': '狀態：離線',
   'auth.statusOnline': '狀態：線上',

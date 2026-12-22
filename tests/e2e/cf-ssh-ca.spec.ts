@@ -130,5 +130,5 @@ test('CA 签发禁止重复提交，修改主机/模式丢弃迟到证书，正�
   expect(signRequests).toBe(3);
   expect(configs[0]).toMatchObject({ authMethod: 'publickey', certificate: 'short-lived-certificate' });
   expect(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'))).toBeNull();
-  await expect(page.locator('#local-saved')).toBeHidden();
+  await expect(page.locator('#recent-connections-section')).toBeHidden();
 });

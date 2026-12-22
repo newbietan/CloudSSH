@@ -64,6 +64,7 @@ html.local-hide-details #connection-form > .device-fields { display: none; }
 .device-card .local-saved-edit,
 .device-card .local-saved-remove { display: grid; place-items: center; }
 .device-card .local-saved-use:hover { text-decoration: underline; }
+#recent-connections-list .material-symbols-outlined,
 .local-saved-connect .material-symbols-outlined { font-size: 14px; }
 .local-saved-connect .app-loading-spinner {
   width: 14px;
@@ -270,15 +271,13 @@ html:has(#local-saved-list), body:has(#local-saved-list) {
 }
 #server-local-cards.local-device-session { background: var(--bg); }
 #server-local-cards.local-device-dialog { background: transparent; }
-#server-modal.local-device-session,
-dialog.app-modal.local-device-session {
+#server-modal.local-device-session {
   width: 100%;
   max-height: 100dvh;
   height: var(--visual-viewport-height, 100dvh);
   padding: 0;
 }
-#server-modal.local-device-session .server-modal-panel,
-dialog.app-modal.local-device-session .app-modal__panel {
+#server-modal.local-device-session .server-modal-panel {
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -290,7 +289,7 @@ dialog.app-modal.local-device-session .app-modal__panel {
 }
 /* An iframe's native dialog cannot escape the parent form's scrollport.
    Reserve the bounded panel for the same frame until the prompt closes. */
-:is(#server-modal.local-device-mode, dialog.app-modal).local-device-dialog > .app-modal__panel {
+#server-modal.local-device-mode.local-device-dialog > .app-modal__panel {
   display: flex;
   flex-direction: column;
   height: var(--local-start-height, 36rem);
@@ -298,8 +297,7 @@ dialog.app-modal.local-device-session .app-modal__panel {
 #server-modal.local-device-mode:is(.local-device-session, .local-device-dialog)
   :is(#server-kind-switch, .server-identity-fields, #server-transport-selector),
 :is(.local-device-session, .local-device-dialog) .local-device-status,
-#server-modal.local-device-session .server-modal-header,
-dialog.app-modal.local-device-session .app-modal__header { display: none; }
+#server-modal.local-device-session .server-modal-header { display: none; }
 #server-modal.local-device-mode:is(.local-device-session, .local-device-dialog)
   :is(.server-modal-fields, #server-local-device),
 :is(.local-device-session, .local-device-dialog) .local-device,

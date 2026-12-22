@@ -554,7 +554,7 @@ export class ConnectionForm {
         </div>
         <div class="flex items-center gap-2 mt-2">
           <input type="checkbox" id="remember-me" class="accent-[var(--accent)] w-4 h-4 cursor-pointer">
-          <label for="remember-me" class="text-xs text-muted cursor-pointer select-none" data-i18n="local.rememberDevice"></label>
+          <label for="remember-me" class="text-xs text-muted cursor-pointer select-none" data-i18n="auth.remember">记住连接信息</label>
         </div>
         <div class="pt-4">
           <button id="connect-btn" class="connect-btn w-full py-3 px-4 text-xs font-bold tracking-[0.1em] uppercase flex items-center justify-center gap-2" type="submit">

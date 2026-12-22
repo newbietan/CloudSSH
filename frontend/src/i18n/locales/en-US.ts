@@ -273,6 +273,8 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'auth.regionHint': 'Connection region',
   'auth.regionOptional': 'Optional; Auto lets Cloudflare choose',
   'auth.remember': 'Remember connection',
+  'auth.saveAndConnect': 'Save & connect',
+  'auth.editConnection': 'Edit connection',
   'auth.execute': 'Connect',
   'auth.statusOffline': 'Status: Offline',
   'auth.statusOnline': 'Status: Online',
