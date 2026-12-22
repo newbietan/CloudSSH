@@ -41,7 +41,7 @@ test('compact anonymous connections use tab labels and support metadata and sort
   await page.goto('/?lang=zh-CN');
   // Anonymous sessions always use username@host, without saving unless requested.
   await expect(page.locator('#device-remember-name, #device-remember-tags, #local-anonymous-btn')).toHaveCount(0);
-  await expect(page.locator('label[for="remember-me"]')).toContainText('记住连接信息');
+  await expect(page.locator('label[for="remember-me"]')).toContainText('保存设备');
   await page.fill('#host', 'temp.example');
   await page.fill('#username', 'alice');
   await page.fill('#password', 'temp-secret');

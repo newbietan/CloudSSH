@@ -199,7 +199,7 @@ export async function openEmbedded(page, index = 0) {
   // The CI cloud build contains run-specific download links; they must not change the offline ID.
   await page.locator('#server-local-content [data-i18n="local.ready"]').waitFor();
   assert.equal(await page.locator('#server-local-content .local-update-button').isVisible(), false);
-  assert.equal(await device.locator('label[for="remember-me"]').innerText(), 'Remember device');
+  assert.equal(await device.locator('label[for="remember-me"]').innerText(), 'Save device');
   assert.equal(await device.locator('#auth-section').evaluate(el => getComputedStyle(el).animationName), 'none');
   assert.equal(await device.inputValue('#host'), '');
   assert.equal(await device.inputValue('#username'), '');

@@ -107,7 +107,7 @@
 - **自研 TypeScript SSH-2.0 协议栈**：零外部 SSH 库依赖，基于 Web Crypto API 实现传输、加密与通道多路复用；兼容 `SSH_MSG_NEWKEYS` 同 TCP 分包合并及 Dropbear 等轻量服务端。
 - **多种认证方式与凭据库**：支持密码（含显式空密码）、RFC 4252 §5.2 `none` 无认证、RFC 4256 多轮 `keyboard-interactive`、Ed25519 / ECDSA P-256/P-384/P-521 / RSA-SHA2 私钥、OpenSSH 用户证书，以及 Access 模式下的 Cloudflare 原生短期 SSH CA 证书；内置账户级 **SSH 凭据库**，可集中管理与轮换多机复用的密码/私钥（含指纹校验、引用计数与删除保护）。
 - **多跳 SSH 跳板机**：登录用户可将已保存服务器串联为最多 3 级 `direct-tcpip` 跳板链，无需远端安装 `nc`/`socat`；每一跳独立完成认证并按完整路径隔离 TOFU 指纹。
-- **[本地设备（CloudSSH Local）](docs/local-ssh.md)**：在浏览器所在的 macOS、Windows 或 Linux 电脑安装一次，随用户登录启动。多个 CloudSSH 站点可共用同一组件，无需配对。安装和更新可在站内直接下载，也可前往[官方 Release](https://github.com/newbietan/CloudSSH/releases/tag/cloudssh-local) 获取六个平台的 ZIP 和 SHA256SUMS，无需登录 GitHub。兼容的旧组件会提示可选更新，只有缺少必需功能时才要求升级。登录后从「添加服务器 → 本地设备」直连私有 IP 的 SSH/SFTP，目标无需额外程序，会话不经 Cloudflare。仅在可信局域网中使用：首次验签通过后自动记录主机指纹，指纹变化仍会阻止登录并要求核对。匿名页不提供局域网连接，仅在勾选「记住连接信息」后将连接加密保存在浏览器，显示在「最近连接」中。登录后可通过用户空间筛选栏的「显示本地设备」开关（默认关闭，浏览器按站点记住选择），查看局域网设备和同站点保存的匿名连接，编辑名称、标签和凭据；同站点、同浏览器的其他账号也可使用所存凭据，请勿在公共设备保存。
+- **[本地设备（CloudSSH Local）](docs/local-ssh.md)**：在浏览器所在的 macOS、Windows 或 Linux 电脑安装一次，随用户登录启动。多个 CloudSSH 站点可共用同一组件，无需配对。安装和更新可在站内直接下载，也可前往[官方 Release](https://github.com/newbietan/CloudSSH/releases/tag/cloudssh-local) 获取六个平台的 ZIP 和 SHA256SUMS，无需登录 GitHub。兼容的旧组件会提示可选更新，只有缺少必需功能时才要求升级。登录后从「添加服务器 → 本地设备」直连私有 IP 的 SSH/SFTP，目标无需额外程序，会话不经 Cloudflare。仅在可信局域网中使用：首次验签通过后自动记录主机指纹，指纹变化仍会阻止登录并要求核对。匿名页不提供局域网连接，仅在勾选「保存设备」后将连接加密保存在浏览器，显示在「最近连接」中。登录后可通过用户空间筛选栏的「显示本地设备」开关（默认关闭，浏览器按站点记住选择），查看局域网设备和同站点保存的匿名连接，编辑名称、标签和凭据；同站点、同浏览器的其他账号也可使用所存凭据，请勿在公共设备保存。
 - **Cloudflare 隧道直连内网**：通过 Cloudflare Tunnel（`cloudflared`）WebSocket Carrier 直连无公网 IP、无开放端口的内网主机，可选配 Zero Trust Service Token（Client ID / Client Secret），无缝复用 SSH、SFTP 与 AI Agent。
 - **一次性 SSH 分享**：所有者可为已保存 SSH 服务器签发限领一次的临时链接（不含明文凭据），支持接收方终端/SFTP 使用、设备绑定断线 60 秒内恢复、所有者随时撤销及终端输出/SFTP 审计。
 - **智能区域调度与网络状态**：支持 IPv4/IPv6 双栈、直连保存时通过第三方 IPinfo 推断并持久化 DO 区域（`locationHint`，可手动覆盖，跳板下游不外发主机信息）、浏览器 ↔ Worker 与 Worker ↔ SSH 双段延迟显示，以及自动识别已保存服务器操作系统图标。
@@ -125,7 +125,7 @@
 
 - **Theme V4 与液态玻璃交互**：内置 Standard Dark、Standard Light、Cyberpunk 与 Liquid Glass 四款主题，终端抽屉采用悬浮液态分段切换器与物理弹簧滑块；支持渐进动画降级（`prefers-reduced-motion`）与无障碍焦点环。
 - **多套自定义主题与编辑器**：支持在前端管理最多 20 套自定义主题（已登录用户跨设备云同步，匿名用户保存于浏览器本地），配套 [GitHub Pages 可视化主题编辑器](https://newbietan.github.io/CloudSSH/theme-editor/) 实时预览与导出 JSON。
-- **自托管字体、多语言与响应式**：随包分发 Material Symbols Outlined 与 JetBrains Mono 字体/图标，不再依赖 Google Fonts（详见 [字体本地化说明](docs/local-fonts.md)）；内置简体中文、繁體中文与英文切换；已保存 SSH 与 Windows 卡片统一标签筛选、搜索、排序与分页（桌面/平板每页 6 张、手机 3 张），匿名连接勾选「记住连接信息」后通过每条记录独立的不可导出 AES-256-GCM 密钥在浏览器 IndexedDB 加密保存（兼容迁移旧版最多 5 条明确加密的记录，不导入普通历史）。
+- **自托管字体、多语言与响应式**：随包分发 Material Symbols Outlined 与 JetBrains Mono 字体/图标，不再依赖 Google Fonts（详见 [字体本地化说明](docs/local-fonts.md)）；内置简体中文、繁體中文与英文切换；已保存 SSH 与 Windows 卡片统一标签筛选、搜索、排序与分页（桌面/平板每页 6 张、手机 3 张），匿名连接勾选「保存设备」后通过每条记录独立的不可导出 AES-256-GCM 密钥在浏览器 IndexedDB 加密保存（兼容迁移旧版最多 5 条明确加密的记录，不导入普通历史）。
 - **服务器到期与自动续期提醒**：同时覆盖已保存的 Linux（SSH）与 Windows Server（RDP）服务器，支持设置到期日及按月/按季/按年自动续期（按账单锚定日顺延并处理月末日期）；临近 1 天到期/自动续费或已过期时在卡片与顶部汇总栏高亮提醒，支持一键筛选与按到期时间排序；可选配置账户级 **Telegram Bot** 或 **飞书/Lark 官方自定义机器人**，由 `UserDBDO` Alarm 按当地时区 09:00 主动推送汇总通知（凭据经 AES-256-GCM 加密保存，消息仅含服务器名称与到期日）。
 
 ### Windows 远程桌面（内置）
