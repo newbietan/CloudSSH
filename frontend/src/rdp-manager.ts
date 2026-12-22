@@ -3,6 +3,7 @@ import { normalizeServerTags } from '../../src/server-tags';
 import { ExpiryFieldsControl } from './expiry-fields';
 import { localizedElement, t, type TranslationKey } from './i18n';
 import { parsePort } from './port';
+import { notify } from './ui-feedback';
 
 const API = '/api/rdp/profiles';
 type FieldPrefix = 'label' | 'person' | 'key' | '>' | ':';
@@ -193,7 +194,10 @@ export class RdpManager {
       this.domain.value = data.domain;
     } catch {
       // Identity could not be verified: require a complete replacement, never reuse the password.
-      if (this.generation === generation) this.username.value = 'Administrator';
+      if (this.generation === generation) {
+        this.username.value = 'Administrator';
+        notify(t('rdp.identityUnavailable'), { variant: 'warning' });
+      }
     } finally {
       if (this.generation === generation) {
         this.loginFields.disabled = this.loadingIdentity = false;

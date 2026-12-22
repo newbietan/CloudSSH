@@ -5,7 +5,7 @@ import { localizedElement, t } from './i18n';
 import { LOCAL_APP } from './local-platform';
 import {
   DeviceChangedError, deviceDetails, type DeviceDetails, DeviceExistsError, type DeviceUpdate,
-  type LocalTarget, type SavedDevice, updateDevice,
+  credentialTooLarge, type LocalTarget, type SavedDevice, updateDevice, validDeviceHost,
 } from './local-vault';
 import { createModalHeader } from './modal-ui';
 import { parsePort } from './port';
@@ -297,18 +297,19 @@ export function editDevice(
     const port = parsePort(portInput.value);
     const username = userInput.value;
 
-    if (LOCAL_APP && (!host || (port !== null && isRestrictedTcpPort(port)))) {
+    if (LOCAL_APP && !host) {
       notify(t('local.target'), { variant: 'warning' });
       hostInput.focus();
       return;
     }
-    if (!host || /[\s/?#@]/.test(host) || !username) {
+    const validHost = validDeviceHost(host);
+    if (!validHost || !username || username.length > 1024) {
       notify(t('auth.validationHostUser'), { variant: 'warning' });
-      (host ? userInput : hostInput).focus();
+      (validHost ? userInput : hostInput).focus();
       return;
     }
     if (port === null || isRestrictedTcpPort(port)) {
-      notify(t('auth.validationPort'), { variant: 'warning' });
+      notify(t(port === null ? 'auth.validationPort' : LOCAL_APP ? 'local.target' : 'rdp.restrictedPort'), { variant: 'warning' });
       portInput.focus();
       return;
     }
@@ -333,6 +334,12 @@ export function editDevice(
         keyInput.focus();
         return;
       }
+    }
+
+    if (secret && credentialTooLarge(secret)) {
+      notify(t('credentials.validationTooLarge'), { variant: 'warning' });
+      (authMethod === 'publickey' ? keyInput : passwordInput).focus();
+      return;
     }
 
     // Editing a browser card in User Space must not reset its anonymous routing preference.

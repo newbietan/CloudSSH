@@ -14,7 +14,9 @@ const ACTIVE_STATES = new Set(['queued', 'pending', 'requested', 'waiting', 'in_
 const REQUIRED_STEPS = [
   'Type check',
   'Unit and integration tests',
+  'Test CloudSSH Local security and build offline workspace',
   'Build frontend',
+  'Verify loopback UI, SSH and SFTP with temporary OpenSSH',
   'Browser E2E and accessibility tests',
   'Deploy verified artifact (test)',
 ];
@@ -60,7 +62,10 @@ async function verifyAttempt(root, run, { get, sleep, log }) {
   for (let index = 0; index <= EVIDENCE_RETRY_MS.length; index++) {
     const evidence = inspectAttempt(await get(path, { allowMissing: true }), run);
     if (evidence === 'verified') {
-      return { runId: run.id, runAttempt: run.run_attempt, testCommit: run.head_sha };
+      return {
+        runId: run.id, runAttempt: run.run_attempt, testCommit: run.head_sha,
+        runNumber: isId(run.run_number) ? run.run_number : null,
+      };
     }
     if (evidence === 'rejected' || index === EVIDENCE_RETRY_MS.length) return null;
     // GitHub may mark the run successful before publishing all of this attempt's steps.
@@ -185,6 +190,7 @@ async function main() {
   if (GITHUB_STEP_SUMMARY) appendFileSync(GITHUB_STEP_SUMMARY, `${summary}\n`);
   if (process.env.GITHUB_OUTPUT) {
     appendFileSync(process.env.GITHUB_OUTPUT, `tested_sha=${result.testCommit}\n`);
+    appendFileSync(process.env.GITHUB_OUTPUT, `tested_run_number=${result.runNumber ?? ''}\n`);
   }
 }
 

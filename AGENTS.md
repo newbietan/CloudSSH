@@ -131,7 +131,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 
 5 个活跃 SQLite Durable Objects（`wrangler.toml` 声明绑定与只追加 migration）：
 
-1. **SSHSessionDO** (`src/worker/durable-object.ts`)：管理浏览器 WebSocket ↔ 出站 TCP/Tunnel/跳板链与 SSH 会话；虽通过 Hibernation API 接收 WS，但活跃出站 TCP 期间不会休眠。
+1. **SSHSessionDO** (`src/worker/durable-object.ts`)：管理浏览器 WebSocket ↔ 出站 TCP/Tunnel/跳板链与 SSH 会话；SSH/SFTP 通过 Hibernation API 接收 WS，但活跃出站 TCP 期间不会休眠。只有 `waiting` 状态的匿名连接可一次性提交配置。`/api/agent/local` 用标准 WebSocket 独立分流，断线后不复用确认或执行状态。
 2. **UserDBDO** (`src/worker/user-db.ts`)：按账户路由键分片的 SQLite 存储（用户、SSH 服务器、凭据库、已知主机、命令片段、自定义主题、移动快捷键、AI 配置、服务器记忆与 Alarm 后台提炼、到期提醒配置与 Alarm 推送调度、MCP 单例配置与近期活动、RDP 设备与待机连接器）。仅受信任的账号/建库入口可初始化新分片，未建库分片收到会话/票据查询只读返回 404；会话过期按 SQLite 日期值比较。
 3. **SSHShareDO** (`src/worker/share-do.ts`)：单个随机分享能力的单次领取、短时票据、设备绑定断线恢复、到期/撤销与只追加审计日志。
 4. **MCPExecutionDO** (`src/worker/mcp-execution.ts`)：每个个人 MCP 密钥对应的无头 SSH 连接池（最多 2 台服务器、每台一次操作、约 60s Alarm 空闲释放，`v3`）。

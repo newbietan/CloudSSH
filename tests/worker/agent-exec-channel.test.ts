@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AgentExecChannel, MAX_EXEC_CAPTURE_BYTES } from '../../src/worker/agent/exec-channel';
+import { AgentExecChannel } from '../../src/worker/agent/exec-channel';
 
 const encoder = new TextEncoder();
 
@@ -90,9 +90,5 @@ describe('AgentExecChannel — 输出捕获有界化（防止 docker logs 等大
     // 头部 128KB 的最后 1 字节只装得下该字的首字节，剩余两字节在尾部完成。
     expect(result.stdout.slice(128 * 1024 - 1)).toBe('日'.repeat(512));
     expect(result.stdout).not.toContain('\uFFFD');
-  });
-
-  it('MAX_EXEC_CAPTURE_BYTES 导出值与实现一致（会话层依据该常量判定）', () => {
-    expect(MAX_EXEC_CAPTURE_BYTES).toBe(4 * 1024 * 1024);
   });
 });

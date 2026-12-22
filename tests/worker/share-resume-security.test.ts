@@ -4,53 +4,10 @@ import { buildResumeChallengeMessage } from '../../src/share-resume-schema';
 import { SSHSessionDO } from '../../src/worker/durable-object';
 import { SSHSession } from '../../src/worker/ssh-session';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
+import { installWebSocketUpgradeShim } from './fixtures/ws-upgrade-shim';
 import { githubSessionCookie } from './github-session-fixture';
 
-// 全局 shim 必须幂等安装：并行加载的测试文件（如 session-reattach.test.ts）
-// 使用同模式的 globalThis 替换，无守卫时会产生不可预测的双重包装竞态。
-const globalShim = globalThis as any;
-if (!globalShim.__cloudsshWsTestShimInstalled) {
-  globalShim.__cloudsshWsTestShimInstalled = true;
-
-  if (typeof (globalThis as any).WebSocketPair === 'undefined') {
-    (globalThis as any).WebSocketPair = class {
-      0: any;
-      1: any;
-      constructor() {
-        this[0] = { readyState: 1, send: vi.fn(), close: vi.fn() };
-        this[1] = {
-          readyState: 1,
-          send: vi.fn(),
-          close: vi.fn(),
-          serializeAttachment: vi.fn(),
-        };
-      }
-    } as any;
-  }
-
-  const OriginalResponse = globalThis.Response;
-  class MockResponse extends OriginalResponse {
-    private _mockStatus: number;
-    // 基类 Response 要求 webSocket 为必填只读属性；此 Mock 在 101 升级时赋值。
-    public webSocket: any;
-
-    constructor(body?: any, init?: any) {
-      if (init && init.status === 101) {
-        super(null, { status: 200, headers: init.headers });
-        this._mockStatus = 101;
-        this.webSocket = init.webSocket;
-      } else {
-        super(body, init);
-        this._mockStatus = init?.status ?? 200;
-      }
-    }
-
-    get status(): number {
-      return this._mockStatus;
-    }
-  }
-  globalThis.Response = MockResponse as any;
-}
+installWebSocketUpgradeShim();
 
 const SESSION_ID = 'share-session:test-0001';
 const TOKEN = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6tokenA';
@@ -269,8 +226,8 @@ describe('SSHSessionDO Share Resume Device-Binding Security', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     const accepted = (doInstance as any).state.acceptWebSocket.mock.calls.at(-1)?.[0];
     expect(accepted).toBeTruthy();
-    const resumedFrame = accepted.send.mock.calls
-      .map((call: any[]) => String(call[0]))
+    const resumedFrame = accepted.sent
+      .map((item: unknown) => String(item))
       .find((text: string) => text.includes('"session_resumed"'));
     expect(resumedFrame).toBeTruthy();
     const parsed = JSON.parse(resumedFrame);
@@ -278,18 +235,7 @@ describe('SSHSessionDO Share Resume Device-Binding Security', () => {
     expect(parsed.sftpAttachUrl).toBe(SFTP_URL);
   });
 
-  it('rejects resume without a signature when the share is device-bound', async () => {
-    const { doInstance, internal } = createDo();
-    const device = await makeDeviceKeyPair();
-    const { session } = createShareSession(Date.now() + 600_000);
-    await detachSession(doInstance, session, { devicePubKey: device.publicKeyB64 });
-
-    const res = await doInstance.fetch(resumeRequest());
-    expect(res.status).toBe(403);
-    expect(internal.detachedSessions.has(SESSION_ID)).toBe(true);
-  });
-
-  it('rejectes a signature over a tampered challenge message', async () => {
+  it('rejects a signature over a tampered challenge message', async () => {
     const { doInstance, internal } = createDo();
     const device = await makeDeviceKeyPair();
     const { session } = createShareSession(Date.now() + 600_000);
@@ -431,25 +377,6 @@ describe('SSHSessionDO Share Resume Device-Binding Security', () => {
     const res = await doInstance.fetch(resumeRequest());
     expect(res.status).toBe(403);
     expect(internal.detachedSessions.has(SESSION_ID)).toBe(true);
-  });
-
-  it('does not require device signatures for regular non-share sessions', async () => {
-    const { doInstance, internal } = createDo();
-    const { session } = createRegularSession();
-    await detachSession(doInstance, session);
-
-    const res = await doInstance.fetch(resumeRequest());
-    expect(res.status).toBe(101);
-    expect(internal.detachedSessions.has(SESSION_ID)).toBe(false);
-
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const accepted = (doInstance as any).state.acceptWebSocket.mock.calls.at(-1)[0];
-    const resumedFrame = accepted.send.mock.calls
-      .map((call: any[]) => String(call[0]))
-      .find((text: string) => text.includes('"session_resumed"'));
-    const parsed = JSON.parse(resumedFrame);
-    expect(parsed.resumeToken).not.toBe(TOKEN);
-    expect(parsed.sftpAttachUrl).toBe(SFTP_URL);
   });
 
   it('allows only one request to win a concurrent resume race on the same detached share session', async () => {

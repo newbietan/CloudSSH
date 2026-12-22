@@ -3,6 +3,8 @@ import { fileURLToPath, URL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 // @ts-expect-error CI runs this dependency-free module directly in Node.js.
 import { findTestValidation, waitForTestPush } from '../../scripts/ci-verify-tested-release.mjs';
+// @ts-expect-error The component build helper runs directly in Node.js.
+import { localBuildOrder } from '../../scripts/local-build-id.mjs';
 
 const repository = 'newbietan/CloudSSH';
 const prefix = `/repos/${repository}`;
@@ -18,16 +20,18 @@ const matchingRuns = `${prefix}/actions/workflows/deploy.yml/runs?branch=test&ev
 const runDetail = `${prefix}/actions/runs/42`;
 
 const run = {
-  id: 42, run_attempt: 2, event: 'push', head_branch: 'test', head_sha: testSha,
+  id: 42, run_number: 17, run_attempt: 2, event: 'push', head_branch: 'test', head_sha: testSha,
   repository: { full_name: repository }, head_repository: { full_name: repository },
   path: '.github/workflows/deploy.yml', status: 'completed', conclusion: 'success',
 };
+const localBuild = 'Test CloudSSH Local security and build offline workspace';
+const localInterop = 'Verify loopback UI, SSH and SFTP with temporary OpenSSH';
 const fullE2E = 'Browser E2E and accessibility tests';
 const testDeployment = 'Deploy verified artifact (test)';
 const job = {
   name: 'Validate test', run_id: run.id, run_attempt: run.run_attempt, head_sha: testSha,
   status: 'completed', conclusion: 'success',
-  steps: ['Type check', 'Unit and integration tests', 'Build frontend', fullE2E, testDeployment]
+  steps: ['Type check', 'Unit and integration tests', localBuild, 'Build frontend', localInterop, fullE2E, testDeployment]
     .map(name => ({ name, status: 'completed', conclusion: 'success' })),
 };
 
@@ -43,24 +47,14 @@ const check = (get: ReturnType<typeof api>, commit = candidate) =>
   findTestValidation({ repository, commit, tree: testedTree, get, sleep: vi.fn(), log: vi.fn() });
 
 describe('production promotion from a full test push', () => {
-  it('accepts the same Git tree after a squash changed the SHA, including a successful rerun', async () => {
-    const get = api({
-      [recentWorkflow]: { workflow_runs: [run] },
-      [gitPath(testSha)]: { sha: testSha, tree: { sha: testedTree } },
-      [jobsPath(42, 2)]: { jobs: [job] },
-    });
-    await expect(check(get)).resolves.toEqual({ runId: 42, runAttempt: 2, testCommit: testSha });
-    expect(get.mock.calls.map(([path]) => path)).toEqual([recentWorkflow, gitPath(testSha), jobsPath(42, 2)]);
-  });
-
-  it('finds a completed successful push even when GitHub omits it from the status=success index, and falls back when recent runs are all non-success', async () => {
+  it('finds a completed successful push (including squashed reruns) and falls back when recent runs are non-success', async () => {
     const getRecentOnly = api({
       [recentWorkflow]: { workflow_runs: [run] },
       [workflow]: { workflow_runs: [] },
       [gitPath(testSha)]: { sha: testSha, tree: { sha: testedTree } },
       [jobsPath(42, 2)]: { jobs: [job] },
     });
-    await expect(check(getRecentOnly)).resolves.toEqual({ runId: 42, runAttempt: 2, testCommit: testSha });
+    await expect(check(getRecentOnly)).resolves.toEqual({ runId: 42, runNumber: 17, runAttempt: 2, testCommit: testSha });
     expect(getRecentOnly.mock.calls.map(([path]) => path)).toEqual([recentWorkflow, gitPath(testSha), jobsPath(42, 2)]);
 
     const failedRuns = Array.from({ length: 30 }, (_, i) => ({ ...run, id: 200 + i, conclusion: 'failure' }));
@@ -70,7 +64,7 @@ describe('production promotion from a full test push', () => {
       [gitPath(testSha)]: { sha: testSha, tree: { sha: testedTree } },
       [jobsPath(42, 2)]: { jobs: [job] },
     });
-    await expect(check(getFallback)).resolves.toEqual({ runId: 42, runAttempt: 2, testCommit: testSha });
+    await expect(check(getFallback)).resolves.toEqual({ runId: 42, runNumber: 17, runAttempt: 2, testCommit: testSha });
     expect(getFallback.mock.calls.map(([path]) => path)).toEqual([recentWorkflow, workflow, gitPath(testSha), jobsPath(42, 2)]);
   });
 
@@ -93,33 +87,41 @@ describe('production promotion from a full test push', () => {
     expect(get).toHaveBeenCalledTimes(3);
   });
 
-  it.each([
-    { event: 'pull_request' }, { event: 'workflow_dispatch' }, { head_branch: 'main' },
-    { head_repository: { full_name: 'someone/CloudSSH' } },
-    { repository: { full_name: 'someone/CloudSSH' } }, { path: '.github/workflows/other.yml' },
-    { status: 'in_progress' }, { conclusion: 'cancelled' }, { run_attempt: 0 },
-  ])('does not qualify an untrusted or incomplete source: %j', async variation => {
-    const get = api({
-      [recentWorkflow]: { workflow_runs: [{ ...run, ...variation }] },
-      [workflow]: { workflow_runs: [{ ...run, ...variation }] },
-    });
-    await expect(check(get)).resolves.toBeNull();
-    expect(get).toHaveBeenCalledTimes(2);
-  });
+  it('rejects untrusted/incomplete runs and incomplete/unrelated attempt metadata', async () => {
+    const badRuns = [
+      { event: 'pull_request' }, { event: 'workflow_dispatch' }, { head_branch: 'main' },
+      { head_repository: { full_name: 'someone/CloudSSH' } },
+      { repository: { full_name: 'someone/CloudSSH' } }, { path: '.github/workflows/other.yml' },
+      { status: 'in_progress' }, { conclusion: 'cancelled' }, { run_attempt: 0 },
+    ];
+    for (const variation of badRuns) {
+      const get = api({
+        [recentWorkflow]: { workflow_runs: [{ ...run, ...variation }] },
+        [workflow]: { workflow_runs: [{ ...run, ...variation }] },
+      });
+      await expect(check(get)).resolves.toBeNull();
+      expect(get).toHaveBeenCalledTimes(2);
+    }
 
-  it.each([
-    { ...job, name: 'A different job' }, { ...job, conclusion: 'failure' },
-    { ...job, run_attempt: 1 }, { ...job, run_id: 99 }, { ...job, head_sha: candidate },
-    { ...job, steps: job.steps.filter(step => step.name !== fullE2E) },
-    { ...job, steps: job.steps.map(step => step.name === fullE2E ? { ...step, conclusion: 'cancelled' } : step) },
-    { ...job, steps: job.steps.filter(step => step.name !== testDeployment) },
-  ])('does not qualify incomplete or unrelated attempt metadata: %j', async badJob => {
-    const get = api({
-      [recentWorkflow]: { workflow_runs: [run] },
-      [workflow]: { workflow_runs: [run] },
-      [jobsPath(42, 2)]: { jobs: [badJob] },
-    });
-    await expect(check(get, testSha)).resolves.toBeNull();
+    const badJobs = [
+      { ...job, name: 'A different job' }, { ...job, conclusion: 'failure' },
+      { ...job, run_attempt: 1 }, { ...job, run_id: 99 }, { ...job, head_sha: candidate },
+      ...[localBuild, localInterop].flatMap(name => [
+        { ...job, steps: job.steps.filter(step => step.name !== name) },
+        { ...job, steps: job.steps.map(step => step.name === name ? { ...step, conclusion: 'skipped' } : step) },
+      ]),
+      { ...job, steps: job.steps.filter(step => step.name !== fullE2E) },
+      { ...job, steps: job.steps.map(step => step.name === fullE2E ? { ...step, conclusion: 'cancelled' } : step) },
+      { ...job, steps: job.steps.filter(step => step.name !== testDeployment) },
+    ];
+    for (const badJob of badJobs) {
+      const get = api({
+        [recentWorkflow]: { workflow_runs: [run] },
+        [workflow]: { workflow_runs: [run] },
+        [jobsPath(42, 2)]: { jobs: [badJob] },
+      });
+      await expect(check(get, testSha)).resolves.toBeNull();
+    }
   });
 
   it.each(['chromium', 'skip'])('ignores a passing reduced %s run and only accepts a matching full run', async profile => {
@@ -132,14 +134,18 @@ describe('production promotion from a full test push', () => {
     };
     await expect(check(api(skippedProof), testSha)).resolves.toBeNull();
 
-    const old = { ...run, id: 41, run_attempt: 1 };
+    const old = { ...run, id: 41, run_number: 16, run_attempt: 1 };
     const full = { ...job, run_id: old.id, run_attempt: old.run_attempt };
     const get = api({
       ...skippedProof,
       [recentWorkflow]: { workflow_runs: [run, old] },
       [jobsPath(41, 1)]: { jobs: [full] },
     });
-    await expect(check(get, testSha)).resolves.toMatchObject({ runId: 41, runAttempt: 1 });
+    const proof = await check(get, testSha);
+    expect(proof).toMatchObject({ runId: 41, runAttempt: 1, runNumber: 16 });
+    const env = { GITHUB_REPOSITORY: repository, GITHUB_RUN_NUMBER: '18' };
+    expect(localBuildOrder({ ...env, CLOUDSSH_LOCAL_TEST_RUN_NUMBER: String(proof.runNumber) })).toBe('16');
+    expect(localBuildOrder({ ...env, CLOUDSSH_LOCAL_TEST_RUN_NUMBER: '' })).toBe('');
   });
 
   it('fails closed if GitHub is unreachable or its evidence is malformed', async () => {
@@ -175,7 +181,7 @@ describe('production promotion from a full test push', () => {
     expect(result.stderr).toContain('Checkout does not match the workflow event commit');
   });
 
-  it.each(['push', 'workflow_dispatch'])('does not wait for proof on %s even if given a test head', event => {
+  it('does not wait for proof on non-PR push even if given a test head', () => {
     const script = fileURLToPath(new URL('../../scripts/ci-verify-tested-release.mjs', import.meta.url));
     const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
     const mockFetch = `data:text/javascript,${encodeURIComponent(`
@@ -190,7 +196,7 @@ describe('production promotion from a full test push', () => {
     const result = spawnSync(process.execPath, ['--import', mockFetch, script], {
       encoding: 'utf8',
       env: { ...process.env, GH_TOKEN: 'local-fixture', GITHUB_REPOSITORY: repository,
-        GITHUB_SHA: head, GITHUB_EVENT_NAME: event, WAIT_TEST_HEAD: testSha },
+        GITHUB_SHA: head, GITHUB_EVENT_NAME: 'push', WAIT_TEST_HEAD: testSha },
     });
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('No matching full test validation and test deployment');
@@ -227,7 +233,7 @@ describe('wait for a release PR’s matching test push', () => {
       .mockReturnValueOnce({ ...run, status: 'in_progress', conclusion: null })
       .mockReturnValueOnce(run);
     const poll = waiter({ [matchingRuns]: list, [runDetail]: detail, [jobsPath(42, 2)]: { jobs: [job] } });
-    await expect(poll.run()).resolves.toEqual({ runId: 42, runAttempt: 2, testCommit: testSha });
+    await expect(poll.run()).resolves.toEqual({ runId: 42, runNumber: 17, runAttempt: 2, testCommit: testSha });
     expect(poll.sleep).toHaveBeenCalledTimes(3);
     expect(poll.log).toHaveBeenCalledWith(expect.stringContaining('/actions/runs/42'));
     expect(poll.get).toHaveBeenLastCalledWith(jobsPath(42, 2), { allowMissing: true });
@@ -267,7 +273,7 @@ describe('wait for a release PR’s matching test push', () => {
       .mockReturnValueOnce({ jobs: [partial] })
       .mockReturnValueOnce({ jobs: [job] });
     const poll = waiter({ [matchingRuns]: { workflow_runs: [run] }, [jobsPath(42, 2)]: jobs });
-    await expect(poll.run()).resolves.toEqual({ runId: 42, runAttempt: 2, testCommit: testSha });
+    await expect(poll.run()).resolves.toEqual({ runId: 42, runNumber: 17, runAttempt: 2, testCommit: testSha });
     expect(poll.sleep.mock.calls).toEqual([[2_000], [4_000], [8_000]]);
     expect(poll.get.mock.calls.filter(([path]) => path.includes('/jobs'))).toEqual(
       Array.from({ length: 4 }, () => [jobsPath(42, 2), { allowMissing: true }])
@@ -282,11 +288,13 @@ describe('wait for a release PR’s matching test push', () => {
     expect(poll.now()).toBe(26_000);
   });
 
-  it.each(['skipped', 'failure', 'cancelled'])('does not retry when a required step is explicitly %s', async conclusion => {
-    const steps = job.steps.map(step => step.name === fullE2E ? { ...step, conclusion } : step);
-    const poll = waiter({ [matchingRuns]: { workflow_runs: [run] }, [jobsPath(42, 2)]: { jobs: [{ ...job, steps }] } });
-    await expect(poll.run()).rejects.toThrow('Could not verify every full validation');
-    expect(poll.sleep).not.toHaveBeenCalled();
+  it('does not retry when a required step explicitly fails, skips, or cancels', async () => {
+    for (const conclusion of ['skipped', 'failure', 'cancelled']) {
+      const steps = job.steps.map(step => step.name === fullE2E ? { ...step, conclusion } : step);
+      const poll = waiter({ [matchingRuns]: { workflow_runs: [run] }, [jobsPath(42, 2)]: { jobs: [{ ...job, steps }] } });
+      await expect(poll.run()).rejects.toThrow('Could not verify every full validation');
+      expect(poll.sleep).not.toHaveBeenCalled();
+    }
   });
 
   it('does not let an indefinitely queued run consume unbounded time', async () => {

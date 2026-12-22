@@ -357,6 +357,27 @@ export class AgentPanel {
     }
   }
 
+  // The SSH tab remains online, but a new local Agent socket always gets a fresh DO.
+  onLocalAgentDisconnect(unexpected: boolean): void {
+    if (this.disposed || !this.localDevice) return;
+    const interrupted = this.hasActiveTask();
+    const history = this.exportReconnectCarryover();
+    this.suspendConnection();
+    this.connection = 'online';
+    this.isAgentRunning = this.isStopping = this.isWaitingConfirmation = false;
+    this.activeRequestId = this.activeRunId = null;
+    this.setMainCacheUsage(null);
+    this.setConfirmedSession(false);
+    this.prepareResumeContext(history);
+    // Preserve the rendered transcript and input; old turn indices do not exist on the new DO.
+    this.messagesEl?.querySelectorAll<HTMLElement>('.agent-message.agent-user').forEach(el => {
+      el.dataset.restoredUser = 'true';
+    });
+    if (interrupted) this.markLastActiveMessageAborted();
+    if (unexpected || interrupted) this.showError(t('agent.localConnectionLost'));
+    this.updateInputState();
+  }
+
   suspendConnection(): void {
     if (this.disposed) return;
     this.clearStateSync();
@@ -2108,7 +2129,7 @@ export class AgentPanel {
     options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
     if (!newText.trim() || this.disposed || this.connection !== 'online' || this.isStopping) return;
-    if (options.restored && this.hasConfirmedSession) return;
+    if (el.dataset.restoredUser === 'true' && this.hasConfirmedSession) return;
 
     const wasRunning = this.isAgentRunning;
     if (wasRunning) {
@@ -2436,6 +2457,12 @@ export class AgentPanel {
         restored: true,
       });
     }
+    this.prepareResumeContext(options);
+  }
+
+  private prepareResumeContext(
+    options: { wasInterrupted: boolean; interruptedSteps: string[]; partialResponse: string }
+  ): void {
     this.restoredUserCount = this.sessionMessages.filter((m) => m.role === 'user').length;
     this.pendingResumeInterrupted = options.wasInterrupted;
     this.pendingResumeSteps = options.interruptedSteps.slice(-12);

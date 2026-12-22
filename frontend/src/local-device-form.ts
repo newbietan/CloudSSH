@@ -277,14 +277,16 @@ export class BrowserDeviceForm {
 
   // Wait for a successful save before probing. A temporary login never triggers an exec.
   private afterLogin(pending?: PendingDevice, device?: Pick<SavedDevice, 'id' | 'savedAt'>): FirstShellReady {
-    return async detectOS => {
+    return async (detectOS, onSave) => {
       if (pending) {
         try {
           await saveDevice(pending);
           await this.refresh();
-          notify(t('local.savedOk'), { variant: 'success' });
+          if (onSave) onSave('local.savedOk');
+          else notify(t('local.savedOk'), { variant: 'success' });
         } catch {
-          notify(t('local.storageError'), { variant: 'danger' });
+          if (onSave) onSave('local.storageError');
+          else notify(t('local.storageError'), { variant: 'danger' });
           return;
         }
       }

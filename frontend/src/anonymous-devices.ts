@@ -94,7 +94,8 @@ async function migrate(): Promise<void> {
     }
   }
   const old = localStorage.getItem(singleKey);
-  if (old && await importOne(old) && localStorage.getItem(singleKey) === old) {
-    localStorage.removeItem(singleKey);
-  }
+  if (!old) return;
+  try {
+    if (await importOne(old) && localStorage.getItem(singleKey) === old) localStorage.removeItem(singleKey);
+  } catch { /* Keep an invalid legacy record, but do not retry it on every card refresh. */ }
 }

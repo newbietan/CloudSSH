@@ -1,11 +1,9 @@
 import { expect, type Page, test } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
 // Exercise real xterm onData -> Shell-ready gate -> trzsz -> socket, not sendInput mocks.
 async function mountTerminal(page: Page, iosLike = true, ready = true): Promise<void> {
-  await mockAnonymousSession(page);
   await page.goto('/');
   await page.evaluate(async ({ iosLike, ready }) => {
     Object.defineProperties(navigator, {
@@ -54,10 +52,10 @@ async function mountTerminal(page: Page, iosLike = true, ready = true): Promise<
   }, { iosLike, ready });
 }
 
-test('iOS 按真实 keyup 键码补发空格和标点，xterm 已发送时不重复', async ({ page }) => {
+test('iOS 按真实 keyup 键码补发空格、标点及中文提交后延迟标点，xterm 已发送时不重复', async ({ page }) => {
   await mountTerminal(page);
-  const sent = await page.evaluate(async () => {
-    const { inputs, textarea, key, settle } = (window as any).__ime;
+  const result = await page.evaluate(async () => {
+    const { inputs, textarea, key, settle, update } = (window as any).__ime;
     const delayed = async (before: string, after: string, text: string, keyupCode: number) => {
       textarea.value = before;
       key('keydown', text, 229);
@@ -78,58 +76,9 @@ test('iOS 按真实 keyup 键码补发空格和标点，xterm 已发送时不重
     await settle(); // Real xterm onData handles this character first.
     key('keyup', '！', 0);
     await settle();
-    return inputs;
-  });
-  expect(sent).toEqual([' ', '.', '、', ' ', '\x7f。', '！']);
-});
+    const punctuation = inputs.splice(0);
 
-for (const iosLike of [true, false]) {
-  for (const endBeforeEnter of [false, true]) {
-    test(`${iosLike ? 'iOS' : 'macOS'} 组词不发送拼音、确认 Enter 不执行、下次 Enter 正常执行（先结束组词=${endBeforeEnter}）`, async ({ page }) => {
-      await mountTerminal(page, iosLike);
-      const result = await page.evaluate(async (endBeforeEnter) => {
-        const { inputs, textarea, key, settle, update } = (window as any).__ime;
-        key('keydown', 'n', 229);
-        textarea.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-        await update('n');
-        key('keyup', 'n', 229);
-        for (const text of ['ni', 'ni h', 'ni hao']) {
-          key('keydown', text.slice(-1), 229);
-          await update(text);
-          key('keyup', text.slice(-1), 0);
-          await settle();
-        }
-        const intermediate = [...inputs];
-        await update('你好');
-        if (endBeforeEnter) {
-          textarea.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
-        }
-        // Safari can clear isComposing before the confirmation keydown; 229 is the fallback.
-        const prevented = key('keydown', 'Enter', endBeforeEnter ? 229 : 13);
-        if (!endBeforeEnter) {
-          textarea.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
-        }
-        key('keypress', 'Enter', 13);
-        key('keyup', 'Enter', 13);
-        await settle();
-        const committed = [...inputs];
-        // No 50/100ms cooldown: the next intentional Enter works immediately.
-        key('keydown', 'Enter', 13);
-        key('keyup', 'Enter', 13);
-        return { intermediate, committed, final: [...inputs], prevented };
-      }, endBeforeEnter);
-      expect(result.intermediate).toEqual([]);
-      expect(result.committed).toEqual(['你好']);
-      expect(result.final).toEqual(['你好', '\r']);
-      expect(result.prevented).toBe(false); // Let the browser/IME select its candidate.
-    });
-  }
-}
-
-test('中文提交后立即输入的延迟标点不丢失', async ({ page }) => {
-  await mountTerminal(page);
-  const sent = await page.evaluate(async () => {
-    const { inputs, textarea, key, settle, update } = (window as any).__ime;
+    textarea.value = '';
     textarea.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
     await update('你好');
     const now = Date.now;
@@ -142,15 +91,70 @@ test('中文提交后立即输入的延迟标点不丢失', async ({ page }) => 
       textarea.value += '。';
       key('keyup', '。', 0);
       await settle();
-      return inputs;
+      return { punctuation, afterCommit: [...inputs] };
     } finally {
       Date.now = now;
     }
   });
-  expect(sent).toEqual(['你好', '。']);
+  expect(result.punctuation).toEqual([' ', '.', '、', ' ', '\x7f。', '！']);
+  expect(result.afterCommit).toEqual(['你好', '。']);
 });
 
-test('组词提交和标点补发仍受 Shell 就绪门控', async ({ page }) => {
+async function assertCompositionEnterFlow(page: Page, iosLike: boolean): Promise<void> {
+  await mountTerminal(page, iosLike);
+  for (const endBeforeEnter of [false, true]) {
+    const result = await page.evaluate(async (endBeforeEnter) => {
+      const { inputs, textarea, key, settle, update } = (window as any).__ime;
+      inputs.length = 0;
+      textarea.value = '';
+      key('keydown', 'n', 229);
+      textarea.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      await update('n');
+      key('keyup', 'n', 229);
+      for (const text of ['ni', 'ni h', 'ni hao']) {
+        key('keydown', text.slice(-1), 229);
+        await update(text);
+        key('keyup', text.slice(-1), 0);
+        await settle();
+      }
+      const intermediate = [...inputs];
+      await update('你好');
+      if (endBeforeEnter) {
+        textarea.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
+      }
+      // Safari can clear isComposing before the confirmation keydown; 229 is the fallback.
+      const prevented = key('keydown', 'Enter', endBeforeEnter ? 229 : 13);
+      if (!endBeforeEnter) {
+        textarea.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
+      }
+      key('keypress', 'Enter', 13);
+      key('keyup', 'Enter', 13);
+      await settle();
+      const committed = [...inputs];
+      // No 50/100ms cooldown: the next intentional Enter works immediately.
+      key('keydown', 'Enter', 13);
+      key('keyup', 'Enter', 13);
+      return { intermediate, committed, final: [...inputs], prevented };
+    }, endBeforeEnter);
+    expect(result.intermediate, `endBeforeEnter=${endBeforeEnter}`).toEqual([]);
+    expect(result.committed, `endBeforeEnter=${endBeforeEnter}`).toEqual(['你好']);
+    expect(result.final, `endBeforeEnter=${endBeforeEnter}`).toEqual(['你好', '\r']);
+    expect(result.prevented, `endBeforeEnter=${endBeforeEnter}`).toBe(false);
+  }
+}
+
+test('iOS 组词不发送拼音、确认 Enter 不执行、下次 Enter 正常执行（两种事件顺序）', async ({ page }) => {
+  await assertCompositionEnterFlow(page, true);
+});
+
+test.describe('macOS IME 兼容', () => {
+  test.skip(({ browserName }) => browserName === 'webkit', 'macOS desktop IME runs on Chromium');
+  test('macOS 组词不发送拼音、确认 Enter 不执行、下次 Enter 正常执行（两种事件顺序）', async ({ page }) => {
+    await assertCompositionEnterFlow(page, false);
+  });
+});
+
+test('组词提交和标点补发受 Shell 就绪门控，通用文本对话框选词 Enter/Escape 不误提交', async ({ page }) => {
   await mountTerminal(page, true, false);
   const sent = await page.evaluate(async () => {
     const { inputs, textarea, key, settle, update } = (window as any).__ime;
@@ -166,11 +170,7 @@ test('组词提交和标点补发仍受 Shell 就绪门控', async ({ page }) =>
     return inputs;
   });
   expect(sent).toEqual([]);
-});
 
-test('通用文本对话框选词 Enter/Escape 不提交或关闭，普通 Enter 即时提交', async ({ page }) => {
-  await mockAnonymousSession(page);
-  await page.goto('/');
   await page.evaluate(async () => {
     const { requestText } = await (window as any).eval("import('/src/ui-feedback.ts')");
     void requestText({ message: 'IME test' }).then((value: string | null) => {

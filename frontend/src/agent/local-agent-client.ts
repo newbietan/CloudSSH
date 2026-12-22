@@ -1,8 +1,7 @@
 // Lazy cloud orchestration WebSocket client for Local LAN AI Agent sessions.
-// Only opens /api/agent/local when the user actually sends an Agent message or syncs.
+// Only opens /api/agent/local when the user starts a run.
 // Executes approved SSH exec commands via the tab's browser-hosted local SessionSocket.
 
-import { t } from '../i18n';
 import type { SessionSocket } from '../local-session';
 
 export class LocalAgentClient {
@@ -14,7 +13,8 @@ export class LocalAgentClient {
   constructor(
     private readonly localSocket: SessionSocket,
     private readonly readTerminal: (maxLines: number, maxChars: number) => string,
-    private readonly onAgentFrame: (frame: any) => void
+    private readonly onAgentFrame: (frame: any) => void,
+    private readonly onDisconnect: (unexpected: boolean) => void
   ) {}
 
   send(raw: string): void {
@@ -25,6 +25,9 @@ export class LocalAgentClient {
       if (msg?.type === 'agent_start') {
         msg.terminalSnapshot = this.readTerminal(200, 4000);
         payload = JSON.stringify(msg);
+      } else if (!this.ws) {
+        // A reset, stop or stale confirmation must never create a new Agent session.
+        return;
       } else if (msg?.type === 'agent_stop' && this.activeExecId) {
         this.localSocket.abortAgentExec?.(this.activeExecId);
         this.activeExecId = null;
@@ -37,15 +40,13 @@ export class LocalAgentClient {
       this.ws.send(payload);
       return;
     }
+    // A closing socket still owns the run until onclose resets the panel.
+    if (this.ws && this.ws.readyState !== WebSocket.CONNECTING) return;
     this.queue.push(payload);
-    this.ensureSocket();
+    if (!this.ws) this.ensureSocket();
   }
 
   private ensureSocket(): void {
-    if (this.disposed) return;
-    if (this.ws && (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)) {
-      return;
-    }
     const wsUrl = new URL('/api/agent/local', window.location.href);
     wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(wsUrl.toString());
@@ -129,21 +130,15 @@ export class LocalAgentClient {
     };
 
     socket.onclose = event => {
-      if (this.ws === socket) this.ws = null;
+      if (this.disposed || this.ws !== socket) return;
+      this.ws = null;
       if (this.activeExecId) {
         this.localSocket.abortAgentExec?.(this.activeExecId);
         this.activeExecId = null;
       }
-      if (this.disposed) return;
       const hadPending = this.queue.length > 0;
       this.queue = [];
-      if (event.code !== 1000 || hadPending) {
-        this.onAgentFrame({
-          type: 'agent_frame',
-          subType: 'error',
-          message: t('agent.localConnectionLost'),
-        });
-      }
+      this.onDisconnect(event.code !== 1000 || hadPending);
     };
 
     socket.onerror = () => {

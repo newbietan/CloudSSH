@@ -184,9 +184,7 @@ test('公钥后 password 第二因素显式提交且不持久化', async ({ page
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('transient-factor-secret');
 });
 
-test('renders a Serv00 password challenge and acknowledges it only after display', async ({
-  page,
-}) => {
+test('认证挑战对话框展示已保存密码按钮并在迟到动画帧下保持已切换焦点（多提示与零提示）', async ({ page }) => {
   await page.goto('/');
   await showChallenge(
     page,
@@ -200,34 +198,25 @@ test('renders a Serv00 password challenge and acknowledges it only after display
   await expect(dialog.locator('.auth-challenge-dialog__target')).toContainText('s15.serv00.com:22');
   await expect(dialog.locator('.auth-challenge-dialog__input')).toHaveAttribute('type', 'password');
   await expect(dialog.locator('.auth-challenge-dialog__button--stored')).toBeVisible();
-  expect(await page.evaluate(() => (window as any).__authChallengeState.shown)).toEqual([
-    'serv00-round-1',
-  ]);
+  expect(await page.evaluate(() => (window as any).__authChallengeState.shown)).toEqual(['serv00-round-1']);
 
   await dialog.locator('.auth-challenge-dialog__button--stored').click();
   expect(await page.evaluate(() => (window as any).__authChallengeState.submissions)).toEqual([
-    {
-      type: 'auth_response',
-      id: 'serv00-round-1',
-      useStoredPassword: true,
-    },
+    { type: 'auth_response', id: 'serv00-round-1', useStoredPassword: true },
   ]);
   await expect(dialog).toHaveCount(0);
-});
 
-test('延迟的初始聚焦不抢占已选中的验证码字段', async ({ page }) => {
-  await page.goto('/');
-  const releaseFrame = await holdAnimationFrames(page);
+  // 多提示：延迟的初始聚焦不抢占已选中的验证码字段
+  const releaseMulti = await holdAnimationFrames(page);
   await showChallenge(page, [
     { text: 'Password:', echo: false },
     { text: 'Verification code:', echo: false },
   ]);
-  const dialog = page.locator('.auth-challenge-dialog');
   const inputs = dialog.locator('.auth-challenge-dialog__input');
   await expect(inputs.nth(0)).toBeFocused();
   await inputs.nth(0).fill('account-password');
   await inputs.nth(1).focus();
-  await releaseFrame();
+  await releaseMulti();
   await expect(inputs.nth(1)).toBeFocused();
   // Type through the current focus, rather than fill() refocusing and masking a stolen focus.
   await page.keyboard.type('123456');
@@ -237,21 +226,17 @@ test('延迟的初始聚焦不抢占已选中的验证码字段', async ({ page 
   expect(await page.evaluate(() => (window as any).__authChallengeState.submissions)).toEqual([
     { type: 'auth_response', id: 'serv00-round-1', responses: ['account-password', '123456'] },
   ]);
-});
+  await expect(dialog).toHaveCount(0);
 
-test('零提示认证优先聚焦继续，迟到帧不抢取消按钮', async ({ page }) => {
-  await page.goto('/');
-  const releaseFrame = await holdAnimationFrames(page);
+  // 零提示：优先聚焦继续，迟到帧不抢取消按钮
+  const releaseZero = await holdAnimationFrames(page);
   await showChallenge(page, []);
-  const dialog = page.locator('.auth-challenge-dialog');
   await expect(dialog.locator('.auth-challenge-dialog__button--submit')).toBeFocused();
   const cancel = dialog.locator('.auth-challenge-dialog__button--cancel');
   await cancel.focus();
-  await releaseFrame();
+  await releaseZero();
   await expect(cancel).toBeFocused();
   expect(await page.evaluate(() => (window as any).__authChallengeState.submissions)).toEqual([]);
   await cancel.press('Enter');
-  expect(await page.evaluate(() => (window as any).__authChallengeState.cancelled)).toEqual([
-    'serv00-round-1',
-  ]);
+  expect(await page.evaluate(() => (window as any).__authChallengeState.cancelled)).toEqual(['serv00-round-1']);
 });

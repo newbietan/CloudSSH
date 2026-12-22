@@ -1185,6 +1185,7 @@ export const zhTW = {
   'rdp.complete': '補全設定',
   'rdp.loadingIdentity': '正在讀取已儲存的使用者名稱與網域…',
   'rdp.domain': '網域（選填）',
+  'rdp.identityUnavailable': '無法讀取已儲存的 Windows 登入資訊。請核對使用者名稱並重新輸入密碼，或重新開啟編輯視窗重試。',
   'rdp.keepLogin': '留空保留已儲存的密碼',
   'rdp.leaveSsh': '開啟隔離桌面工作區會中斷本頁的 SSH 分頁，是否繼續？',
   'rdp.invalid': '請檢查伺服器位址、Windows 登入憑證或 Access 權杖。',

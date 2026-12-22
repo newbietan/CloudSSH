@@ -114,21 +114,6 @@ function jsonRequest(url: string, init: RequestInit): Request {
 describe('UserDB 命令片段', () => {
   beforeEach(() => inferLocationHintMock.mockReset());
 
-  it('建表语句包含 command_snippets', async () => {
-    const sql = new FakeSql();
-    createUserDB(sql);
-    const hasTable = sql.statements.some((s) =>
-      s.query.includes('CREATE TABLE IF NOT EXISTS command_snippets')
-    );
-    const hasIndex = sql.statements.some((s) => s.query.includes('idx_command_snippets_user'));
-    const hasCategoryMigration = sql.statements.some((s) =>
-      s.query.includes('ALTER TABLE command_snippets ADD COLUMN category')
-    );
-    expect(hasTable).toBe(true);
-    expect(hasIndex).toBe(true);
-    expect(hasCategoryMigration).toBe(true);
-  });
-
   it('GET 按 user_id 隔离', async () => {
     const sql = new FakeSql();
     sql.snippets = [

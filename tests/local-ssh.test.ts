@@ -38,10 +38,20 @@ describe('Local component updates', () => {
     return headers;
   }
 
-  it('checks capabilities before accepting even a matching or newer build', () => {
+  it('checks capabilities and required feature tokens before accepting even a matching or newer build', () => {
     for (const key of ['Local', 'Session', 'Vault', 'Credentials', 'Features']) {
       const headers = probe(expected.id, '200');
       headers.delete('X-CloudSSH-' + key);
+      expect(localUpdateState(headers, expected)).toBe('required');
+    }
+    const badCred = probe(expected.id, '200');
+    badCred.set('X-CloudSSH-Credentials', 'legacy');
+    expect(localUpdateState(badCred, expected)).toBe('required');
+
+    const allFeatures = ['early-pong', 'device-cards', 'device-edit', 'unified-tabs'];
+    for (const missing of allFeatures) {
+      const headers = probe(expected.id, '200');
+      headers.set('X-CloudSSH-Features', allFeatures.filter(f => f !== missing).join(' '));
       expect(localUpdateState(headers, expected)).toBe('required');
     }
   });

@@ -62,10 +62,18 @@ describe('RDP profiles and connection leases', () => {
     expect(parseRdpProfile({ ...target, host: 'rdp.example.com', accessId: 'id', accessSecret: 'secret' })).toBeNull();
   });
 
-  it('only accepts numeric, permitted TCP ports on public direct endpoints', () => {
-    for (const port of [1, 3389, 3390, 65535]) expect(parseRdpProfile({ ...target, port })).toEqual({ ...target, port });
+  it('only accepts numeric, permitted TCP ports on public direct and connector endpoints', () => {
+    for (const port of [1, 3389, 3390, 53389, 65535]) {
+      expect(parseRdpProfile({ ...target, port })).toEqual({ ...target, port });
+      expect(parseRdpProfile({ ...target, connectorPort: port })).toEqual({ ...target, connectorPort: port });
+      expect(parseRdpProfile({ ...target, route: 'connector', host: '', connectorPort: port }))
+        .toEqual({ name: target.name, route: 'connector', host: '', login: target.login, connectorPort: port });
+      expect(parseRdpProfile({ ...target, route: 'tunnel', host: 'rdp.example.com', connectorPort: port }))
+        .toEqual({ name: target.name, route: 'tunnel', host: 'rdp.example.com', login: target.login, connectorPort: port });
+    }
     for (const port of [0, -1, 65536, 3389.5, NaN, Infinity, null, '', '3390', true, 25, 443, 6379]) {
       expect(parseRdpProfile({ ...target, port })).toBeNull();
+      expect(parseRdpProfile({ ...target, connectorPort: port })).toBeNull();
     }
     for (const port of [3389, 3390, null]) {
       expect(parseRdpProfile({ ...target, route: 'tunnel', host: 'rdp.example.com', port })).toBeNull();
@@ -316,19 +324,6 @@ describe('RDP profiles and connection leases', () => {
       expect(await json(path, 'PUT', { ...target, revision: 4 })).toMatchObject({ port: 3389, connectorPort: 3389 });
       expect(await json('profiles', 'POST', { ...target, route: 'connector', host: '' })).toMatchObject({ connectorPort: 3389 });
     } finally { database.close(); }
-  });
-
-  it('accepts a bounded connector local port on every route, never a restricted or malformed one', () => {
-    for (const port of [1, 3389, 53389, 65535]) {
-      expect(parseRdpProfile({ ...target, connectorPort: port })).toEqual({ ...target, connectorPort: port });
-      expect(parseRdpProfile({ ...target, route: 'connector', host: '', connectorPort: port }))
-        .toEqual({ name: target.name, route: 'connector', host: '', login: target.login, connectorPort: port });
-      expect(parseRdpProfile({ ...target, route: 'tunnel', host: 'rdp.example.com', connectorPort: port }))
-        .toEqual({ name: target.name, route: 'tunnel', host: 'rdp.example.com', login: target.login, connectorPort: port });
-    }
-    for (const port of [0, -1, 65536, 3389.5, NaN, Infinity, null, '', '53389', true, 25, 443, 6379]) {
-      expect(parseRdpProfile({ ...target, connectorPort: port })).toBeNull();
-    }
   });
 
   it.each([

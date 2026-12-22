@@ -48,14 +48,18 @@ func copyProgram(dir string) error {
 	if err != nil {
 		return err
 	}
-	if path == executable(dir) {
-		return nil
-	}
 	src, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if dst, err := os.Lstat(executable(dir)); err == nil && os.SameFile(info, dst) {
+		return nil
+	}
 	f, err := os.CreateTemp(dir, ".install-*")
 	if err != nil {
 		return err
@@ -131,6 +135,9 @@ func run(cmd string) error {
 		}
 	}
 	info, err := os.Lstat(dir)
+	if cmd == "uninstall" && os.IsNotExist(err) {
+		return disable(dir)
+	}
 	if err != nil {
 		return err
 	}
@@ -166,6 +173,7 @@ func run(cmd string) error {
 			time.Sleep(100 * time.Millisecond)
 		}
 		_ = disable(dir)
+		_ = stopServer(dir)
 		return fmt.Errorf("startup failed; check your login service and port %s", address)
 	case "status":
 		if !running(dir) {

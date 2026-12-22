@@ -99,7 +99,6 @@ export class SSHSessionDO {
   private state: DurableObjectState;
   private env: Env;
   private sessions: Map<WebSocket, SSHSession> = new Map();
-  private localAgentSessions: Map<WebSocket, LocalAgentSession> = new Map();
   private sessionChains: Map<WebSocket, SSHSession[]> = new Map();
   private sftpSessions: Map<WebSocket, SSHSession> = new Map();
   private sftpAttachTokens: Map<string, SSHSession> = new Map();
@@ -180,11 +179,15 @@ export class SSHSessionDO {
       }
       const pair = new WebSocketPair();
       const [client, server] = [pair[0], pair[1]];
-      this.state.acceptWebSocket(server);
-      this.localAgentSessions.set(
-        server,
-        new LocalAgentSession(server, this.env, userId, routeKey, p => this.state.waitUntil(p))
+      // Agent context and pending confirmations are memory-only, even with IDLE_TIMEOUT=0.
+      // Keep this socket out of the hibernating SSH/SFTP dispatcher altogether.
+      server.accept();
+      const agent = new LocalAgentSession(server, this.env, userId, routeKey, p =>
+        this.state.waitUntil(p)
       );
+      server.addEventListener('message', ({ data }) => agent.handleMessage(data));
+      server.addEventListener('close', () => agent.close());
+      server.addEventListener('error', () => agent.close());
       return new Response(null, { status: 101, webSocket: client } as any);
     }
 
@@ -271,12 +274,6 @@ export class SSHSessionDO {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     try {
-      const localAgent = this.localAgentSessions.get(ws);
-      if (localAgent) {
-        localAgent.handleMessage(message);
-        return;
-      }
-
       const session = this.sessions.get(ws);
       if (session) {
         // agent_confirm / agent_stop / agent_reset 需要绕过阻塞的 handleAgentStart 处理
@@ -327,6 +324,13 @@ export class SSHSessionDO {
         return;
       }
 
+      // Only an anonymous socket waiting for its first config can initiate SSH.
+      // Consume the state before any await; resize/ping above remain valid while dialing.
+      if (ws.deserializeAttachment()?.state !== 'waiting') {
+        ws.close(1008, 'Unexpected SSH configuration');
+        return;
+      }
+      ws.serializeAttachment({ state: 'connecting' });
       const timeout = this._pendingTimeouts.get(ws);
       if (timeout) {
         clearTimeout(timeout);
@@ -387,13 +391,6 @@ export class SSHSessionDO {
     _reason: string,
     wasClean: boolean
   ): Promise<void> {
-    const localAgent = this.localAgentSessions.get(ws);
-    if (localAgent) {
-      this.localAgentSessions.delete(ws);
-      localAgent.close();
-      return;
-    }
-
     const session = this.sessions.get(ws);
     if (session) {
       const chain = this.sessionChains.get(ws) || [session];

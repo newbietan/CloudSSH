@@ -218,6 +218,7 @@ jobs:
       contents: read
     outputs:
       tested_sha: ${{ steps.proof.outputs.tested_sha }}
+      tested_run_number: ${{ steps.proof.outputs.tested_run_number }}
     steps:
       # On PRs this is the prospective merge tree, not just the PR's head.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -256,6 +257,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build verified source
+        env:
+          CLOUDSSH_LOCAL_TEST_RUN_NUMBER: ${{ needs.verify-production.outputs.tested_run_number }}
         run: pnpm run build:frontend
       - name: Deploy verified artifact (production)
         env:

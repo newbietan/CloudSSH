@@ -1,8 +1,15 @@
 import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
-import { RDP_CLIENT_REVISION, RDP_CONNECTOR_BINDING_FILENAME, rdpConnectorSetupFilename } from '../../src/rdp-schema';
+import {
+  RDP_CLIENT_REVISION,
+  RDP_CONNECTOR_BINDING_FILENAME,
+  RDP_CONNECTOR_DOWNLOAD,
+  RDP_CONNECTOR_MAX_DOWNLOAD,
+  rdpConnectorSetupFilename,
+} from '../../src/rdp-schema';
 import type { Env } from '../../src/types';
 import { inspectRdpConnectorArchive, personalRdpConnectorArchive } from '../../src/worker/rdp-connector-archive';
+import { downloadRdpConnector } from '../../src/worker/rdp-connector-download';
 import { handleRdp, type RdpAssets } from '../../src/worker/rdp-routes';
 import { githubSessionCookie } from './github-session-fixture';
 
@@ -122,5 +129,47 @@ describe('personal Windows setup archive', () => {
     const prepared = await db.mock.calls.at(-1)![0].json<Record<string, unknown>>();
     expect(prepared).toEqual({ revision: 2, proof: expect.stringMatching(/^[a-f0-9]{64}$/), expires: binding.expires });
     expect(prepared.proof).not.toBe(binding.grant.split('.')[5]);
+  });
+});
+
+describe('authenticated connector download boundary', () => {
+  const asset = 'https://release-assets.githubusercontent.com/github-production-release-asset/1000/abcd-1234?signature=fixture';
+  const redirect = (location: string) => new Response(null, { status: 302, headers: { Location: location } });
+  const zip = (length = 4096, actual = length) => new Response(new Uint8Array(actual), {
+    headers: { 'Content-Length': String(length), 'Content-Type': 'application/octet-stream', 'Set-Cookie': 'ignore=cookie' },
+  });
+
+  it('streams only the fixed GitHub release via one allowlisted HTTPS redirect with no requester credentials', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(redirect(asset)).mockResolvedValueOnce(zip());
+    const res = await downloadRdpConnector(undefined, fetch);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([RDP_CONNECTOR_DOWNLOAD, asset]);
+    for (const [, init] of fetch.mock.calls) {
+      expect(init?.redirect).toBe('manual');
+      expect([...new Headers(init?.headers).keys()]).toEqual(['accept']);
+    }
+    expect(res.headers.get('Content-Disposition')).toContain('attachment;');
+    expect(res.headers.has('Set-Cookie')).toBe(false);
+    expect((await res.arrayBuffer()).byteLength).toBe(4096);
+  });
+
+  it('rejects disallowed redirects, missing/nested/oversize responses, and length mismatches', async () => {
+    for (const location of [
+      'https://example.org/another/release.exe',
+      'https://release-assets.githubusercontent.com.evil/another/release.exe',
+      'https://user@release-assets.githubusercontent.com/another/release',
+      'http://release-assets.githubusercontent.com/another/release',
+    ]) {
+      const request = vi.fn<typeof fetch>().mockResolvedValueOnce(redirect(location));
+      expect((await downloadRdpConnector(undefined, request)).status).toBe(503);
+      expect(request).toHaveBeenCalledOnce();
+    }
+    for (const bad of [new Response('not found', { status: 404 }), zip(RDP_CONNECTOR_MAX_DOWNLOAD + 1, 1), redirect(asset)]) {
+      const request = vi.fn<typeof fetch>().mockResolvedValueOnce(redirect(asset)).mockResolvedValueOnce(bad);
+      expect((await downloadRdpConnector(undefined, request)).status).toBe(503);
+    }
+    for (const bytes of [2048, 8192]) {
+      const request = vi.fn<typeof fetch>().mockResolvedValueOnce(zip(4096, bytes));
+      await expect((await downloadRdpConnector(undefined, request)).arrayBuffer()).rejects.toThrow(/download/);
+    }
   });
 });

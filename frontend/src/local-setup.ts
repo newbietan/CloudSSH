@@ -92,11 +92,7 @@ class BridgedLocalSocket implements SessionSocket {
   constructor(
     private readonly port: MessagePort,
     private readonly onReleased: () => void
-  ) {
-    this.port.onmessage = ({ data }: MessageEvent<LocalBridgeToParent>) => {
-      this.handleMessage(data);
-    };
-  }
+  ) {}
 
   get onmessage(): SessionSocket['onmessage'] {
     return this._onmessage;
@@ -106,7 +102,8 @@ class BridgedLocalSocket implements SessionSocket {
     this._onmessage = handler;
     if (handler && !this.readySent && !this.closed) {
       this.readySent = true;
-      this.port.start();
+      // Only start receiving after the terminal is bound. Older components wait for ready.
+      this.port.onmessage = ({ data }: MessageEvent<LocalBridgeToParent>) => this.handleMessage(data);
       this.port.postMessage({ kind: 'ready' } satisfies LocalBridgeToHost);
     }
   }
@@ -118,6 +115,13 @@ class BridgedLocalSocket implements SessionSocket {
 
   private handleMessage(data: LocalBridgeToParent): void {
     if (this.closed || !data || typeof data !== 'object') return;
+    if (data.kind === 'notice') {
+      if (data.key === 'local.savedOk') notify(t(data.key), { variant: 'success' });
+      else if (data.key === 'local.storageError' || data.key === 'terminal.hostKeySaveFailed') {
+        notify(t(data.key), { variant: 'danger' });
+      }
+      return;
+    }
     if (data.kind === 'agent_exec_result') {
       const pending = this.pendingExecs.get(data.execId);
       if (pending) {
@@ -331,7 +335,8 @@ export function mountLocalDevice(
   let displaySent = false;
   let reveal = 0;
   let latestDetails = options.initialDetails ?? { name: '', tags: '' };
-  const activeSessions = new Set<string>();
+  const activeSessions = new Map<string, BridgedLocalSocket>();
+  const ownsPanel = () => mode !== 'add' || modal.classList.contains('local-device-mode');
   const emptyListeners = new Set<() => void>();
 
   function releaseSession(sessionId: string): void {
@@ -344,7 +349,7 @@ export function mountLocalDevice(
   function show(key: TranslationKey, ready = false): void {
     container.setAttribute('aria-busy', String(key === 'local.checking'));
     if (key !== 'local.checking') {
-      modal.classList.remove('local-device-pending');
+      if (ownsPanel()) modal.classList.remove('local-device-pending');
       container.style.removeProperty('min-height');
     }
     status.dataset.i18n = key;
@@ -363,10 +368,8 @@ export function mountLocalDevice(
     displaySent = false;
     frame?.remove();
     frame = undefined;
-    modal.classList.remove('local-device-session', 'local-device-dialog');
-    if (cards) return;
-    const heading = modal.querySelector<HTMLElement>('#modal-title');
-    if (heading) heading.textContent = t('server.add');
+    if (ownsPanel()) modal.classList.remove('local-device-session', 'local-device-dialog');
+    if (cards) modal.style.removeProperty('--card-span');
   }
 
   function unavailable(key: 'local.notDetected' | 'local.update' | 'local.unavailable'): void {
@@ -382,20 +385,22 @@ export function mountLocalDevice(
     if (!frame || !displaySent || event.origin !== LOCAL_ORIGIN || event.source !== frame.contentWindow) return;
     const data = event.data;
     if (data?.type === 'cloudssh-local-session-closed' && typeof data.sessionId === 'string') {
-      releaseSession(data.sessionId);
+      activeSessions.get(data.sessionId)?.close();
       return;
     }
-    if (data?.type === 'cloudssh-local-session' &&
-        typeof data.sessionId === 'string' &&
-        typeof data.label === 'string' &&
-        typeof data.host === 'string' &&
-        typeof data.port === 'number' &&
-        typeof data.username === 'string' &&
-        event.ports[0] instanceof MessagePort &&
-        localSessionHandler) {
+    if (data?.type === 'cloudssh-local-session') {
       const sessionId = data.sessionId;
-      activeSessions.add(sessionId);
+      if (!localSessionHandler || typeof sessionId !== 'string' || activeSessions.has(sessionId) ||
+          typeof data.label !== 'string' || typeof data.host !== 'string' ||
+          typeof data.port !== 'number' || typeof data.username !== 'string' || event.ports.length !== 1) {
+        for (const port of event.ports) {
+          port.postMessage({ kind: 'close', channel: 0 } satisfies LocalBridgeToHost);
+          port.close();
+        }
+        return;
+      }
       const socket = new BridgedLocalSocket(event.ports[0], () => releaseSession(sessionId));
+      activeSessions.set(sessionId, socket);
       options.onSessionStarted?.();
       localSessionHandler({
         sessionId,
@@ -425,8 +430,10 @@ export function mountLocalDevice(
     // A pre-handoff trust or key prompt lives in the iframe, not the terminal.
     // Give it the visible panel even when the surrounding form is scrolled.
     const overlayDialog = !data.terminal && data.dialog === true;
-    modal.classList.toggle('local-device-session', data.terminal);
-    modal.classList.toggle('local-device-dialog', overlayDialog);
+    if (ownsPanel()) {
+      modal.classList.toggle('local-device-session', data.terminal);
+      modal.classList.toggle('local-device-dialog', overlayDialog);
+    }
     if (data.terminal || overlayDialog) {
       frame.style.removeProperty('height');
       frame.style.removeProperty('min-height');
@@ -440,9 +447,6 @@ export function mountLocalDevice(
     if (cards && [1, 2, 3].includes(data.span)) {
       modal.style.setProperty('--card-span', String(data.span));
     }
-    if (cards) return;
-    const heading = modal.querySelector<HTMLElement>('#modal-title');
-    if (heading) heading.textContent = t('server.add');
   }, { signal: events.signal });
 
   async function check(): Promise<void> {
@@ -490,6 +494,7 @@ export function mountLocalDevice(
       frame.addEventListener('load', event => {
         if (event.target !== frame) return;
         displaySent = true;
+        lastDisplay = '';
         syncDisplay();
       });
       content.replaceChildren(frame);
@@ -502,23 +507,27 @@ export function mountLocalDevice(
   const refresh = () => {
     if (!document.hidden && Date.now() - lastCheck > 1200) void check();
   };
+  let lastDisplay = '';
   function syncDisplay(): void {
     if (!displaySent || !frame) return;
     // Layout & non-secret display metadata only. Never pass targets, search terms or credentials.
-    const theme = document.documentElement.dataset.theme ?? '';
+    const { theme: selected = '', colorScheme } = document.documentElement.dataset;
+    const theme = isBuiltInTheme(selected) ? selected : colorScheme === 'light' ? 'standard-light' : 'cyberpunk';
     const columns = window.innerWidth >= 1024 ? 3 : window.innerWidth >= 768 ? 2 : 1;
+    const locale = getLocale();
+    const unifiedTabs = Boolean(localSessionHandler);
+    const display = `${theme}:${locale}:${columns}:${unifiedTabs}`;
+    if (display === lastDisplay) return;
+    lastDisplay = display;
     frame.contentWindow?.postMessage({
-      type: 'cloudssh-local-display',
-      locale: getLocale(),
-      theme: isBuiltInTheme(theme) ? theme : null,
-      unifiedTabs: Boolean(localSessionHandler),
+      type: 'cloudssh-local-display', locale, theme, unifiedTabs,
       ...(cards ? { columns } : { hideSaved, hideDetails, ...(hideDetails ? { details: latestDetails } : {}) }),
     }, LOCAL_ORIGIN);
   }
   if (cards) window.addEventListener('resize', syncDisplay, { signal: events.signal });
   events.signal.addEventListener('abort', onLocaleChange(syncDisplay), { once: true });
   const themeObserver = new MutationObserver(syncDisplay);
-  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-color-scheme'] });
   events.signal.addEventListener('abort', () => themeObserver.disconnect(), { once: true });
   if (!cards) {
     window.addEventListener('focus', refresh, { signal: events.signal });
@@ -531,8 +540,8 @@ export function mountLocalDevice(
       pending?.abort();
       updateDialog?.close();
       update.remove();
-      activeSessions.clear();
       emptyListeners.clear();
+      for (const socket of activeSessions.values()) socket.close();
       removeFrame();
       container.removeAttribute('aria-busy');
       container.style.removeProperty('min-height');

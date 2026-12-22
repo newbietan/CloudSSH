@@ -48,8 +48,8 @@ test('检测不阻塞表单、不抢焦点，缓存结果并在三语切换时�
   expect(checks).toBe(1);
 });
 
-test('忽略仅针对当前新版并跨标签同步，下一新版再次提示', async ({ page, context }) => {
-  let latestVersion = nextVersion;
+test('忽略仅针对当前新版并跨标签同步，下一新版再次提示，畸形版本静默降级', async ({ page, context }) => {
+  let latestVersion: unknown = nextVersion;
   await page.route('**/api/version', (route) => {
     if (route.request().method() !== 'GET') return route.fallback();
     return route.fulfill({ json: { latestVersion } });
@@ -69,11 +69,10 @@ test('忽略仅针对当前新版并跨标签同步，下一新版再次提示',
   await page.evaluate((key) => localStorage.removeItem(key), VERSION_CACHE_KEY);
   await page.reload();
   await expect(authNotice(page).locator('a')).toContainText(laterVersion);
-});
 
-test('预发布/畸形版本与网络失败均静默降级，不阻塞表单', async ({ page }) => {
-  await mockUpdate(page, '<img src=x onerror=alert(1)>');
-  await page.goto('/?lang=en-US');
+  latestVersion = '<img src=x onerror=alert(1)>';
+  await page.evaluate((key) => localStorage.removeItem(key), VERSION_CACHE_KEY);
+  await page.reload();
   await expect(page.locator('#host')).toBeVisible();
   await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), VERSION_CACHE_KEY)).not.toBeNull();
   await expect(authNotice(page)).toHaveText(`v${APP_VERSION}`);

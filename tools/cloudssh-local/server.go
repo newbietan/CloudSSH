@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -302,26 +303,41 @@ func (b *bridge) connect(w http.ResponseWriter, r *http.Request) {
 	relay(ctx, ws, conn)
 }
 
+// http.Server closes the listener before Serve returns. Retire our control
+// files while we still own the port, never after a successor can bind it.
+type serviceListener struct {
+	net.Listener
+	dir  string
+	once sync.Once
+}
+
+func (l *serviceListener) Close() error {
+	l.once.Do(func() {
+		os.Remove(filepath.Join(l.dir, "running"))
+		os.Remove(filepath.Join(l.dir, "control"))
+	})
+	return l.Listener.Close()
+}
+
 func serve(dir string) error {
 	if _, err := assets.Open("web/dist/index.html.gz"); err != nil {
 		return errors.New("missing local UI: build with node scripts/build-local.mjs")
 	}
-	listener, err := net.Listen("tcp4", address)
+	raw, err := net.Listen("tcp4", address)
 	if err != nil {
 		return err
 	}
+	listener := &serviceListener{Listener: raw, dir: dir}
 	defer listener.Close()
-	ctx, stop := context.WithCancel(context.Background())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	key := secret()
 	if err := save(dir, "running", []byte(key)); err != nil {
 		return err
 	}
-	defer os.Remove(filepath.Join(dir, "running"))
 	if err := save(dir, "control", digest(key)); err != nil {
 		return err
 	}
-	defer os.Remove(filepath.Join(dir, "control"))
 	handler := newBridge(dir, stop)
 	server := http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 15 * time.Second, MaxHeaderBytes: 8192}
 	go func() { <-ctx.Done(); server.Close() }()

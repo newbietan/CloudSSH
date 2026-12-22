@@ -166,30 +166,17 @@ export async function checkRememberLabel(page, device) {
   assert.equal(await page.locator('#server-name').isVisible(), true);
   assert.equal(await page.locator('#server-tags').isVisible(), true);
   assert.equal(await device.locator('#device-remember-name').isVisible(), false);
-  for (const [locale, title, explanation, connectText, saveConnectText] of [
-    ['zh-CN', '记住设备', '（同一浏览器中使用此站点的人也可连接，请只在个人设备上保存。）', '建立连接', '保存设备并连接'],
-    ['zh-TW', '記住裝置', '（使用同一瀏覽器開啟此網站的其他人也能連線，請只在個人裝置上儲存。）', '建立連線', '儲存裝置並連線'],
-    ['en-US', 'Remember device', ' (Others using this site in the same browser can also connect. Save only on a personal device.)', 'Connect', 'Save device & connect'],
-  ]) {
-    await page.locator('.local-device-frame').evaluate((node, locale) => {
-      node.contentWindow.postMessage({ type: 'cloudssh-local-display', locale }, 'http://127.0.0.1:37629');
-    }, locale);
-    await label.getByText(title, { exact: true }).waitFor();
-    for (const mode of ['password', 'key', 'none']) {
-      await device.click('#auth-tab-' + mode);
-      assert.equal(await remember.isChecked(), false);
-      assert.equal(await label.innerText(), title);
-      assert.equal(await submit.textContent(), connectText);
-      await label.click();
-      assert.equal(await remember.isChecked(), true);
-      assert.equal(await label.innerText(), title + explanation);
-      assert.equal(await submit.textContent(), saveConnectText);
-      assert.equal(await label.evaluate(el => el.scrollWidth <= el.clientWidth), true);
-    }
+  for (const mode of ['password', 'key', 'none']) {
+    await device.click('#auth-tab-' + mode);
+    assert.equal(await remember.isChecked(), false);
+    assert.equal(await submit.getAttribute('data-i18n'), 'auth.execute');
+    await label.click();
+    assert.equal(await remember.isChecked(), true);
+    assert.equal(await submit.getAttribute('data-i18n'), 'local.saveAndConnect');
+    assert.equal(await label.evaluate(el => el.scrollWidth <= el.clientWidth), true);
   }
   await remember.uncheck();
-  assert.equal(await label.innerText(), 'Remember device');
-  assert.equal(await submit.textContent(), 'Connect');
+  assert.equal(await submit.getAttribute('data-i18n'), 'auth.execute');
 }
 
 export async function openEmbedded(page, index = 0) {

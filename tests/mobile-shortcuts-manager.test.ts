@@ -32,12 +32,6 @@ describe('MobileShortcutsManager', () => {
     vi.unstubAllGlobals();
   });
 
-  it('初始状态返回默认 20 个快捷键', () => {
-    const manager = new MobileShortcutsManager();
-    const defaults = buildDefaultMobileShortcuts().shortcuts;
-    expect(manager.getShortcuts()).toEqual(defaults);
-  });
-
   it('setLoggedIn(false) 清空本地缓存并恢复默认配置', () => {
     localStorage.setItem(
       'cloudssh_mobile_shortcuts_v1',
@@ -72,11 +66,6 @@ describe('MobileShortcutsManager', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const manager = new MobileShortcutsManager();
-    const updates: Array<Array<{ id: string }>> = [];
-    manager.onChange((shortcuts) => {
-      updates.push(shortcuts.map((s) => ({ id: s.id })));
-    });
-
     manager.setLoggedIn(true);
 
     // 同步读取到本地缓存

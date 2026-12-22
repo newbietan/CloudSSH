@@ -1245,6 +1245,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   'rdp.complete': 'Complete setup',
   'rdp.loadingIdentity': 'Loading the saved username and domain…',
   'rdp.domain': 'Domain (optional)',
+  'rdp.identityUnavailable': 'Could not load the saved Windows login. Verify the username and re-enter the password, or reopen the editor to retry.',
   'rdp.keepLogin': 'Leave blank to keep the saved password',
   'rdp.leaveSsh': 'Opening the isolated desktop workspace will disconnect SSH tabs on this page. Continue?',
   'rdp.invalid': 'Check the server address, Windows sign-in or Access token.',

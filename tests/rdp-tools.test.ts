@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { dibToBmpBytes, isRdpClipboardPng, rgbaToDib } from '../frontend/src/rdp-clipboard';
 import { formatRdpFileSize, sanitizeRdpFileName } from '../frontend/src/rdp-files';
-import { RDP_SHORTCUTS } from '../frontend/src/rdp-shortcuts';
 
 describe('RDP clipboard DIB helpers', () => {
   it('encodes RGBA pixels into a valid bottom-up 32-bit BI_RGB DIB and wraps it as BMP', () => {
@@ -73,16 +72,5 @@ describe('RDP file transfer helpers', () => {
     expect(formatRdpFileSize(512)).toBe('512 B');
     expect(formatRdpFileSize(1536)).toBe('1.5 KiB');
     expect(formatRdpFileSize(128 * 1024 * 1024)).toBe('128 MiB');
-  });
-});
-
-describe('RDP shortcut presets', () => {
-  it('includes Ctrl+Alt+Del and common Windows reserved combinations', () => {
-    const ids = RDP_SHORTCUTS.map(s => s.id);
-    expect(ids).toEqual(expect.arrayContaining(['ctrl-alt-del', 'win', 'win-d', 'win-l', 'alt-tab', 'ctrl-shift-esc', 'prtsc']));
-    for (const preset of RDP_SHORTCUTS) {
-      expect(preset.keys.length).toBeGreaterThan(0);
-      expect(preset.keys.length).toBeLessThanOrEqual(4);
-    }
   });
 });

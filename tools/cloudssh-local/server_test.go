@@ -14,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -32,6 +34,38 @@ func device(t *testing.T) (*ecdsa.PrivateKey, string) {
 		t.Fatal(err)
 	}
 	return k, base64.RawURLEncoding.EncodeToString(der)
+}
+
+func TestListenerCleanupDoesNotRemoveSuccessorFiles(t *testing.T) {
+	raw, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	l := &serviceListener{Listener: raw, dir: dir}
+	write := func(value string) {
+		for _, name := range []string{"running", "control"} {
+			if err := save(dir, name, []byte(value)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write("old")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"running", "control"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s survived listener shutdown", name)
+		}
+	}
+	write("new")
+	l.Close() // deferred after Serve returned
+	for _, name := range []string{"running", "control"} {
+		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != "new" {
+			t.Fatalf("%s removed by previous listener", name)
+		}
+	}
 }
 
 func TestEndpointPolicy(t *testing.T) {
@@ -212,6 +246,19 @@ func TestAuthenticatedRelay(t *testing.T) {
 		}
 		if _, err = io.ReadFull(server, buf[:3]); err != nil || string(buf[:3]) != "abc" {
 			t.Fatal("wrong data", err)
+		}
+		// EOF must follow the tail, even if the browser hasn't sent its ACK yet.
+		if _, err = io.WriteString(server, "tail"); err != nil {
+			t.Fatal(err)
+		}
+		server.Close()
+		if k, v, err := c.Read(ctx); err != nil || k != websocket.MessageBinary || string(v) != "tail" {
+			t.Fatal("missing final data", err)
+		}
+		_, _, err = c.Read(ctx)
+		var closeErr websocket.CloseError
+		if !errors.As(err, &closeErr) || closeErr.Code != websocket.StatusNormalClosure || closeErr.Reason != "eof" {
+			t.Fatal("missing relay EOF", err)
 		}
 	}
 }

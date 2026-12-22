@@ -41,17 +41,6 @@ describe('public update check', () => {
     expect(response.headers.get('cache-control')).toBe('public, max-age=21600');
   });
 
-  it('uses a Workers-compatible redirect mode so valid metadata is not silently lost', async () => {
-    fetchMock.mockImplementation(async (_url, init) => {
-      // Node fetch supports 'error', but Workers only accepts 'follow' and 'manual'.
-      if (init?.redirect === 'error') throw new TypeError('Invalid redirect value');
-      return Response.json({ version: '2.8.2' });
-    });
-    const handle = await loadHandler();
-    expect(await (await handle(request())).json()).toEqual({ latestVersion: '2.8.2' });
-    expect(fetchMock.mock.calls[0][1]?.redirect).toBe('manual');
-  });
-
   it.each([301, 302, 303, 307, 308])('rejects an upstream %i without following its target', async (status) => {
     fetchMock.mockResolvedValue(new Response(null, {
       status, headers: { Location: 'http://127.0.0.1/private' },

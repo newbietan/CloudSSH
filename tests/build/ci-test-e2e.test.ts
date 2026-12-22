@@ -58,15 +58,17 @@ function marker(cwd: string, value: string) {
 }
 
 describe('CI browser scope selection', () => {
-  it.each(['chromium', 'skip'])('accepts an exact one-off marker for %s on test', (selected) => {
+  it('accepts exact one-off chromium/skip markers on test and resets on subsequent normal commits', () => {
     fixture((cwd) => {
       expect(profile(cwd).output).toBe('profile=full\n');
-      marker(cwd, selected);
-      const result = profile(cwd);
-      expect(result.output).toBe(`profile=${selected}\n`);
-      expect(result.summary).toContain('not run');
-      git(cwd, 'commit', '-qm', 'A subsequent normal push', '--allow-empty');
-      expect(profile(cwd).output).toBe('profile=full\n');
+      for (const selected of ['chromium', 'skip']) {
+        marker(cwd, selected);
+        const result = profile(cwd);
+        expect(result.output).toBe(`profile=${selected}\n`);
+        expect(result.summary).toContain('not run');
+        git(cwd, 'commit', '-qm', 'A subsequent normal push', '--allow-empty');
+        expect(profile(cwd).output).toBe('profile=full\n');
+      }
     });
   });
 

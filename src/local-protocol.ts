@@ -38,6 +38,7 @@ export type LocalBridgeToHost =
   | { kind: 'agent_exec_abort'; execId: string };
 
 export type LocalBridgeToParent =
+  | { kind: 'notice'; key: 'local.savedOk' | 'local.storageError' | 'terminal.hostKeySaveFailed' }
   | { kind: 'open'; channel: number }
   | { kind: 'data'; channel: number; data: string | ArrayBuffer }
   | { kind: 'close'; channel: number; code: number }

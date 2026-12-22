@@ -12,10 +12,12 @@ async function mount(page: Page, withTabs = false) {
     panel.container.style.transform = 'translateX(0)';
     const messages: any[] = [];
     panel.sendJSON = (data: any) => messages.push(data);
-    panel.handleMessage({ type: 'sftp_list_result', path: '/files', entries: Array.from({ length: 5 }, (_, i) => ({
-      name: `file-${i}.txt`, type: i === 0 ? 'dir' : 'file', isDir: i === 0, isLink: false,
-      size: 1, sizeFormatted: '1 B', permissions: '-rw-r--r--', permissionsRaw: 0o100644, modifiedTime: 1,
-    })) });
+    panel.handleMessage({
+      type: 'sftp_list_result', path: '/files', entries: Array.from({ length: 5 }, (_, i) => ({
+        name: `file-${i}.txt`, type: i === 0 ? 'dir' : 'file', isDir: i === 0, isLink: false,
+        size: 1, sizeFormatted: '1 B', permissions: '-rw-r--r--', permissionsRaw: 0o100644, modifiedTime: 1,
+      })),
+    });
     const state: any = { panel, messages };
     if (withTabs) {
       const { getTabManager } = await (window as any).eval("import('/src/main.ts')");
@@ -73,9 +75,15 @@ test('工具栏左侧固定操作区不随右侧滚动区域位移或透出文�
   }
 });
 
-test('pure touch can select disjoint files, toggle checkboxes, select all and explicitly open a directory', async ({ page }) => {
+test('pure touch multi-select handles disjoint toggle, select-all, dblclick guard, batch delete and explicit open', async ({ page }) => {
   await mount(page);
   await page.locator('[data-sftp-multi-btn]').tap();
+  await page.evaluate(() => {
+    const state = (window as any).__sftpTouch;
+    state.origOpenEntry = state.panel.openEntry.bind(state.panel);
+    state.panel.openEntry = () => { throw new Error('must not open in multi-select'); };
+  });
+  await page.locator('.sftp-entry').nth(1).dispatchEvent('dblclick');
   await page.locator('.sftp-entry').nth(1).tap();
   await page.locator('.sftp-entry').nth(3).tap();
   expect(await selected(page)).toBe(2);
@@ -86,6 +94,18 @@ test('pure touch can select disjoint files, toggle checkboxes, select all and ex
   expect(await selected(page)).toBe(5);
   await page.locator('[data-sftp-clear-selection-btn]').tap();
   expect(await selected(page)).toBe(0);
+
+  await page.locator('.sftp-entry').nth(1).tap();
+  await page.locator('.sftp-entry').nth(3).tap();
+  await page.locator('[data-sftp-delete-btn]').tap();
+  await page.locator('.app-dialog__button--confirm').tap();
+  await expect.poll(() => page.evaluate(() => (window as any).__sftpTouch.messages.filter((m: any) => m.type === 'sftp_delete').length)).toBe(2);
+
+  await page.evaluate(() => {
+    const state = (window as any).__sftpTouch;
+    state.panel.openEntry = state.origOpenEntry;
+  });
+  await page.locator('[data-sftp-clear-selection-btn]').tap();
   await page.locator('[data-sftp-multi-btn]').tap();
   await page.locator('.sftp-entry').first().tap();
   await page.locator('[data-sftp-open-btn]').tap();
@@ -93,45 +113,42 @@ test('pure touch can select disjoint files, toggle checkboxes, select all and ex
   await expect(page.locator('[data-sftp-multi-btn]')).toHaveAttribute('aria-pressed', 'false');
 });
 
-test('multi-select never opens on double click and selected deletion reuses batch operations', async ({ page }) => {
-  await mount(page);
-  await page.evaluate(() => {
-    const panel = (window as any).__sftpTouch.panel;
-    panel.openEntry = () => { throw new Error('must not open in multi-select'); };
-  });
-  await page.locator('[data-sftp-multi-btn]').tap();
-  await page.locator('.sftp-entry').nth(1).dispatchEvent('dblclick');
-  await page.locator('.sftp-entry').nth(1).tap();
-  await page.locator('.sftp-entry').nth(3).tap();
-  // The normal delete button may need horizontal scrolling; Playwright scrolls it into view.
-  await page.locator('[data-sftp-delete-btn]').tap();
-  await page.locator('.app-dialog__button--confirm').tap();
-  await expect.poll(() => page.evaluate(() => (window as any).__sftpTouch.messages.filter((m: any) => m.type === 'sftp_delete').length)).toBe(2);
-});
-
-test('active transfer close asks once, cancel preserves the panel and approval uses normal cleanup', async ({ page }) => {
-  await mount(page);
+test('active transfer confirmation guards close, connection-page, drawer, tab switch and disposal', async ({ page }) => {
+  await mount(page, true);
   await page.evaluate(() => { (window as any).__sftpTouch.panel.downloadActive = true; });
+
+  // Duplicate close prompts ask once; cancel keeps panel open without closing SFTP.
   await page.locator('[data-sftp-close-btn]').tap();
   await expect(page.getByRole('dialog')).toBeVisible();
   await page.evaluate(() => (window as any).__sftpTouch.panel.requestHide());
   await page.locator('.app-dialog__button--cancel').tap();
   expect(await page.evaluate(() => (window as any).__sftpTouch.panel.isVisible())).toBe(true);
   expect(await page.evaluate(() => (window as any).__sftpTouch.messages)).toEqual([]);
+
+  // Connection-page navigation & drawer switch preserve active transfer on cancel.
+  await page.evaluate(async () => {
+    const { showConnectionPage } = await (window as any).eval("import('/src/main.ts')");
+    showConnectionPage();
+  });
+  await page.locator('.app-dialog__button--cancel').tap();
+  await expect(page.locator('#terminal-section')).toBeVisible();
+  await page.evaluate(() => document.getElementById('mobile-snippets-btn')!.click());
+  await page.locator('.app-dialog__button--cancel').tap();
+  expect(await page.evaluate(() => (window as any).__sftpTouch.panel.isVisible())).toBe(true);
+
+  // Confirming close performs normal cleanup.
   await page.locator('[data-sftp-close-btn]').tap();
   await page.locator('.app-dialog__button--confirm').tap();
   await expect.poll(() => page.evaluate(() => (window as any).__sftpTouch.panel.isVisible())).toBe(false);
   expect(await page.evaluate(() => (window as any).__sftpTouch.messages)).toContainEqual({ type: 'sftp_close' });
-});
 
-test('navigation cancellation stays on the current tab; forced disposal invalidates late approval', async ({ page }) => {
-  await mount(page, true);
+  // Tab switch cancel stays on current tab; forced disposal invalidates late approval.
   await page.evaluate(() => {
-    const { panel } = (window as any).__sftpTouch;
+    const { panel, second } = (window as any).__sftpTouch;
+    panel.visible = true;
+    panel.container.style.transform = 'translateX(0)';
     panel.uploadActive = true;
-    // The full-screen SFTP overlay hides the tab bar; use the same delegated click event.
-    const tabId = (window as any).__sftpTouch.second.id;
-    (document.querySelector(`[data-tab-id="${tabId}"]`) as HTMLElement).click();
+    (document.querySelector(`[data-tab-id="${second.id}"]`) as HTMLElement).click();
   });
   await page.locator('.app-dialog__button--cancel').tap();
   expect(await page.evaluate(() => (window as any).__sftpTouch.tm.getActiveTab().label)).toBe('First');
@@ -142,19 +159,4 @@ test('navigation cancellation stays on the current tab; forced disposal invalida
   });
   await page.locator('.app-dialog__button--confirm').tap();
   expect(await page.evaluate(() => (window as any).__sftpTouch.tm.getActiveTab().label)).toBe('First');
-});
-
-test('connection-page navigation and drawer switching preserve transfers when cancelled', async ({ page }) => {
-  await mount(page, true);
-  await page.evaluate(async () => {
-    const { panel } = (window as any).__sftpTouch;
-    panel.downloadActive = true;
-    const { showConnectionPage } = await (window as any).eval("import('/src/main.ts')");
-    showConnectionPage();
-  });
-  await page.locator('.app-dialog__button--cancel').tap();
-  await expect(page.locator('#terminal-section')).toBeVisible();
-  await page.evaluate(() => document.getElementById('mobile-snippets-btn')!.click());
-  await page.locator('.app-dialog__button--cancel').tap();
-  expect(await page.evaluate(() => (window as any).__sftpTouch.panel.isVisible())).toBe(true);
 });

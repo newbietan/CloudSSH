@@ -1,11 +1,9 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { expect, type Page, test } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 const local = 'http://127.0.0.1:37629/';
 
 async function openAddServer(page: Page): Promise<void> {
-  await mockAnonymousSession(page);
   await page.route('**/api/auth/me', route => route.fulfill({
     json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
   }));
@@ -14,8 +12,7 @@ async function openAddServer(page: Page): Promise<void> {
   await page.click('#add-server-btn');
 }
 
-test('remembered anonymous credentials support name/tags, editing, sorting and switching across accounts', async ({ page }) => {
-  await mockAnonymousSession(page);
+test('remembered anonymous credentials support unsaved tab labels, name/tags, editing, sorting and switching across accounts', async ({ page }) => {
   const probes: string[] = [];
   const logins: Record<string, unknown>[] = [];
   const cloudServers = [
@@ -38,6 +35,20 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
     });
   });
   await page.goto('/?lang=zh-CN');
+  // Unsaved anonymous connection uses entered name for tab label without saving credentials.
+  await page.fill('#device-remember-name', '临时跳板');
+  await page.fill('#device-remember-tags', 'tmp');
+  await page.fill('#host', 'temp.example');
+  await page.fill('#username', 'alice');
+  await page.fill('#password', 'temp-secret');
+  await expect(page.locator('#remember-me')).not.toBeChecked();
+  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('建立连接');
+  await page.click('#connect-btn');
+  await expect(page.locator('#tab-bar .tab-label')).toHaveText('临时跳板');
+  await expect.poll(() => logins.length).toBe(1);
+  await page.reload();
+  await expect(page.locator('#local-saved')).toBeHidden();
+
   await page.fill('#host', 'saved.example');
   await page.fill('#username', 'guest');
   await page.fill('#password', 'browser-test-password');
@@ -64,6 +75,7 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
   await page.check('#remember-me');
   await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('保存设备并连接');
   await page.click('#connect-btn');
+  await expect.poll(() => logins.length).toBe(2);
   await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
   await page.reload();
   await expect(page.locator('#password')).toHaveValue('');
@@ -157,8 +169,8 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
   expect(probes).toEqual(['HEAD']);
   await toggle.check();
   await list.locator('.local-saved-connect').click();
-  await expect.poll(() => logins.length).toBe(2);
-  expect(logins[1]).toMatchObject({
+  await expect.poll(() => logins.length).toBe(3);
+  expect(logins[2]).toMatchObject({
     host: 'saved.example', port: 2201, username: 'guest', password: 'browser-test-password', region: 'apac',
   });
   await expect(page.locator('#tab-bar .tab-label')).toHaveText('Renamed Jump');
@@ -170,7 +182,7 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
   await expect(list.locator('.server-card-title')).toHaveText('Renamed Jump');
   await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
   expect(probes).toEqual(['HEAD', 'HEAD', 'HEAD']);
-  expect(logins).toHaveLength(2);
+  expect(logins).toHaveLength(3);
 
   // Cancel delete preserves the card; confirm deletes it permanently.
   await list.locator('.local-saved-remove').click();
@@ -222,7 +234,6 @@ test('invalid or blocked local device preferences stay opt-in and do not break t
 });
 
 test('legacy remembered anonymous credentials migrate cleanly while unsaved history is dropped', async ({ page }) => {
-  await mockAnonymousSession(page);
   const logins: Record<string, unknown>[] = [];
   await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 401, json: {} }));
   await page.routeWebSocket('**/api/ssh*', socket => {
@@ -269,7 +280,6 @@ test('legacy remembered anonymous credentials migrate cleanly while unsaved hist
 });
 
 test('LAN /devices iframe promotes dialogs and active sessions to viewport overlays in user space', async ({ page }) => {
-  await mockAnonymousSession(page);
   await page.route('**/api/auth/me', route => route.fulfill({
     json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
   }));
@@ -289,6 +299,8 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
     onmessage = ({ data }) => {
       if (data?.type === 'cloudssh-local-display') {
         document.body.id = 'synced';
+        document.body.dataset.count = String(Number(document.body.dataset.count || 0) + 1);
+        document.body.dataset.columns = String(data.columns);
         parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, dialog: false, height: 220, span: 1 },
           new URL(document.referrer).origin);
       }
@@ -304,6 +316,14 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
   await frame.locator('body#synced').waitFor({ state: 'attached' });
   await expect(host).not.toHaveClass(/local-device-(dialog|session)/);
   await expect(page.locator('#server-local-cards iframe')).toHaveCSS('min-height', '220px');
+  const size = page.viewportSize()!;
+  await page.evaluate(() => {
+    for (let i = 0; i < 10; ++i) window.dispatchEvent(new Event('resize'));
+  });
+  await page.setViewportSize({ ...size, width: 920 });
+  await expect(frame.locator('body')).toHaveAttribute('data-columns', '2');
+  await expect(frame.locator('body')).toHaveAttribute('data-count', '2');
+  await page.setViewportSize(size);
   const optionalUpdate = page.locator('.server-filters .local-update-button');
   await expect(optionalUpdate).toHaveText('有新版本可用');
   await optionalUpdate.click();
@@ -340,7 +360,6 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
 test('all server card types in a row share identical card and action-button heights', async ({ page, isMobile }) => {
   test.skip(isMobile, 'Desktop multi-column row alignment check');
   await page.setViewportSize({ width: 1280, height: 900 });
-  await mockAnonymousSession(page);
   await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 401, json: {} }));
   await page.routeWebSocket('**/api/ssh*', socket => {
     socket.onMessage(data => {
@@ -396,116 +415,154 @@ test('all server card types in a row share identical card and action-button heig
   expect(new Set(metrics.map(m => m.btnHeight)).size).toBe(1);
 });
 
-test('unsaved anonymous connection still uses entered name for tab label without saving credentials', async ({ page }) => {
-  await mockAnonymousSession(page);
-  await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 401, json: {} }));
-  await page.routeWebSocket('**/api/ssh*', socket => {
-    socket.onMessage(data => {
-      if (typeof data !== 'string') return;
-      if (JSON.parse(data).host) socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
-    });
+test('local switch keeps its geometry until the frame is ready', async ({ page }) => {
+  let allowProbe!: () => void;
+  const pending = new Promise<void>(resolve => { allowProbe = resolve; });
+  await page.route(local, async route => {
+    if (route.request().method() === 'HEAD') {
+      await pending;
+      return route.fulfill({ status: 204, headers: {
+        'Access-Control-Allow-Origin': new URL(page.url()).origin,
+        'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
+        'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit unified-tabs',
+        'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
+      } });
+    }
+    return route.fulfill({ contentType: 'text/html', body: `<script>
+      onmessage = ({ data }) => {
+        if (data?.type === 'cloudssh-local-display') {
+          document.body.id = 'synced';
+          document.body.dataset.hideSaved = String(data.hideSaved);
+          document.body.dataset.hideDetails = String(data.hideDetails);
+          document.body.dataset.unifiedTabs = String(data.unifiedTabs);
+        }
+      };
+    </script><body></body>` });
   });
-  await page.goto('/?lang=zh-CN');
-  await page.fill('#device-remember-name', '临时跳板');
-  await page.fill('#device-remember-tags', 'tmp');
-  await page.fill('#host', 'temp.example');
-  await page.fill('#username', 'alice');
-  await page.fill('#password', 'temp-secret');
-  await expect(page.locator('#remember-me')).not.toBeChecked();
-  await expect(page.locator('#connect-btn [data-i18n]')).toHaveText('建立连接');
-  await page.click('#connect-btn');
-  await expect(page.locator('#tab-bar .tab-label')).toHaveText('临时跳板');
-  await page.reload();
-  await expect(page.locator('#local-saved')).toBeHidden();
+  await openAddServer(page);
+  await page.click('#modal-transport-tab-tunnel');
+  const measure = () => page.evaluate(() => {
+    const panel = document.querySelector('.server-modal-panel')!.getBoundingClientRect();
+    const tab = document.querySelector('#modal-transport-tab-local')!.getBoundingClientRect();
+    const name = document.querySelector('#server-name')!.getBoundingClientRect();
+    const fields = document.querySelector('.server-modal-fields')!.getBoundingClientRect();
+    return {
+      height: Math.round(panel.height), y: Math.round(tab.y),
+      nameAboveTab: name.bottom < tab.top, clipped: tab.bottom > fields.bottom,
+    };
+  });
+  const before = await measure();
+  expect(before.nameAboveTab).toBe(true);
+  await page.click('#modal-transport-tab-local');
+  const during = await measure();
+  allowProbe();
+  expect(during).toEqual(before);
+  const frame = page.frameLocator('.local-device-frame');
+  await frame.locator('body#synced').waitFor({ state: 'attached' });
+  await expect(frame.locator('body')).toHaveAttribute('data-hide-saved', 'true');
+  await expect(frame.locator('body')).toHaveAttribute('data-hide-details', 'true');
+  await expect(frame.locator('body')).toHaveAttribute('data-unified-tabs', 'true');
+  await expect(page.locator('#server-name')).toBeVisible();
+  await expect(page.locator('#server-tags')).toBeVisible();
+  const element = page.locator('.local-device-frame');
+  await expect(element).toBeHidden();
+  expect(await element.evaluate(el => el.getBoundingClientRect().width)).toBeGreaterThan(500);
+  expect(await measure()).toEqual(before);
+  await frame.locator('body').evaluate(() => {
+    parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, height: 280 },
+      new URL(document.referrer).origin);
+  });
+  await expect(element).toBeVisible();
+  await expect(element).toHaveCSS('height', '280px');
+  await expect(page.locator('#server-local-content')).toHaveAttribute('aria-busy', 'false');
+  const optional = page.locator('#server-local-content .local-update-button');
+  await expect(optional).toBeVisible();
+  await page.fill('#server-name', 'Keep this draft');
+  await frame.locator('body').evaluate(node => { node.dataset.untouched = 'yes'; });
+  await optional.click();
+  await expect(page.locator('dialog.local-update-dialog')).toBeVisible();
+  await page.locator('dialog.local-update-dialog .app-modal__close').click();
+  await expect(frame.locator('body')).toHaveAttribute('data-untouched', 'yes');
+  await expect(page.locator('#server-name')).toHaveValue('Keep this draft');
+  await frame.locator('body').evaluate(() => {
+    parent.postMessage({ type: 'cloudssh-local-layout', terminal: true, height: 600 },
+      new URL(document.referrer).origin);
+  });
+  await expect(page.locator('#server-modal .server-modal-header')).toBeHidden();
+  await frame.locator('body').evaluate(() => {
+    parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, height: 280 },
+      new URL(document.referrer).origin);
+  });
+  await expect(page.locator('#server-modal .server-modal-header')).toBeVisible();
+  await page.click('#modal-transport-tab-direct');
+  await expect(element).toHaveCount(0);
+  await expect(page.locator('#server-host')).toBeEnabled();
 });
 
-for (const source of ['direct', 'tunnel']) {
-  test(`local switch from ${source} keeps its geometry until the frame is ready`, async ({ page }) => {
-    let allowProbe!: () => void;
-    const pending = new Promise<void>(resolve => { allowProbe = resolve; });
-    await page.route(local, async route => {
-      if (route.request().method() === 'HEAD') {
-        await pending;
-        return route.fulfill({ status: 204, headers: {
-          'Access-Control-Allow-Origin': new URL(page.url()).origin,
-          'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
-          'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit unified-tabs',
-          'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
-        } });
+test('background local handoff and remote exit cannot overwrite a cloud editor', async ({ page }) => {
+  await page.route('**/api/auth/me', route => route.fulfill({
+    json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
+  }));
+  await page.route('**/api/servers', route => route.fulfill({ json: [{
+    id: 1, name: 'Cloud', host: 'example.test', port: 22, username: 'ops', auth_method: 'password',
+  }] }));
+  await page.route(local, route => route.request().method() === 'HEAD' ? route.fulfill({ status: 204, headers: {
+    'Access-Control-Allow-Origin': new URL(page.url()).origin,
+    'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
+    'X-CloudSSH-Credentials': 'browser-key', 'X-CloudSSH-Features': 'early-pong device-cards device-edit unified-tabs',
+    'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
+  } }) : route.fulfill({ contentType: 'text/html', body: `<body><script>
+    const origin = new URL(document.referrer).origin;
+    onmessage = ({data}) => {
+      if (data?.type === 'cloudssh-local-display') {
+        parent.postMessage({type:'cloudssh-local-layout', terminal:false, height:300}, origin);
       }
-      return route.fulfill({ contentType: 'text/html', body: `<script>
-        onmessage = ({ data }) => {
-          if (data?.type === 'cloudssh-local-display') {
-            document.body.id = 'synced';
-            document.body.dataset.hideSaved = String(data.hideSaved);
-            document.body.dataset.hideDetails = String(data.hideDetails);
-            document.body.dataset.unifiedTabs = String(data.unifiedTabs);
-          }
-        };
-      </script><body></body>` });
-    });
-    await openAddServer(page);
-    await page.click('#modal-transport-tab-' + source);
-    const measure = () => page.evaluate(() => {
-      const panel = document.querySelector('.server-modal-panel')!.getBoundingClientRect();
-      const tab = document.querySelector('#modal-transport-tab-local')!.getBoundingClientRect();
-      const name = document.querySelector('#server-name')!.getBoundingClientRect();
-      const fields = document.querySelector('.server-modal-fields')!.getBoundingClientRect();
-      return {
-        height: Math.round(panel.height), y: Math.round(tab.y),
-        nameAboveTab: name.bottom < tab.top, clipped: tab.bottom > fields.bottom,
-      };
-    });
-    const before = await measure();
-    expect(before.nameAboveTab).toBe(true);
+    };
+    function start(fail) {
+      const ch = new MessageChannel();
+      window.localPort = ch.port1;
+      parent.postMessage({ type:'cloudssh-local-session', sessionId:'bridge', label:'LAN',
+        host:'192.168.1.2', port:22, username:'ops' }, origin, [ch.port2]);
+      if (fail) {
+        ch.port1.postMessage({ kind:'failed', reason:'component' });
+        ch.port1.close();
+      } else {
+        ch.port1.postMessage({ kind:'data', channel:0, data:JSON.stringify({type:'status', event:'shell_ready'}) });
+      }
+    }
+  </script><button onclick="start(true)">Fail</button><button onclick="start(false)">Start</button></body>` }));
+  await page.goto('/?lang=zh-CN');
+  const iframe = page.locator('#server-local-content iframe');
+  for (const action of ['Fail', 'Start']) {
+    await page.click('#add-server-btn');
     await page.click('#modal-transport-tab-local');
-    const during = await measure();
-    allowProbe();
-    expect(during).toEqual(before);
-    const frame = page.frameLocator('.local-device-frame');
-    await frame.locator('body#synced').waitFor({ state: 'attached' });
-    await expect(frame.locator('body')).toHaveAttribute('data-hide-saved', 'true');
-    await expect(frame.locator('body')).toHaveAttribute('data-hide-details', 'true');
-    await expect(frame.locator('body')).toHaveAttribute('data-unified-tabs', 'true');
-    await expect(page.locator('#server-name')).toBeVisible();
-    await expect(page.locator('#server-tags')).toBeVisible();
-    const element = page.locator('.local-device-frame');
-    await expect(element).toBeHidden();
-    expect(await element.evaluate(el => el.getBoundingClientRect().width)).toBeGreaterThan(500);
-    expect(await measure()).toEqual(before);
-    await frame.locator('body').evaluate(() => {
-      parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, height: 280 },
-        new URL(document.referrer).origin);
-    });
-    await expect(element).toBeVisible();
-    await expect(element).toHaveCSS('height', '280px');
-    await expect(page.locator('#server-local-content')).toHaveAttribute('aria-busy', 'false');
-    // Compatible pre-versioned component: an upgrade must never replace the embedded form.
-    const optional = page.locator('#server-local-content .local-update-button');
-    await expect(optional).toBeVisible();
-    await page.fill('#server-name', 'Keep this draft');
-    await frame.locator('body').evaluate(node => { node.dataset.untouched = 'yes'; });
-    await optional.click();
-    await expect(page.locator('dialog.local-update-dialog')).toBeVisible();
-    await page.locator('dialog.local-update-dialog .app-modal__close').click();
-    await expect(frame.locator('body')).toHaveAttribute('data-untouched', 'yes');
-    await expect(page.locator('#server-name')).toHaveValue('Keep this draft');
-    // Terminal mode hides the outer Add Server header bar so local and public terminals match.
-    await frame.locator('body').evaluate(() => {
-      parent.postMessage({ type: 'cloudssh-local-layout', terminal: true, height: 600 },
-        new URL(document.referrer).origin);
-    });
-    await expect(page.locator('#server-modal .server-modal-header')).toBeHidden();
-    await frame.locator('body').evaluate(() => {
-      parent.postMessage({ type: 'cloudssh-local-layout', terminal: false, height: 280 },
-        new URL(document.referrer).origin);
-    });
-    await expect(page.locator('#server-modal .server-modal-header')).toBeVisible();
-    await page.click('#modal-transport-tab-direct');
-    await expect(element).toHaveCount(0);
-    await expect(page.locator('#server-host')).toBeEnabled();
+    await iframe.contentFrame().getByText(action).click();
+    if (action === 'Fail') {
+      await expect(iframe).toHaveCount(0);
+      await expect(page.locator('.tab-dot-disconnected')).toHaveCount(1);
+      await page.locator('#tab-bar .tab-close').click();
+    }
+  }
+  await expect(page.locator('.tab-dot-connected')).toHaveCount(1);
+  await page.click('#new-tab-btn');
+  await page.click('#edit-1');
+  await page.fill('#server-name', 'Pending changes');
+  const body = iframe.contentFrame().locator('body');
+  await body.evaluate(() => parent.postMessage({
+    type: 'cloudssh-local-layout', terminal: false, dialog: true, height: 660,
+  }, new URL(document.referrer).origin));
+  await expect.poll(() => iframe.evaluate(el => el.style.height)).toBe('');
+  await expect(page.locator('#modal-title')).toHaveText('编辑服务器');
+  await expect(page.locator('#server-modal')).not.toHaveClass(/local-device-dialog/);
+  await body.evaluate(() => {
+    const port: MessagePort = (window as any).localPort;
+    port.postMessage({ kind: 'close', channel: 0, code: 1000 });
+    port.close();
   });
-}
+  await expect(iframe).toHaveCount(0);
+  await expect(page.locator('#modal-title')).toHaveText('编辑服务器');
+  await expect(page.locator('#server-name')).toHaveValue('Pending changes');
+});
 
 test('cancelling an outstanding local check restores the draft without a late panel swap', async ({ page }) => {
   let release!: () => void;
@@ -567,22 +624,6 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
   await expect(setup.locator('iframe')).toHaveCount(0);
 });
 
-for (const missing of ['browser-key', 'early-pong', 'device-cards', 'device-edit', 'unified-tabs']) {
-  test(`a local component without ${missing} support prompts to update before connecting`, async ({ page }) => {
-    await page.route(local, route => route.fulfill({ status: 204, headers: {
-      'Access-Control-Allow-Origin': new URL(page.url()).origin,
-      'Access-Control-Expose-Headers': 'X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features',
-      'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Session': 'single-use', 'X-CloudSSH-Vault': 'v1',
-      'X-CloudSSH-Features': ['early-pong', 'device-cards', 'device-edit', 'unified-tabs'].filter(value => value !== missing).join(' '),
-      ...(missing === 'browser-key' ? {} : { 'X-CloudSSH-Credentials': 'browser-key' }),
-    } }));
-    await openAddServer(page);
-    await page.click('#modal-transport-tab-local');
-    await expect(page.locator('#server-local-content [data-i18n="local.update"]')).toBeVisible();
-    await expect(page.locator('#server-local-content iframe')).toHaveCount(0);
-  });
-}
-
 test('a legacy component offers the unbound upgrade, never an old pairing form', async ({ page }) => {
   await page.route(local, route => route.fulfill({ status: 204, headers: {
     'Access-Control-Allow-Origin': new URL(page.url()).origin,
@@ -602,7 +643,6 @@ test('a legacy component offers the unbound upgrade, never an old pairing form',
 });
 
 test('full device editing supports endpoint, credentials, auth switches and collision confirmation', async ({ page }) => {
-  await mockAnonymousSession(page);
   const logins: Record<string, unknown>[] = [];
   await page.route('**/api/known-hosts?**', route => route.fulfill({ status: 401, json: {} }));
   await page.routeWebSocket('**/api/ssh*', socket => {
@@ -626,6 +666,11 @@ test('full device editing supports endpoint, credentials, auth switches and coll
   await page.selectOption('#anon-region', 'apac');
   await page.fill('#password', 'pw-old');
   await page.check('#remember-me');
+  await page.fill('#port', '80');
+  await page.click('#connect-btn');
+  await expect(page.locator('#port')).toBeFocused();
+  await expect(page.locator('#password')).toHaveValue('pw-old');
+  await page.fill('#port', '2201');
   await page.click('#connect-btn');
   await expect(page.locator('#local-saved .device-card')).toHaveCount(1);
 
@@ -654,6 +699,9 @@ test('full device editing supports endpoint, credentials, auth switches and coll
   await expect(page.locator('#device-edit-empty-password')).toBeVisible();
   await expect(editDialog.locator('button[type="submit"]')).toBeDisabled();
   await page.fill('#device-edit-host', 'alpha-moved.example');
+  await page.fill('#device-edit-port', '80');
+  await editDialog.locator('button[type="submit"]').click();
+  await expect(page.locator('#device-edit-port')).toBeFocused();
   await page.fill('#device-edit-port', '2222');
   await page.fill('#device-edit-username', 'alice2');
   await page.selectOption('#device-edit-region', 'eeur');
@@ -738,7 +786,6 @@ test('full device editing supports endpoint, credentials, auth switches and coll
 });
 
 test('unified tab bar hosts cloud and local devices together and runs cloud AI Agent on local tabs', async ({ page }) => {
-  await mockAnonymousSession(page);
   await page.route('**/api/auth/me', route => route.fulfill({
     json: { id: 1, github_id: 1, username: 'tester', avatar_url: '' },
   }));
@@ -762,7 +809,10 @@ test('unified tab bar hosts cloud and local devices together and runs cloud AI A
 
   const agentMessages: any[] = [];
   let agentWsClosed = false;
+  let closeAgent!: (code: number) => Promise<void>;
   await page.routeWebSocket('**/api/agent/local*', socket => {
+    agentWsClosed = false;
+    closeAgent = code => socket.close({ code });
     socket.onClose(() => { agentWsClosed = true; });
     socket.onMessage(data => {
       if (typeof data !== 'string') return;
@@ -770,6 +820,11 @@ test('unified tab bar hosts cloud and local devices together and runs cloud AI A
       agentMessages.push(msg);
       if (msg.type === 'agent_start') {
         socket.send(JSON.stringify({ type: 'agent_frame', subType: 'run_start', runId: 1 }));
+        if (msg.message === 'ask for approval') {
+          socket.send(JSON.stringify({ type: 'agent_frame', subType: 'confirm_required',
+            confirmationId: 'AAAAAAAAAAAAAAAA', command: 'rm file', reason: 'delete' }));
+          return;
+        }
         socket.send(JSON.stringify({ type: 'agent_tool_exec', execId: 'exec-1', command: 'uname -a', timeout: 5000 }));
       } else if (msg.type === 'agent_tool_result' && msg.execId === 'exec-1') {
         socket.send(JSON.stringify({ type: 'agent_frame', subType: 'stream_chunk', content: `Kernel: ${msg.stdout.trim()}` }));
@@ -875,6 +930,24 @@ test('unified tab bar hosts cloud and local devices together and runs cloud AI A
   expect(agentMessages[1]).toMatchObject({ type: 'agent_tool_result', execId: 'exec-1', exitCode: 0 });
   expect(await frame.locator('body').evaluate(() => (window as any).__execs[0]?.command)).toBe('uname -a');
 
+  // A normal idle close has no error, but the next DO needs the previous context.
+  await closeAgent(1000);
+  await expect(page.locator('#agent-messages [data-restored-user="true"]')).toHaveCount(1);
+  await expect(page.locator('#agent-messages')).not.toContainText('云端 AI 助手连接已断开');
+  await page.fill('#agent-input', 'ask for approval');
+  await page.click('#agent-send-btn');
+  await expect(page.locator('.agent-confirm')).toBeVisible();
+  expect(agentMessages[2].resumeContext).toContain('Linux lan-box 6.8');
+  await closeAgent(1011);
+  await expect(page.locator('.agent-confirm')).toHaveCount(0);
+  await expect(page.locator('#agent-input')).toBeEnabled();
+  await expect(page.locator('#agent-messages')).toContainText('云端 AI 助手连接已断开');
+  await page.fill('#agent-input', 'try again');
+  await page.click('#agent-send-btn');
+  await expect.poll(() => agentMessages.length).toBe(5);
+  expect(agentMessages[3]).toMatchObject({ type: 'agent_start', message: 'try again' });
+  expect(agentMessages[3].resumeContext).toContain('ask for approval');
+
   // 5. Close Local tab -> closes /api/agent/local and local MessageChannel while Cloud tab stays active!
   await tabs.nth(1).locator('.tab-close').click();
   await expect(tabs).toHaveCount(1);
@@ -887,7 +960,6 @@ test('unified tab bar hosts cloud and local devices together and runs cloud AI A
 test('anonymous deployments keep an opt-in setup without passing credentials or URL parameters', async ({ page }) => {
   const requests: string[] = [];
   await page.route(local, route => { requests.push(route.request().url()); return route.abort(); });
-  await mockAnonymousSession(page);
   await page.goto('/?local=1');
   await page.fill('#host', '192.168.20.45');
   await page.fill('#username', 'local-test');

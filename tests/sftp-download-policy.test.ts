@@ -10,6 +10,7 @@ import {
   MAX_SFTP_ARCHIVE_PATH_BYTES,
   sanitizeArchiveFilename,
 } from '../src/sftp-download-policy';
+import { getSFTPUploadPolicy } from '../src/sftp-upload-policy';
 
 describe('SFTP archive download policy helpers', () => {
   it('validates directory child names strictly', () => {
@@ -66,5 +67,24 @@ describe('SFTP archive download policy helpers', () => {
     const longName = sanitizeArchiveFilename('x'.repeat(300));
     expect(longName.endsWith('.zip')).toBe(true);
     expect(longName.length).toBeLessThanOrEqual(MAX_SFTP_ARCHIVE_FILENAME_LENGTH);
+  });
+
+  it.each([true, false])('keeps upload policy (tunnel=%s) bounded, chunk-aligned, ACK-safe and frozen', (isTunnel) => {
+    const policy = getSFTPUploadPolicy(isTunnel);
+    expect(policy.minWindowBytes).toBeLessThanOrEqual(policy.initialWindowBytes);
+    expect(policy.initialWindowBytes).toBeLessThanOrEqual(policy.maxWindowBytes);
+    expect(policy.progressAckBytes).toBeLessThanOrEqual(policy.minWindowBytes);
+    expect(policy.maxInFlightWrites * policy.chunkSize).toBeLessThanOrEqual(policy.maxWindowBytes);
+    for (const size of [
+      policy.minWindowBytes,
+      policy.initialWindowBytes,
+      policy.maxWindowBytes,
+      policy.windowStepBytes,
+      policy.progressAckBytes,
+    ]) {
+      expect(size).toBeGreaterThan(0);
+      expect(size % policy.chunkSize).toBe(0);
+    }
+    expect(Object.isFrozen(policy)).toBe(true);
   });
 });

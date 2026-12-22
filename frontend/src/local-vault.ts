@@ -63,12 +63,24 @@ export function localSite(): string {
   return window.parent === window ? LOCAL_ORIGIN : new URL(document.referrer).origin;
 }
 
+export function validDeviceHost(host: string): boolean {
+  return typeof host === 'string' && host.length > 0 && host.length <= 1024 && !/[\s/?#@]/.test(host);
+}
+
+export function credentialTooLarge(value: string): boolean {
+  if (value.length > maxBytes) return true;
+  if (value.length <= maxBytes / 3) return false;
+  const bytes = encoder.encode(value);
+  bytes.fill(0);
+  return bytes.byteLength > maxBytes;
+}
+
 export function deviceId(site: string, target: LocalTarget): string {
   const { host, port, username, authMethod } = target;
   // Only the site-origin anonymous vault accepts public hosts. The local engine
   // still validates canonical LAN literals here, at dial time and in the bridge.
   const anonymous = site.startsWith('anonymous:');
-  if (typeof host !== 'string' || !host || host.length > 1024 || /[\s/?#@]/.test(host) ||
+  if (!validDeviceHost(host) ||
       (!anonymous && localAddress(host) !== host) || !Number.isInteger(port) ||
       port < 1 || port > 65535 || isRestrictedTcpPort(port) || typeof username !== 'string' ||
       !username.length || username.length > 1024 || !['password', 'publickey', 'none'].includes(authMethod)) {
@@ -365,8 +377,22 @@ export async function updateDevice(
   let value = '';
   if (next.authMethod !== 'none') {
     if (replacingSecret) value = next.secret!;
-    else if (next.authMethod === row.authMethod) value = await readCredential(row, row);
-    else throw new Error('Invalid local credential');
+    else if (next.authMethod === row.authMethod) {
+      try {
+        value = await readCredential(row, row);
+      } catch (error) {
+        // A concurrent rotation may already have replaced the key. The write below
+        // still checks the version atomically even if decryption succeeded.
+        const latest = await currentDevice(row);
+        if (!latest || latest.savedAt !== row.savedAt || latest.updatedAt !== row.updatedAt) {
+          throw new DeviceChangedError();
+        }
+        if (error instanceof DOMException && error.name === 'OperationError') {
+          throw new Error('Invalid saved device');
+        }
+        throw error;
+      }
+    } else throw new Error('Invalid local credential');
   }
   const sealed = await sealDevice(site, { ...next, region }, value, details);
   sealed.row.updatedAt = Math.max(Date.now(), (row.updatedAt ?? 0) + 1);

@@ -8,7 +8,7 @@ import {
 import type { DetectedOS } from '../../src/os-key';
 import { rawHostKeyType } from '../../src/ssh/algorithms';
 import { signLocalDestination } from './device-identity';
-import { setLocale, t, type TranslationKey } from './i18n';
+import { getLocale, setLocale, t, type TranslationKey } from './i18n';
 import { localizedSSHMessage } from './terminal-status';
 import {
   confirmLocalFirstKey,
@@ -35,7 +35,10 @@ export interface LocalExecResult {
 }
 
 type OSProbe = (report: (os: DetectedOS) => void) => void;
-export type FirstShellReady = (detectOS?: OSProbe) => void;
+export type FirstShellReady = (
+  detectOS?: OSProbe,
+  onSave?: (key: 'local.savedOk' | 'local.storageError') => void
+) => void;
 
 // Private to the loopback frame: never expose the probe or its result on the parent port.
 function localOSProbe(worker: Worker) {
@@ -157,7 +160,8 @@ export function initLocalFrame(preview?: HTMLElement): void {
       Math.max(1, document.querySelectorAll('#local-saved .device-card').length)) : 1;
     if (LOCAL_CARDS) document.documentElement.style.setProperty('--device-columns', String(span));
     const measured = LOCAL_CARDS ? measureCardsHeight(span) : surface.getBoundingClientRect().height;
-    if (!terminal && !dialog && !measured) return;
+    // A filtered-out card grid can be zero-height but still needs to acknowledge startup.
+    if (!LOCAL_CARDS && !terminal && !dialog && !measured) return;
     const formHeight = measured || 400;
     const height = dialog ? Math.max(formHeight, 560) : formHeight;
     window.parent.postMessage({ type: 'cloudssh-local-layout', terminal, dialog, height, span }, site);
@@ -204,9 +208,11 @@ export function initLocalFrame(preview?: HTMLElement): void {
       if (hideDetailsEnabled && msg.details) applyDetails(msg.details);
     }
     const theme = msg.theme;
-    if (typeof theme === 'string' && isBuiltInTheme(theme)) applyBuiltInTheme(theme);
+    if (typeof theme === 'string' && isBuiltInTheme(theme) && theme !== document.documentElement.dataset.theme) {
+      applyBuiltInTheme(theme);
+    }
     const locale = msg.locale;
-    if (locale === 'zh-CN' || locale === 'zh-TW' || locale === 'en-US') {
+    if (locale !== getLocale() && (locale === 'zh-CN' || locale === 'zh-TW' || locale === 'en-US')) {
       setLocale(locale, { persist: false });
     }
     synchronized = true;
@@ -263,20 +269,13 @@ export function startBridgedLocalSession(
       const sessionId = crypto.randomUUID();
       let sentConfig = false;
       let handedOff = false;
-      let portReady = false;
       let retrying = false;
       let closed = false;
       let localPort: MessagePort | null = null;
-      const buffered: LocalBridgeToParent[] = [];
 
-      const sendToParent = (msg: LocalBridgeToParent) => {
-        if (!localPort) return;
-        if (!portReady) {
-          buffered.push(msg);
-          return;
-        }
-        localPort.postMessage(msg);
-      };
+      // MessagePort queues messages until the receiver starts it. An extra JS queue
+      // would lose the final frames if the Worker exits during the handoff.
+      const sendToParent = (msg: LocalBridgeToParent) => localPort?.postMessage(msg);
 
       const teardown = (notifyParentClosed: boolean) => {
         if (closed) return;
@@ -300,11 +299,6 @@ export function startBridgedLocalSession(
         localPort = channel.port1;
         localPort.onmessage = ({ data }: MessageEvent<LocalBridgeToHost>) => {
           if (closed || !data || typeof data !== 'object') return;
-          if (data.kind === 'ready') {
-            portReady = true;
-            while (buffered.length && localPort) localPort.postMessage(buffered.shift()!);
-            return;
-          }
           if (data.kind === 'close' && data.channel === 0) {
             teardown(true);
             return;
@@ -415,7 +409,7 @@ export function startBridgedLocalSession(
               if (!retrying) finish(false);
             } else {
               sendToParent({ kind: 'close', channel: 0, code: data.code });
-              worker.terminate();
+              teardown(false);
             }
           } else if (handedOff) {
             sendToParent({ kind: 'close', channel: data.channel, code: data.code });
@@ -439,6 +433,7 @@ export function startBridgedLocalSession(
                 if (hostKey && !hostKey.firstSeen && expectedFp === hostKey.fingerprint &&
                     hostKey.host === attemptConfig.host && hostKey.port === attemptConfig.port) {
                   void saveKnownHost(hostKey, expectedFp, false).catch(() => {
+                    if (handedOff) return sendToParent({ kind: 'notice', key: 'terminal.hostKeySaveFailed' });
                     notify(t('terminal.hostKeySaveFailed'), {
                       title: t('terminal.hostKeySaveTitle'), variant: 'danger',
                     });
@@ -499,7 +494,7 @@ export function startBridgedLocalSession(
               if (msg.type === 'status') {
                 if (msg.event === 'shell_ready' && !shellCommitted) {
                   shellCommitted = true;
-                  options.onFirstShellReady?.(probe.request);
+                  options.onFirstShellReady?.(probe.request, key => sendToParent({ kind: 'notice', key }));
                 }
                 if (!handedOff && (
                   msg.event === 'host_key_accepted' || msg.event === 'auth_service_accepted' ||

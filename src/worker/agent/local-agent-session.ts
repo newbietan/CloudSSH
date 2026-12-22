@@ -2,6 +2,7 @@
 // Runs inside SSHSessionDO with NO outbound TCP/SSH: AI config stays server-side,
 // while approved SSH exec commands run on the user's browser-hosted local engine.
 
+import { normalizeResponseDiagnostics } from '../../agent-response-diagnostics';
 import { emptyAgentSessionState, MAX_AGENT_RESUME_CLIENT_BYTES } from '../../agent-session-state';
 import type { Env } from '../../types';
 import { parseIdleTimeout } from '../idle-timeout';
@@ -30,8 +31,7 @@ interface PendingExec {
 
 interface PendingReadTerminal {
   callId: string;
-  resolve: (snapshot: string) => void;
-  cleanup: () => void;
+  finish: (snapshot: string) => void;
 }
 
 export class LocalAgentSession {
@@ -78,6 +78,10 @@ export class LocalAgentSession {
   }
 
   private sendAgentFrame(frame: Record<string, unknown>): void {
+    if (frame.diagnostics) {
+      const { purpose } = normalizeResponseDiagnostics(frame.diagnostics);
+      frame = { ...frame, diagnostics: purpose ? { purpose } : undefined };
+    }
     this.sendJson({ type: 'agent_frame', ...frame });
   }
 
@@ -103,11 +107,7 @@ export class LocalAgentSession {
   }
 
   private cancelPendingReadTerminal(): void {
-    const pending = this.pendingReadTerminal;
-    if (!pending) return;
-    this.pendingReadTerminal = null;
-    pending.cleanup();
-    pending.resolve(this.terminalContext.snapshot(200, 4000));
+    this.pendingReadTerminal?.finish(this.terminalContext.snapshot(200, 4000));
   }
 
   private async fetchAIConfig(): Promise<AIConfig | null> {
@@ -176,7 +176,7 @@ export class LocalAgentSession {
         signal?.removeEventListener('abort', onAbort);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      this.pendingReadTerminal = { callId, resolve: finish, cleanup };
+      this.pendingReadTerminal = { callId, finish };
       this.sendJson({ type: 'agent_tool_read_terminal', callId, lastLines: clampedLines, maxChars: 4000 });
     });
   }
@@ -260,7 +260,7 @@ export class LocalAgentSession {
         ? msg.snapshot.slice(-MAX_TERMINAL_SNAPSHOT_CHARS) : '';
       this.terminalContext.clear();
       if (snapshot) this.terminalContext.appendOutput(snapshot);
-      pending.resolve(snapshot);
+      pending.finish(snapshot);
       return;
     }
     if (msg.type === 'agent_confirm') {
@@ -344,7 +344,6 @@ export class LocalAgentSession {
 
   close(): void {
     if (this.closed) return;
-    this.closed = true;
     if (this.idleTimer) {
       clearInterval(this.idleTimer);
       this.idleTimer = null;
@@ -352,6 +351,7 @@ export class LocalAgentSession {
     this.finishConfirmation(false);
     this.cancelPendingExec('connection_closed');
     this.cancelPendingReadTerminal();
+    this.closed = true;
     this.agentCore?.agentAbort('connection_closed');
   }
 }

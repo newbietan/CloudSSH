@@ -106,6 +106,12 @@ function open(config: SSHConnectionConfig): void {
     if (closed) return;
     if (state === 'connecting' && ['timeout', 'refused', 'unreachable', 'dial', 'denied', 'target'].includes(event.reason)) {
       fail(event.reason);
+    } else if (state === 'ready' && event.code === 1000 && event.reason === 'eof') {
+      // No more credit is needed. Drain the bounded tail before exposing TCP EOF
+      // so SSHSession can distinguish shell EOF from an unexpected disconnect.
+      for (const bytes of queue) source.enqueue(bytes);
+      queue.length = 0;
+      source.close();
     } else if (state === 'ready') {
       fail(event.reason === 'banner' ? 'banner' : 'disconnected');
     } else {
@@ -178,7 +184,14 @@ async function receive(message: LocalRequest): Promise<void> {
     case 'agent_exec': {
       const { execId, command, timeout } = message;
       if (typeof execId !== 'string' || !execId || execId.length > 64) break;
-      if (!session?.isReady() || typeof command !== 'string' || !command || command.length > 65536) {
+      if (typeof command === 'string' && command.length > 65536) {
+        post({
+          kind: 'agent_exec_result', execId, stdout: '', stderr: 'Command exceeds 65536 characters',
+          exitCode: -1, error: 'exec_command_too_long',
+        });
+        break;
+      }
+      if (!session?.isReady() || typeof command !== 'string' || !command) {
         post({
           kind: 'agent_exec_result', execId, stdout: '', stderr: 'SSH session not ready',
           exitCode: -1, error: 'exec_not_ready',

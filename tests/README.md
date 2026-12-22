@@ -7,7 +7,7 @@
 ```text
 tests/
 ├── build/          # 生产构建、可复现性、内联字体/RDP 产物与禁用原生弹窗回归
-├── e2e/            # Playwright Chromium（全量）+ 移动 WebKit（20 个移动/兼容 spec）与 axe 无障碍检查
+├── e2e/            # Playwright Chromium（全量）+ 移动 WebKit（9 个移动端/WebKit 专测 spec）与 axe 无障碍检查
 ├── fixtures/       # RDP NLA 公开测试消息与可选 pyspnego CredSSP 参考脚本
 ├── interop/        # 真实 SSH 互操作（本机 OpenSSH + 独立 Go 网关，见 tests/interop/README.md）
 ├── ssh/            # 纯 TypeScript SSH-2.0 / SFTP v3 协议、算法、主机证书、用户证书与公开测试密钥夹具
@@ -28,7 +28,7 @@ tests/
 pnpm test
 
 # 运行指定测试文件
-pnpm test tests/ssh/auth.test.ts
+pnpm test tests/ssh/auth-keyboard-interactive.test.ts
 
 # 生成覆盖率报告（输出到 coverage/）
 pnpm run test:coverage
@@ -62,7 +62,7 @@ pnpm run verify
 
 `playwright.config.ts` 包含两个项目：
 - `chromium`（Desktop Chrome）：运行全部 `tests/e2e/*.spec.ts`。
-- `webkit-mobile`（iPhone 13）：运行 20 个移动端、输入法、隔离与兼容性 spec（`agent-responses`、`agent-tabs`、`api-isolation`、`app-bootstrap`、`auth-challenge`、`connection-recovery`、`ios-ime`、`mcp`、`mcp-access`、`mobile-*`、`pwa`、`rdp-devices`、`sftp-folder-upload`、`terminal-focus-report`、`terminal-remote-copy`、`terminal-touch-scroll`）。
+- `webkit-mobile`（iPhone 13）：运行 9 个移动端、触控、输入法与 PWA 专测 spec（`ios-ime`、`mobile-selection`、`mobile-sftp`、`mobile-terminal`、`mobile-terminal-actions`、`mobile-user-space`、`pwa`、`terminal-focus-report`、`terminal-touch-scroll`）。
 
 CI 策略与报告：
 - `deploy.yml` 对 `test` push、目标为 `test` 的 PR 及 `test` 手动执行默认运行全量验证，仅 `test` push 部署 `cloudssh-test`；`main` 核对当前 Git tree 与最近 30 条全量成功的 `test` push 一致后直接构建并部署生产，不重跑浏览器测试，部署成功后由 `sync-released-test` 以 `--force-with-lease` 对齐 `test`。PR 与手动运行绝不注入 Cloudflare Secrets。

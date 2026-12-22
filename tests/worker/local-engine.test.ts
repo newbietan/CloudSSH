@@ -91,6 +91,82 @@ it.each([
   expect(events).toEqual([{ kind: 'os_detected', os: expected }]);
 });
 
+async function readyEngine() {
+  const events: LocalEvent[] = [];
+  let receive!: (event: { data: string | ArrayBuffer }) => void;
+  let close!: (event: { code: number; reason: string }) => void;
+  let reader!: ReadableStreamDefaultReader<Uint8Array>;
+  const execute = vi.fn(async () => ({ stdout: '', stderr: '', exitCode: 0 }));
+  const wire = vi.fn();
+  vi.doMock('../../src/worker/ssh-session', () => ({
+    SSHSession: class {
+      constructor(_sink: unknown, socket: { readable: ReadableStream<Uint8Array> }) {
+        reader = socket.readable.getReader();
+      }
+      isReady() { return true; }
+      async startHandshake() {}
+      close() {}
+      executeCommand = execute;
+    },
+  }));
+  vi.stubGlobal('WebSocket', class {
+    static OPEN = 1;
+    readyState = 1;
+    addEventListener(name: string, callback: typeof receive | typeof close) {
+      if (name === 'message') receive = callback as typeof receive;
+      if (name === 'close') close = callback as typeof close;
+    }
+    send = wire;
+  });
+  vi.stubGlobal('postMessage', (event: LocalEvent) => events.push(event));
+  vi.stubGlobal('onmessage', null);
+  await import('../../src/local/engine');
+  const worker = globalThis as unknown as { onmessage(event: { data: LocalRequest }): void };
+  const send = (data: LocalRequest) => worker.onmessage({ data });
+  send({ kind: 'send', channel: 0, data: JSON.stringify({
+    host: '192.168.1.77', port: 22, username: 'tester', authMethod: 'none',
+  }) });
+  receive({ data: 'challenge' });
+  send({ kind: 'proof', proof: 'test proof' });
+  receive({ data: 'open' });
+  wire.mockClear();
+  events.length = 0;
+  return { events, execute, wire, reader, receive, close, send };
+}
+
+it('drains queued SSH frames before reporting relay EOF, without sending late ACKs', async () => {
+  const { events, wire, reader, receive, close } = await readyEngine();
+  receive({ data: Uint8Array.of(1).buffer });
+  expect((await reader.read()).value).toEqual(Uint8Array.of(1));
+  expect(wire).toHaveBeenCalledExactlyOnceWith('ack');
+  receive({ data: Uint8Array.of(2).buffer });
+  receive({ data: Uint8Array.of(3).buffer });
+  close({ code: 1000, reason: 'eof' });
+  expect(events).toEqual([]);
+  expect((await reader.read()).value).toEqual(Uint8Array.of(2));
+  expect((await reader.read()).value).toEqual(Uint8Array.of(3));
+  expect((await reader.read()).done).toBe(true);
+  expect(wire).toHaveBeenCalledOnce();
+});
+
+it.each([[1006, 'eof'], [1000, ''], [1008, 'banner']] as const)(
+  'does not treat relay close %i/%s as TCP EOF', async (code, reason) => {
+    const { events, close } = await readyEngine();
+    close({ code, reason });
+    expect(events).toEqual([{ kind: 'failed', reason: reason === 'banner' ? 'banner' : 'disconnected' }]);
+  }
+);
+
+it('distinguishes oversized local commands from session readiness and enforces the exact limit', async () => {
+  const { events, execute, send } = await readyEngine();
+  const command = 'a'.repeat(65536);
+  send({ kind: 'agent_exec', execId: 'long', command: command + 'b', timeout: 1000 });
+  expect(events[0]).toMatchObject({ kind: 'agent_exec_result', execId: 'long', error: 'exec_command_too_long' });
+  expect(execute).not.toHaveBeenCalled();
+  send({ kind: 'agent_exec', execId: 'max', command, timeout: 1000 });
+  expect(execute).toHaveBeenCalledOnce();
+});
+
 it('answers terminal probes before SSHSession exists without extending a stalled local dial', async () => {
   vi.useFakeTimers();
   const events: LocalEvent[] = [];

@@ -48,6 +48,7 @@ test('standalone windows and share recipients do not get install controls', asyn
 });
 
 test.describe('desktop browsers', () => {
+  test.skip(({ browserName }) => browserName === 'webkit', 'Desktop PWA behavior runs on Chromium');
   test.use({
     viewport: { width: 1280, height: 800 }, hasTouch: false,
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36',
@@ -68,6 +69,7 @@ test.describe('desktop browsers', () => {
 });
 
 test.describe('Android installation', () => {
+  test.skip(({ browserName }) => browserName === 'webkit', 'Android PWA prompt flow runs on Chromium');
   test.use({ userAgent: android });
   test('user action consumes each prompt once, falls back to manual steps and hides after install', async ({ page }) => {
     await page.goto('/?lang=en-US');

@@ -323,7 +323,8 @@ function showAuthSection(): boolean {
   document.getElementById('server-modal')!.classList.remove('flex');
 
   document.getElementById('local-anonymous-btn')?.classList.toggle('hidden',
-    appConfig.githubAuthRequired || appConfig.authMode === 'password');
+    appConfig.githubAuthRequired || (appConfig.authMode === 'password' &&
+      (appConfig.passwordHashInvalid || !appConfig.passwordAuth)));
   // 匿名模式/退出登录：隐藏 AI Agent 按钮（桌面分段条与移动端菜单）
   document.getElementById('agent-toggle-btn')?.classList.add('hidden');
   document.getElementById('mobile-agent-btn')?.classList.add('hidden');

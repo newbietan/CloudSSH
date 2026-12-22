@@ -5,7 +5,7 @@ import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { loadKnownHost } from './known-hosts';
 import { type FirstShellReady, isUnifiedLocalSession, LOCAL_APP, startBridgedLocalSession } from './local-session';
 import { BrowserDeviceForm } from './local-device-form';
-import type { LocalTarget } from './local-vault';
+import { credentialTooLarge, type LocalTarget, validDeviceHost } from './local-vault';
 import { localAddress } from '../../src/local-protocol';
 import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
 import { parsePort } from './port';
@@ -573,7 +573,9 @@ export class ConnectionForm {
     `;
     translateDocument(container);
 
-    document.getElementById('connection-form')!.addEventListener('submit', (event) => {
+    const form = document.getElementById('connection-form')!;
+    form.addEventListener('reset', () => this.setAuthMode('password'));
+    form.addEventListener('submit', (event) => {
       event.preventDefault();
       // The embedding site cannot submit this form via postMessage or initiate an SSH connection.
       if (LOCAL_APP && (!event.isTrusted || document.hidden ||
@@ -667,25 +669,27 @@ export class ConnectionForm {
     const authMethod = this.authMode === 'password' ? 'password' : this.authMode === 'none' ? 'none' : 'publickey';
     let certificate: string | undefined;
 
-    if (LOCAL_APP && (!host || (port !== null && isRestrictedTcpPort(port)))) {
+    if (LOCAL_APP && !host) {
       notify(t('local.target'), { variant: 'warning' });
+      document.getElementById('host')?.focus();
       return;
     }
     // 匿名路径区域选择（仅作为 manual override；系统不会对此路径自动推断）
     const anonRegionSelect = document.getElementById('anon-region') as HTMLSelectElement | null;
     const regionValue = anonRegionSelect ? anonRegionSelect.value : '';
 
-    if (!host || !username) {
+    const validHost = validDeviceHost(host);
+    if (!validHost || !username || username.length > 1024) {
       notify(t('auth.validationHostUser'), {
         title: t('auth.incompleteConnection'),
         variant: 'warning',
       });
-      (document.getElementById(host ? 'username' : 'host') as HTMLInputElement)?.focus();
+      document.getElementById(validHost ? 'username' : 'host')?.focus();
       return;
     }
 
-    if (port === null) {
-      notify(t('auth.validationPort'), {
+    if (port === null || isRestrictedTcpPort(port)) {
+      notify(t(port === null ? 'auth.validationPort' : LOCAL_APP ? 'local.target' : 'rdp.restrictedPort'), {
         title: t('auth.incompleteConnection'),
         variant: 'warning',
       });
@@ -699,6 +703,12 @@ export class ConnectionForm {
         variant: 'warning',
       });
       (document.getElementById('private-key') as HTMLTextAreaElement)?.focus();
+      return;
+    }
+
+    if (!this.devices?.usingSaved && credentialTooLarge(selectedPrivateKey ?? selectedPassword ?? '')) {
+      notify(t('credentials.validationTooLarge'), { variant: 'warning' });
+      document.getElementById(this.authMode === 'key' ? 'private-key' : 'password')?.focus();
       return;
     }
 
@@ -777,14 +787,16 @@ export class ConnectionForm {
         selectedPrivateKey = login.privateKey;
         if (login.label) tabLabel = login.label;
         onFirstShellReady = login.onFirstShellReady;
-        devices.reset();
-        this.resetKeyPicker?.();
       } finally { connectButton.disabled = false; }
     }
 
-    // The active connection owns the submitted credentials after the form is hidden.
-    (document.getElementById('password') as HTMLInputElement).value = '';
-    (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
+    // A failed local dial or declined host-key change leaves the submitted form editable.
+    const clearCredentials = () => {
+      this.devices?.reset();
+      this.resetKeyPicker?.();
+      (document.getElementById('password') as HTMLInputElement).value = '';
+      (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
+    };
 
     if (isUnifiedLocalSession()) {
       connectButton.disabled = true;
@@ -803,16 +815,14 @@ export class ConnectionForm {
           expectedFingerprint: knownHost?.fingerprint,
           expectedHostKeyType: knownHost?.keyType,
         }, { onFirstShellReady });
-        if (started) {
-          this.devices?.reset();
-          this.resetKeyPicker?.();
-        }
+        if (started) clearCredentials();
       } finally {
         connectButton.disabled = false;
       }
       return;
     }
 
+    clearCredentials();
     const tab = this.options.openTerminal(tabLabel, { host, port, username });
 
     try {

@@ -55,6 +55,32 @@ describe('known_hosts 浏览器边界', () => {
       expect(fetch).not.toHaveBeenCalled();
     });
 
+    it('首次登记、换钥与类型回填共用一把锁，排队的旧指纹不能覆盖新记录', async () => {
+      let tail = Promise.resolve();
+      const request = vi.fn((_name: string, run: () => void | Promise<void>) => {
+        const result = tail.then(run);
+        tail = result.catch(() => {});
+        return result;
+      });
+      vi.stubGlobal('navigator', { locks: { request } });
+      const first = pin(OLD_FINGERPRINT);
+      const changed = saveKnownHost({ ...key, host: lan }, OLD_FINGERPRINT);
+      const stale = saveKnownHost({ ...key, host: lan, fingerprint: OLD_FINGERPRINT }, OLD_FINGERPRINT);
+      await Promise.all([
+        first, changed, expect(stale).rejects.toThrow('Known host record changed'),
+      ]);
+      expect(request.mock.calls.map(([name]) => name)).toEqual(Array(3).fill('cloudssh_known_hosts'));
+      expect((await loadKnownHost(lan, 22, true))?.fingerprint).toBe(NEW_FINGERPRINT);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('回环站点缺少 Web Locks 时不得绕过锁直接写入', async () => {
+      vi.stubGlobal('navigator', {});
+      vi.stubGlobal('location', { origin: 'http://127.0.0.1:37629' });
+      await expect(saveKnownHost({ ...key, host: lan }, null)).rejects.toThrow('Web Locks unavailable');
+      expect(localStorage.getItem('cloudssh_known_hosts')).toBeNull();
+    });
+
     it('拒绝无效目标、损坏的指纹和未落盘的写入', async () => {
       await expect(confirmLocalFirstKey(host, 22, NEW_FINGERPRINT, key.keyType)).rejects.toThrow();
       await expect(pin('invalid')).rejects.toThrow();

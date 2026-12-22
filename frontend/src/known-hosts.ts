@@ -1,5 +1,5 @@
 import { isHostKeyFingerprint, MAX_KNOWN_HOST_IDENTITY_LENGTH } from '../../src/known-hosts-schema';
-import { localAddress } from '../../src/local-protocol';
+import { localAddress, LOCAL_ORIGIN } from '../../src/local-protocol';
 import { normalizeHostKeyType } from '../../src/ssh/algorithms';
 
 const STORAGE_KEY = 'cloudssh_known_hosts';
@@ -87,33 +87,53 @@ function readLocalRecord(map: LocalRecords, id: string): KnownHostRecord | null 
     ? normalizeHostKeyType(metadata.keyType) : undefined };
 }
 
+type HostKey = Pick<VerifiedHostKeyMessage, 'host' | 'port' | 'fingerprint' | 'keyType'>;
+
+// All endpoints share one storage document. First-contact verification holds
+// this same lock through readback, so the synchronous update must not reacquire it.
+function updateLocalRecord(
+  { host, port, fingerprint, keyType }: HostKey,
+  previousFingerprint: string | null,
+  requireCloud = false
+): void {
+  const map = localRecords();
+  const id = `${host}:${port}`;
+  const current = readLocalRecord(map, id);
+  if ((current?.fingerprint ?? null) !== previousFingerprint &&
+      current?.fingerprint !== fingerprint && !(requireCloud && !current)) {
+    throw new Error('Known host record changed');
+  }
+  const recordType = current?.fingerprint === fingerprint ? current.keyType ?? keyType : keyType;
+  map[id] = fingerprint;
+  (map.keyTypes ??= {})[id] = { fingerprint, keyType: recordType };
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+}
+
 /** First contact expects no fingerprint; other writes require the exact old fingerprint. */
 export async function saveKnownHost(
-  { host, port, fingerprint, keyType }: Pick<VerifiedHostKeyMessage, 'host' | 'port' | 'fingerprint' | 'keyType'>,
+  { host, port, fingerprint, keyType }: HostKey,
   previousFingerprint: string | null,
   requireCloud = false
 ): Promise<void> {
+  const key = { host, port, fingerprint, keyType };
   if (requireCloud) {
     const response = await fetch('/api/known-hosts', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ host, port, fingerprint, keyType, previousFingerprint }),
+      body: JSON.stringify({ ...key, previousFingerprint }),
     });
     if (!response.ok) throw new Error(`Known-host update failed (${response.status})`);
   }
 
   try {
-    const map = localRecords();
-    const id = `${host}:${port}`;
-    const current = readLocalRecord(map, id);
-    if ((current?.fingerprint ?? null) !== previousFingerprint &&
-        current?.fingerprint !== fingerprint && !(requireCloud && !current)) {
-      throw new Error('Known host record changed');
+    const locks = globalThis.navigator?.locks;
+    if (locks) {
+      await locks.request(STORAGE_KEY, async () => updateLocalRecord(key, previousFingerprint, requireCloud));
+    } else {
+      // Preserve non-loopback sites without Web Locks, never bypass locking on loopback.
+      if (globalThis.location?.origin === LOCAL_ORIGIN) throw new Error('Web Locks unavailable');
+      updateLocalRecord(key, previousFingerprint, requireCloud);
     }
-    const recordType = current?.fingerprint === fingerprint ? current.keyType ?? keyType : keyType;
-    map[id] = fingerprint;
-    (map.keyTypes ??= {})[id] = { fingerprint, keyType: recordType };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
   } catch (error) {
     // For saved servers the successful cloud write is authoritative.
     if (!requireCloud) throw error;
@@ -127,12 +147,11 @@ export async function confirmLocalFirstKey(
 ): Promise<void> {
   const key = normalizeHostKeyBase({ host, port, fingerprint, keyType });
   if (!key || localAddress(host) !== host) throw new Error('Invalid local host key');
-  // All endpoints share one localStorage document, so serialize the entire update.
   await navigator.locks.request(STORAGE_KEY, async () => {
     // Recheck the record after KEX: another frame may have set it in the meantime.
     const current = await loadKnownHost(host, port, true);
     if (current && current.fingerprint !== key.fingerprint) throw new Error('Known host record changed');
-    await saveKnownHost(key, null);
+    updateLocalRecord(key, null);
     const pinned = await loadKnownHost(host, port, true);
     if (pinned?.fingerprint !== key.fingerprint || pinned.keyType !== key.keyType) {
       throw new Error('Local host key not confirmed');

@@ -22,6 +22,7 @@ export function localBuildId(service, assets) {
 // Only official builds have a common ordering. Never order opaque hashes or
 // advertise a downgrade when a newer test component visits an older deployment.
 export function localBuildOrder(env) {
-  return env.GITHUB_REPOSITORY === 'newbietan/CloudSSH' && /^[1-9]\d{0,14}$/.test(env.GITHUB_RUN_NUMBER ?? '')
-    ? env.GITHUB_RUN_NUMBER : '';
+  // Production reuses the verified test package's order, not the later deployment's.
+  const order = env.CLOUDSSH_LOCAL_TEST_RUN_NUMBER ?? env.GITHUB_RUN_NUMBER ?? '';
+  return env.GITHUB_REPOSITORY === 'newbietan/CloudSSH' && /^[1-9]\d{0,14}$/.test(order) ? order : '';
 }

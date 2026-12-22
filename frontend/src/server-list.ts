@@ -1797,7 +1797,7 @@ export class ServerList {
       if (selector) ssh.querySelector('[aria-labelledby="server-transport-label"]')!.prepend(selector);
       local.hidden = true;
       const modal = document.getElementById('server-modal')!;
-      modal.classList.remove('local-device-mode', 'local-device-pending');
+      modal.classList.remove('local-device-mode', 'local-device-pending', 'local-device-session', 'local-device-dialog');
       modal.style.removeProperty('--local-start-height');
       modal.style.removeProperty('--local-tab-width');
       ssh.classList.remove('hidden');

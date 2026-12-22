@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../src/types';
 import { LocalAgentSession } from '../../src/worker/agent/local-agent-session';
 import { aiConfig, functionCall, reply, responseObject, sse } from './agent/responses-fixtures';
+import { SSHSessionDO } from '../../src/worker/durable-object';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
+import { installWebSocketUpgradeShim, type MockWebSocket } from './fixtures/ws-upgrade-shim';
 import { githubSessionCookie } from './github-session-fixture';
 
 vi.mock('../../src/worker/agent/ssrf', () => ({ validateBaseUrlWithDNS: async () => ({ valid: true }) }));
@@ -41,6 +43,22 @@ function makeSessionEnv(userDbFetch: (req: Request) => Response | Promise<Respon
 describe('/api/agent/local route security', () => {
   const githubBindings = { GITHUB_CLIENT_ID: 'client', GITHUB_CLIENT_SECRET: 'secret' };
   const cookie = githubSessionCookie(42, githubBindings.GITHUB_CLIENT_SECRET);
+
+  it('keeps the local Agent outside the hibernating SSH dispatcher with idle timeout disabled', async () => {
+    installWebSocketUpgradeShim();
+    const state = { acceptWebSocket: vi.fn() };
+    const instance = new SSHSessionDO(state as unknown as DurableObjectState,
+      makeSessionEnv(() => Response.json(aiConfig)));
+    const response = await instance.fetch(new Request('https://example.test/api/agent/local', {
+      headers: { Upgrade: 'websocket', 'x-agent-user-id': '7', 'x-agent-route-key': '42' },
+    }));
+    expect(response.status).toBe(101);
+    expect(state.acceptWebSocket).not.toHaveBeenCalled();
+    const server = (response.webSocket as unknown as MockWebSocket).peer!;
+    const close = vi.spyOn(LocalAgentSession.prototype, 'close');
+    server.close();
+    expect(close).toHaveBeenCalledOnce();
+  });
 
   it('rejects non-websocket, cross-origin, and unauthenticated requests', async () => {
     const worker = await loadWorker();
@@ -186,6 +204,28 @@ describe('LocalAgentSession cloud orchestration + local execution', () => {
     expect(sent.some(m => m.type === 'agent_tool_exec' && m.command === 'rm -rf /tmp/demo')).toBe(false);
     expect(sent.some(m => m.type === 'agent_frame' && m.subType === 'confirm_closed')).toBe(true);
     expect(JSON.stringify(sent)).not.toContain('sk-server-only-secret');
+    session.close();
+  });
+
+  it('stopping a pending terminal read releases the run and permits the next question', async () => {
+    const { ws, sent } = makeFakeWs();
+    const session = new LocalAgentSession(ws, makeSessionEnv(() => Response.json(aiConfig)), '7', '42');
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(sse([{
+        type: 'response.completed',
+        response: responseObject('r1', '', [functionCall('c1', 'read_terminal_context', { last_lines: 5 })]),
+      }]))
+      .mockImplementation(async () => reply('r2', 'next answer'));
+    const send = (type: string, fields = {}) => session.handleMessage(JSON.stringify({ type, ...fields }));
+    send('agent_start', { message: 'Read terminal' });
+    const envReq = await vi.waitUntil(() => sent.find(m => m.type === 'agent_tool_exec'));
+    send('agent_tool_result', { execId: envReq.execId, stdout: 'OS: Debian 12', exitCode: 0 });
+    const read = await vi.waitUntil(() => sent.find(m => m.type === 'agent_tool_read_terminal'));
+    send('agent_stop');
+    send('agent_tool_terminal', { callId: read.callId, snapshot: 'stale reply' });
+    await vi.waitUntil(() => sent.some(m => m.subType === 'run_end'));
+    send('agent_start', { message: 'Next question' });
+    await vi.waitUntil(() => sent.some(m => m.subType === 'run_end' && m.outcome === 'completed'));
     session.close();
   });
 

@@ -112,6 +112,12 @@ func relay(parent context.Context, ws *websocket.Conn, conn net.Conn) {
 		if n > 0 && !write(buf[:n]) {
 			return
 		}
+		if err == io.EOF {
+			// The bounded close handshake follows the final data frame. SSH,
+			// not the relay, decides whether the shell ended normally.
+			ws.Close(websocket.StatusNormalClosure, "eof")
+			return
+		}
 		if err != nil {
 			return
 		}

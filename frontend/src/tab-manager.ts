@@ -201,7 +201,8 @@ export class TabManager {
             tab.localAgentClient = new LocalAgentClient(
               localSocket,
               (lines, chars) => tab.terminal.getRecentOutput(lines, chars),
-              (msg: any) => tab.agentPanel?.handleAgentFrame(msg)
+              (msg: any) => tab.agentPanel?.handleAgentFrame(msg),
+              unexpected => tab.agentPanel?.onLocalAgentDisconnect(unexpected)
             );
             tab.agentPanel.setWebSocketSend((data: string) => {
               tab.localAgentClient?.send(data);
@@ -867,15 +868,16 @@ export class TabManager {
     const termInfo = document.getElementById('term-info');
     if (termInfo) {
       if (tab.state === 'connected') {
+        const local = LOCAL_APP || tab.hostInfo?.isLocal;
         const latencyItems: { label: string; quality: string }[] = [];
         if (tab.cfLatency !== undefined) {
           latencyItems.push({
-            label: LOCAL_APP ? `${t('local.title')}: ${tab.cfLatency}ms` :
+            label: local ? `${t('local.title')}: ${tab.cfLatency}ms` :
               `CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
             quality: getNetworkQuality(tab.cfLatency, 'cf'),
           });
         }
-        if (!LOCAL_APP && tab.wsLatency !== undefined) {
+        if (!local && tab.wsLatency !== undefined) {
           latencyItems.push({
             label: `RTT: ${tab.wsLatency}ms`,
             quality: getNetworkQuality(tab.wsLatency, 'ws'),

@@ -113,6 +113,7 @@ try {
         await root.locator('#server-name').waitFor();
         assert.equal(await root.inputValue('#server-name'), 'Draft before verification');
         assert.equal(await page.inputValue('#host'), '192.168.1.77');
+        assert.ok((await page.inputValue('#private-key')).length > 0, 'cancel preserves the original input');
         assert.equal(await root.locator('#tab-bar .tab-item').count(), 0);
       } else {
         await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
@@ -149,6 +150,8 @@ try {
       assert.equal(await pin(), fingerprint);
       if (embedded) assert.equal(await root.evaluate(() => localStorage.getItem('cloudssh_known_hosts')), null);
       if (embedded) {
+        assert.equal(await page.inputValue('#private-key'), '');
+        await root.locator('.app-toast__message').filter({ hasText: 'Saved in this browser' }).waitFor();
         // Cross the 10s foreground probe deadline and the first 2s retry.
         // A fresh authenticated shell can look identical; count actual dials.
         await delay(13_000);
@@ -163,10 +166,10 @@ try {
       await root.keyboard.press('ControlOrMeta+a');
       await root.keyboard.insertText('CloudSSH local write OK');
       await term.click('.remote-editor__button--save');
-      for (let retry = 0; retry < 50; retry++) {
-        if (readFileSync(join(temp, 'local-ssh-proof.txt'), 'utf8').includes('write OK')) break;
-        await delay(100);
-      }
+      // The file can reach the disk before the SFTP close/verification reply. Escape is
+      // deliberately ignored while saving; wait for the editor to finish before closing.
+      await term.locator('.remote-editor__status').filter({ hasText: 'No unsaved changes' }).waitFor();
+      await term.locator('.remote-editor__button--save').filter({ hasText: /^Save$/ }).waitFor();
       assert.match(readFileSync(join(temp, 'local-ssh-proof.txt'), 'utf8'), /write OK/);
       writeFileSync(join(temp, 'local-ssh-proof.txt'), 'CloudSSH local SFTP interop\n');
       assert.equal(approvals, 2);

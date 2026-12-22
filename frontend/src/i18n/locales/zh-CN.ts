@@ -1184,6 +1184,7 @@ export const zhCN = {
   'rdp.complete': '补全配置',
   'rdp.loadingIdentity': '正在读取已保存的用户名和域…',
   'rdp.domain': '域（可选）',
+  'rdp.identityUnavailable': '无法读取已保存的 Windows 登录信息。请核对用户名并重新输入密码，或重新打开编辑窗口重试。',
   'rdp.keepLogin': '留空保留已保存的密码',
   'rdp.leaveSsh': '打开隔离桌面工作区会断开本页的 SSH 标签，是否继续？',
   'rdp.invalid': '请检查服务器地址、Windows 登录凭据或 Access 令牌。',

@@ -139,6 +139,7 @@ export class RdpConnectorSetup {
       downloading = false,
       failures = 0,
       statusRequest = false;
+    let actionVersion = 0;
     let until = Date.now() + 16 * 60_000;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const request = (path: string, method = 'GET', data?: object, timeout = 10_000) =>
@@ -176,11 +177,11 @@ export class RdpConnectorSetup {
       unlink.hidden = phase === 'unbound';
       unlink.disabled = download.disabled = busy;
     };
-    const refresh = async () => {
+    const refresh = async (version = actionVersion) => {
       const res = await request(api);
       if (!res.ok) throw new Error();
       const current = (await res.json()) as RdpConnector;
-      if (life.signal.aborted) return;
+      if (life.signal.aborted || version !== actionVersion) return;
       if (typeof current?.state !== 'string' || !Object.hasOwn(stateKeys, current.state))
         throw new Error();
       const old = state?.state;
@@ -194,10 +195,11 @@ export class RdpConnectorSetup {
       timer = undefined;
       if (life.signal.aborted || Date.now() >= until || statusRequest) return;
       statusRequest = true;
+      const version = actionVersion;
       try {
         if ((!state || !document.hidden) && !busy) {
-          await refresh();
-          if (failures && !busy) result.textContent = '';
+          await refresh(version);
+          if (failures && version === actionVersion) result.textContent = '';
           failures = 0;
         }
       } catch {
@@ -207,7 +209,7 @@ export class RdpConnectorSetup {
           show(result, retryActions);
           return;
         }
-        if (++failures === 2) result.textContent = t('rdp.connectorActionFailed');
+        if (version === actionVersion && ++failures === 2) result.textContent = t('rdp.connectorActionFailed');
       } finally {
         statusRequest = false;
       }
@@ -224,6 +226,7 @@ export class RdpConnectorSetup {
     const handle = (operation: () => Promise<void>, key: TranslationKey) => {
       if (busy || life.signal.aborted) return;
       busy = true;
+      actionVersion++;
       result.textContent = '';
       paint();
       void operation()
