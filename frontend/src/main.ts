@@ -437,7 +437,7 @@ function showConnectionPageConfirmed(): void {
     requestAnimationFrame(() => {
       userThemeSegmentedControl?.refresh();
     });
-    void serverList?.refresh();
+    void serverList?.refresh(tabManager?.hasAnyTab() ? 'ssh-picker' : 'all');
   } else {
     showAuthSection();
   }
@@ -1089,6 +1089,10 @@ async function init(): Promise<void> {
   initMobileDrawerButtons();
 
   document.addEventListener('cloudssh:active-terminal-change', () => {
+    const host = tabManager?.getActiveTab()?.hostInfo;
+    // Browser-only cards have no cloud server ID. An unbound terminal still
+    // uses the ordinary account menu until it has a concrete connection target.
+    mcpManager.setTerminalAvailable(!host || (!!host.serverId && !host.isLocal));
     snippetManager.close();
     syncDrawerSegmentedControl();
   });

@@ -48,6 +48,11 @@ export async function checkInventory(page, phrase) {
   assert.equal(await page.locator('.server-filters .local-update-button').isVisible(), false);
   await preview.locator('.device-card').getByText('Lab Node', { exact: false }).first().waitFor();
   await preview.locator('.device-card .device-tags').getByText('#lan', { exact: true }).waitFor();
+  const osIcon = preview.locator('.device-card .server-os-icon svg[aria-label]');
+  await osIcon.waitFor();
+  const system = await osIcon.getAttribute('aria-label');
+  assert.ok(system);
+  assert.equal(await page.locator('#server-local-cards .server-os-icon').count(), 0);
   assert.equal(await preview.locator('#connection-form').isVisible(), false);
   assert.equal(await preview.locator('.device-card .local-saved-connect').count(), 1);
   assert.equal(await page.evaluate(() => document.body.innerText.includes('192.168.1.77')), false);
@@ -101,6 +106,7 @@ export async function checkInventory(page, phrase) {
   await preview.locator('#device-edit-dialog button[type="submit"]').click();
   await preview.locator('.device-card .server-card-title').getByText('Lab Renamed', { exact: true }).waitFor();
   await preview.locator('.device-card .device-tags').getByText('#edited', { exact: true }).waitFor();
+  assert.equal(await osIcon.getAttribute('aria-label'), system);
   // A card starts showing progress before key unlock. Only an accepted form submission may dial.
   const connect = preview.locator('.device-card .local-saved-connect');
   await connect.click();
@@ -132,12 +138,15 @@ export async function checkInventory(page, phrase) {
     assert.equal(await page.evaluate(() => document.body.innerText.includes('192.168.1.77')), false);
   }
   await changePort('22');
+  assert.equal(await osIcon.count(), 0);
   await connect.click();
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
   await preview.locator('#app-dialog-input').fill(phrase);
   await preview.locator('#app-dialog-input').press('Enter');
   await page.locator('#tab-bar .tab-item[data-local="true"] .tab-dot-connected').waitFor({ state: 'attached' });
   assert.equal(await page.locator('#server-local-cards.local-device-session').count(), 0);
+  await osIcon.waitFor({ state: 'attached' });
+  assert.equal(await osIcon.getAttribute('aria-label'), system);
   await page.locator('#disconnect-btn').click();
   await page.locator('#user-space-section').waitFor({ state: 'visible' });
   await preview.locator('.device-card .local-saved-remove').click();

@@ -1,3 +1,4 @@
+import { type DetectedOS, isDetectedOS } from '../../src/os-key';
 import { normalizeServerTags } from '../../src/server-tags';
 import { LOCAL_ORIGIN, localAddress } from '../../src/local-protocol';
 import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
@@ -36,6 +37,7 @@ export function deviceDetails(name: unknown, tags: unknown): DeviceDetails {
 
 export interface SavedDevice extends LocalTarget, DeviceDetails {
   updatedAt?: number;
+  os?: DetectedOS;
   id: string;
   site: string;
   savedAt: number;
@@ -253,6 +255,28 @@ export async function saveDevice({ row, key }: PendingDevice, onlyIfMissing = fa
   broadcastVault(site);
 }
 
+/** Metadata only. A late result must not recreate a deleted device or overwrite
+ * a newer credential, target, or user edit. No key-store access or cloud write. */
+export async function rememberDeviceOS(
+  device: Pick<SavedDevice, 'id' | 'savedAt'>, os: DetectedOS
+): Promise<void> {
+  if (!LOCAL_APP || !isDetectedOS(os)) return;
+  const site = localSite();
+  let changed = false;
+  await transaction('readwrite', rows => {
+    const request = rows.get(device.id);
+    request.onsuccess = () => {
+      const current: SavedDevice | undefined = request.result;
+      if (!current || current.site !== site || current.savedAt !== device.savedAt ||
+          current.id !== device.id || isDetectedOS(current.os)) return;
+      rows.put({ ...current, os });
+      changed = true;
+    };
+    return request;
+  });
+  if (changed) broadcastVault(site);
+}
+
 /** Compare the exact version in the same transaction as the edit or removal.
  * Renaming never decrypts or rewrites the secret, its key or the bound savedAt. */
 export async function changeDevice(row: SavedDevice, details: DeviceDetails | null): Promise<void> {
@@ -359,6 +383,8 @@ export async function updateDevice(
           return;
         }
         const commit = () => {
+          if (LOCAL_APP && current.host === next.host && current.port === next.port &&
+              isDetectedOS(current.os)) sealed.row.os = current.os;
           const keys = tx.objectStore(keyStore);
           if (!sameTarget) {
             rows.delete(oldId);

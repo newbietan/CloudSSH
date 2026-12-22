@@ -4,7 +4,10 @@
  * 通过 exec channel 在远端执行一条命令获取系统标识，再把输出解析为
  * 规范的操作系统 key（小写），用于服务器卡片图标与数据库持久化。
  */
+import { isDetectedOS } from '../os-key';
 import type { Env } from '../types';
+
+export { DETECTED_OS_KEYS, type DetectedOS, isDetectedOS } from '../os-key';
 
 /**
  * 检测命令：优先读取 /etc/os-release（现代发行版），其次旧式
@@ -13,45 +16,6 @@ import type { Env } from '../types';
  */
 export const DETECT_OS_COMMAND =
   'cat /etc/os-release 2>/dev/null || cat /etc/redhat-release 2>/dev/null || uname -s 2>/dev/null || echo %OS%';
-
-/** 可持久化的规范 OS key；unknown 只表示本次未识别，不应写入数据库。 */
-export const DETECTED_OS_KEYS = [
-  'ubuntu',
-  'debian',
-  'centos',
-  'rhel',
-  'fedora',
-  'arch',
-  'alpine',
-  'rocky',
-  'almalinux',
-  'opensuse',
-  'suse',
-  'kali',
-  'mint',
-  'manjaro',
-  'popos',
-  'oracle',
-  'gentoo',
-  'nixos',
-  'void',
-  'raspbian',
-  'macos',
-  'freebsd',
-  'openbsd',
-  'netbsd',
-  'linux',
-  'solaris',
-  'windows',
-] as const;
-
-export type DetectedOS = (typeof DETECTED_OS_KEYS)[number];
-
-const DETECTED_OS_KEY_SET = new Set<string>(DETECTED_OS_KEYS);
-
-export function isDetectedOS(value: unknown): value is DetectedOS {
-  return typeof value === 'string' && DETECTED_OS_KEY_SET.has(value);
-}
 
 /** ID=/ID_LIKE= 值 → 规范 key */
 const OS_ALIASES: Record<string, string> = {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { getNetworkQuality } from '../frontend/src/network-quality';
-import { osDisplayName, osIconSvg } from '../frontend/src/os-icons';
+import { osDisplayName, osIconSvg, serverOSIcon } from '../frontend/src/os-icons';
 import { parsePort } from '../frontend/src/port';
 import {
   filterServers,
@@ -44,6 +44,7 @@ describe('服务器操作系统图标', () => {
     for (const os of DETECTED_OS_KEYS) {
       expect(osDisplayName(os), os).not.toBeNull();
       expect(osIconSvg(os), os).toContain('<svg');
+      expect(serverOSIcon(os)).toContain(`title="${osDisplayName(os)}"`);
     }
   });
 
@@ -51,6 +52,10 @@ describe('服务器操作系统图标', () => {
     expect(osDisplayName('unknown')).toBeNull();
     expect(osIconSvg('unknown')).toBeNull();
     expect(osIconSvg(null)).toBeNull();
+    for (const os of [null, 'unknown', '__proto__', 'constructor', 'alpine"><img src=x>']) {
+      expect(serverOSIcon(os)).toContain('>dns</span>');
+      expect(serverOSIcon(os)).not.toContain('<img');
+    }
   });
 });
 

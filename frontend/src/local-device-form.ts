@@ -1,15 +1,16 @@
+import { isDetectedOS } from '../../src/os-key';
 import { localizedElement, onLocaleChange, t } from './i18n';
 import { createDeviceCard, deviceName, setDeviceConnecting } from './device-card';
 import { deviceFields, editDevice } from './device-fields';
 import { migrateAnonymousDevices } from './anonymous-devices';
 import {
-  getParentDeviceDetails, initLocalFrame, isParentDetailsHidden, LOCAL_APP, LOCAL_CARDS,
+  type FirstShellReady, getParentDeviceDetails, initLocalFrame, isParentDetailsHidden, LOCAL_APP, LOCAL_CARDS,
   setParentDetailsHandler, setParentResetHandler,
 } from './local-session';
 import {
   changeDevice, currentDevice, DeviceChangedError, type DeviceDetails, deviceId, localSite,
   type LocalTarget, onDevicesChange, type PendingDevice, readCredential, saveDevice,
-  type SavedDevice, savedDevices, savedTargets, sealDevice,
+  rememberDeviceOS, type SavedDevice, savedDevices, savedTargets, sealDevice,
 } from './local-vault';
 import { preparePrivateKey } from './private-key-import';
 import { confirmAction, notify } from './ui-feedback';
@@ -68,7 +69,7 @@ export async function showLocalInventory(): Promise<void> {
 interface LocalLogin {
   password?: string;
   privateKey?: string;
-  pending?: PendingDevice;
+  onFirstShellReady?: FirstShellReady;
   label?: string;
 }
 
@@ -102,7 +103,7 @@ export class BrowserDeviceForm {
   private saved = document.createElement('section');
   private useNew = localizedElement('button', 'local.useNew');
   private selected?: Pick<SavedDevice, 'id' | 'savedAt' | 'name'>;
-  private chosenName?: string;
+  private chosen?: Pick<SavedDevice, 'id' | 'savedAt' | 'name' | 'os'>;
   private submittingCard?: { id: string; button: HTMLButtonElement };
   private connectingCard?: { id: string; button: HTMLButtonElement };
   private revision = 0;
@@ -128,7 +129,7 @@ export class BrowserDeviceForm {
     this.remember.addEventListener('change', () => this.syncSaveState());
     for (const id of ['host', 'port', 'username']) {
       document.getElementById(id)!.addEventListener('input', () => {
-        if (this.selected || this.chosenName) this.details.fill({});
+        if (this.selected || this.chosen) this.details.fill({});
         this.clear();
       });
     }
@@ -181,7 +182,7 @@ export class BrowserDeviceForm {
 
   private clear(): void {
     this.selected = undefined;
-    this.chosenName = undefined;
+    this.chosen = undefined;
     this.remember.parentElement!.style.display = '';
     this.useNew.hidden = true;
     for (const id of ['auth-password-section', 'auth-key-section']) {
@@ -222,7 +223,7 @@ export class BrowserDeviceForm {
       const choose = () => {
         this.fill(row);
         this.details.fill(row);
-        this.chosenName = row.name;
+        this.chosen = { id: row.id, savedAt: row.savedAt, name: row.name, os: row.os };
         if (!row.secret) {
           this.syncSaveState();
           return;
@@ -274,14 +275,23 @@ export class BrowserDeviceForm {
     }
   }
 
-  // The pending save contains only ciphertext and a browser key handle. Failed logins
-  // never create a new record or overwrite an existing one.
-  async commit(pending: PendingDevice): Promise<void> {
-    try {
-      await saveDevice(pending);
-      await this.refresh();
-      notify(t('local.savedOk'), { variant: 'success' });
-    } catch { notify(t('local.storageError'), { variant: 'danger' }); }
+  // Wait for a successful save before probing. A temporary login never triggers an exec.
+  private afterLogin(pending?: PendingDevice, device?: Pick<SavedDevice, 'id' | 'savedAt'>): FirstShellReady {
+    return async detectOS => {
+      if (pending) {
+        try {
+          await saveDevice(pending);
+          await this.refresh();
+          notify(t('local.savedOk'), { variant: 'success' });
+        } catch {
+          notify(t('local.storageError'), { variant: 'danger' });
+          return;
+        }
+      }
+      if (device) detectOS?.(os => {
+        void rememberDeviceOS(device, os).catch(() => { /* Metadata is optional. */ });
+      });
+    };
   }
 
   async prepare(target: LocalTarget, entered: string): Promise<LocalLogin | null> {
@@ -289,7 +299,8 @@ export class BrowserDeviceForm {
     const save = !selected && this.remember.checked;
     const details = this.readDetails();
     const detailsKey = save ? JSON.stringify(details) : '';
-    const label = selected?.name || details.name || this.chosenName;
+    const chosen = this.chosen;
+    const label = selected?.name || details.name || chosen?.name;
     const site = localSite();
     try {
       let value = entered;
@@ -319,9 +330,13 @@ export class BrowserDeviceForm {
 
       const result = await prepareLogin(target, value);
       if (!result) return null;
-      if (save) result.pending = await sealDevice(site, target, entered, details);
-      if (selected !== this.selected || save !== (!selected && this.remember.checked) ||
+      const pending = save ? await sealDevice(site, target, entered, details) : undefined;
+      if (chosen !== this.chosen || selected !== this.selected || save !== (!selected && this.remember.checked) ||
           (save && JSON.stringify(this.readDetails()) !== detailsKey)) return null;
+      const source = pending?.row ?? (selected || target.authMethod === 'none' ? chosen : undefined);
+      const identify = LOCAL_APP && source && !isDetectedOS(source.os) && source.id === deviceId(site, target)
+        ? { id: source.id, savedAt: source.savedAt } : undefined;
+      if (pending || identify) result.onFirstShellReady = this.afterLogin(pending, identify);
       if (label) result.label = label;
       return result;
     } catch {

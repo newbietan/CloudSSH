@@ -1,5 +1,5 @@
 import { FitAddon } from '@xterm/addon-fit';
-import { LOCAL_APP, localSocket, type SessionSocket } from './local-session';
+import { type FirstShellReady, LOCAL_APP, localSocket, type SessionSocket } from './local-session';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
@@ -122,7 +122,7 @@ const RESUME_FINAL_ATTEMPT_MARGIN_MS = 3000;
 
 interface ConnectOptions {
   /** Commit a prepared browser-only record once, after a real SSH shell opens. */
-  onFirstShellReady?: () => void;
+  onFirstShellReady?: FirstShellReady;
   resetDisplay?: boolean;
   verifyLegacyRsa?: boolean;
 }
@@ -1149,7 +1149,7 @@ export class SSHTerminal {
   }
 
   private setupWebSocketHandlers(rejectFn?: (reason?: any) => void, verifyLegacyRsa = false,
-    onFirstShellReady?: () => void): void {
+    onFirstShellReady?: FirstShellReady): void {
     if (!this.ws) return;
     const socket = this.ws;
     this.terminalOutputAck?.dispose();
@@ -1265,7 +1265,7 @@ export class SSHTerminal {
                   this.enableRemoteCopy(socket);
                   this.onSessionReady?.(false);
                   if (msg.event === 'shell_ready' && onFirstShellReady) {
-                    onFirstShellReady();
+                    onFirstShellReady(socket.detectOS);
                     onFirstShellReady = undefined;
                   }
                 }

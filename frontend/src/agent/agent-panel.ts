@@ -510,7 +510,6 @@ export class AgentPanel {
             </button>
           </div>
         </div>
-        ${this.localDevice ? `<div id="agent-local-notice" class="px-3 py-2 text-[11px] text-muted border-b border-[var(--border)] bg-[var(--bg-elevated)] shrink-0" data-i18n="agent.localNotice">${escapeHtml(t('agent.localNotice'))}</div>` : ''}
         <div id="agent-connection-status" class="hidden px-3 py-2 text-xs border-b border-[var(--border)] shrink-0" role="status" aria-live="polite">
           <span data-agent-connection-message></span>
           <div class="flex gap-2 mt-2">

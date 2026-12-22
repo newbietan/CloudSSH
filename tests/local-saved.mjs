@@ -22,6 +22,7 @@ export async function checkSavedPassword(page, url) {
       };
       req.onsuccess = () => req.result.close();
     }
+    window.probes = 0;
     const NativeWorker = window.Worker;
     window.Worker = class {
       constructor(path, options) {
@@ -29,6 +30,11 @@ export async function checkSavedPassword(page, url) {
         setTimeout(() => this.onmessage({ data: { kind: 'open', channel: 0 } }), 0);
       }
       postMessage(message) {
+        if (message.kind === 'detect_os') {
+          window.probes++;
+          this.onmessage({ data: { kind: 'os_detected', os: 'alpine' } });
+          return;
+        }
         if (message.kind !== 'send' || typeof message.data !== 'string') return;
         const config = JSON.parse(message.data);
         if (!config.authMethod) return;
@@ -82,12 +88,17 @@ export async function checkSavedPassword(page, url) {
     if (password === 'rejected') {
       await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
       assert.deepEqual(await records(), old);
+      assert.equal(await page.evaluate(() => window.probes), 0);
       await page.reload();
       await page.click('.local-saved-use');
     }
   }
   await page.waitForSelector('.local-saved-connect', { state: 'attached' });
+  const alpine = '#local-saved .server-os-icon[title="Alpine Linux"] svg[aria-label="Alpine Linux"]';
+  await page.waitForSelector(alpine, { state: 'attached' });
+  assert.equal(await page.evaluate(() => window.probes), 1);
   const saved = await records();
+  assert.equal(saved.rows[0].os, 'alpine');
   assert.equal(saved.rows[0].version, 2);
   assert.equal(saved.rows[0].encrypted, true);
   assert.deepEqual(saved.keys, [['secret', 'AES-GCM', 256, false]]);
@@ -115,6 +126,8 @@ export async function checkSavedPassword(page, url) {
   const edited = await records();
   assert.equal(edited.rows.length, 1);
   assert.equal(edited.rows[0].port, 2220);
+  assert.equal(edited.rows[0].os, undefined);
+  assert.equal(await page.locator(alpine).count(), 0);
   assert.equal(edited.keys.length, 1);
   await page.click('.local-saved-use');
   assert.equal(await page.inputValue('#password'), '');
@@ -123,6 +136,7 @@ export async function checkSavedPassword(page, url) {
   assert.equal(await page.isVisible('#password'), true);
   await page.click('.local-saved-connect');
   await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
+  await page.waitForSelector(alpine, { state: 'attached' });
   await page.reload();
   await page.click('.local-saved-remove');
   assert.ok((await page.locator('dialog[open]').innerText()).includes('Password Box'));
@@ -135,11 +149,12 @@ export async function checkSavedPassword(page, url) {
   await page.fill('#password', login);
   await page.check('#remember-me');
   await page.click('#connect-btn');
-  await page.waitForSelector('.local-saved-connect', { state: 'attached' });
+  await page.waitForSelector(alpine, { state: 'attached' });
   await page.reload();
   await page.click('.local-saved-use');
   await page.click('#connect-btn');
   await page.waitForSelector('.tab-dot-connected', { state: 'attached' });
+  assert.equal(await page.evaluate(() => window.probes), 0, 'cached icon skips a new exec');
   await page.reload();
   await page.waitForSelector('.local-saved-connect');
   // Losing a browser key must not silently send an empty password.

@@ -3,7 +3,7 @@ import type { AppConfig } from './app-bootstrap';
 import { onLocaleChange, t, translateDocument } from './i18n';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { loadKnownHost } from './known-hosts';
-import { isUnifiedLocalSession, LOCAL_APP, startBridgedLocalSession } from './local-session';
+import { type FirstShellReady, isUnifiedLocalSession, LOCAL_APP, startBridgedLocalSession } from './local-session';
 import { BrowserDeviceForm } from './local-device-form';
 import type { LocalTarget } from './local-vault';
 import { localAddress } from '../../src/local-protocol';
@@ -661,7 +661,7 @@ export class ConnectionForm {
     const password = (document.getElementById('password') as HTMLInputElement).value;
     const privateKey = (document.getElementById('private-key') as HTMLTextAreaElement).value;
     let selectedPassword = this.authMode === 'password' ? password : undefined;
-    let onFirstShellReady: (() => void) | undefined;
+    let onFirstShellReady: FirstShellReady | undefined;
     let selectedPrivateKey = this.authMode === 'key' ? privateKey : undefined;
     let tabLabel = `${username}@${host}`;
     const authMethod = this.authMode === 'password' ? 'password' : this.authMode === 'none' ? 'none' : 'publickey';
@@ -776,8 +776,7 @@ export class ConnectionForm {
         selectedPassword = login.password;
         selectedPrivateKey = login.privateKey;
         if (login.label) tabLabel = login.label;
-        const pending = login.pending;
-        if (pending) onFirstShellReady = () => void devices.commit(pending);
+        onFirstShellReady = login.onFirstShellReady;
         devices.reset();
         this.resetKeyPicker?.();
       } finally { connectButton.disabled = false; }

@@ -2,6 +2,7 @@
 import { LOCAL_ORIGIN, localAddress, type LocalEvent, type LocalRequest } from '../local-protocol';
 import { isRestrictedTcpPort } from '../tcp-port-policy';
 import type { SSHConnectionConfig } from '../types';
+import { DETECT_OS_COMMAND, isDetectedOS, parseDetectedOS } from '../worker/os-detect';
 import { SSHSession, type SSHSessionClient, terminalPong } from '../worker/ssh-session';
 
 const page = globalThis as unknown as {
@@ -15,6 +16,7 @@ let activeAgentExec: { execId: string; controller: AbortController } | undefined
 let trust: ((accepted: boolean) => void) | undefined;
 let sign: ((proof: string) => void) | undefined;
 let started = false;
+let osRequested = false;
 let closed = false;
 
 function fail(reason: string): void {
@@ -138,6 +140,19 @@ async function receive(message: LocalRequest): Promise<void> {
   switch (message.kind) {
     case 'proof': sign?.(message.proof); break;
     case 'trust': trust?.(message.approved); break;
+    case 'detect_os': {
+      // Fixed, read-only probe for the local card. Neither the command nor its output
+      // is part of an Agent task, the terminal stream or the parent MessagePort.
+      if (!session?.isReady() || osRequested) return;
+      osRequested = true;
+      let os: string | undefined;
+      try {
+        const result = await session.executeCommand(DETECT_OS_COMMAND, 5000);
+        if (result.exitCode === 0 && !result.truncated) os = parseDetectedOS(result.stdout);
+      } catch { /* Optional metadata: restricted shells may reject exec. */ }
+      if (!closed) post({ kind: 'os_detected', os: isDetectedOS(os) ? os : null });
+      break;
+    }
     case 'attach': {
       if (!session?.isReady() || !message.channel) {
         post({ kind: 'close', channel: message.channel, code: 1000 });

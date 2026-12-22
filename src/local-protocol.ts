@@ -1,3 +1,5 @@
+import type { DetectedOS } from './os-key';
+
 // Internal messages between the loopback UI and a dedicated per-tab Web Worker.
 // Only the worker sees SSH packet bytes; only the UI can sign a destination.
 export const LOCAL_ORIGIN = 'http://127.0.0.1:37629';
@@ -6,6 +8,7 @@ export type LocalRequest =
   | { kind: 'attach' | 'close'; channel: number }
   | { kind: 'proof'; proof: string }
   | { kind: 'trust'; approved: boolean }
+  | { kind: 'detect_os' }
   | { kind: 'agent_exec'; execId: string; command: string; timeout: number }
   | { kind: 'agent_exec_abort'; execId: string };
 export type LocalEvent =
@@ -14,6 +17,7 @@ export type LocalEvent =
   | { kind: 'close'; channel: number; code: number }
   | { kind: 'sign'; nonce: string }
   | { kind: 'verify'; fingerprint: string; keyType: string }
+  | { kind: 'os_detected'; os: DetectedOS | null }
   | { kind: 'failed'; reason: string }
   | {
       kind: 'agent_exec_result';

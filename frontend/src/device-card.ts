@@ -4,6 +4,7 @@ import { maskIPAddress } from './host-display';
 import { getLocale, t } from './i18n';
 import { LOCAL_APP } from './local-platform';
 import type { LocalTarget, SavedDevice } from './local-vault';
+import { serverOSIcon } from './os-icons';
 import { regionLabel } from './regions';
 import { notify } from './ui-feedback';
 
@@ -60,7 +61,7 @@ export function createDeviceCard(row: SavedDevice, actions: Actions): HTMLElemen
     <div class="absolute top-0 left-0 w-full h-[2px] bg-gradient-to-r from-transparent via-[var(--border-strong)] to-transparent group-hover:via-[var(--accent)] transition-all duration-300"></div>
     <div class="flex items-start justify-between gap-2 mb-3">
       <div class="flex items-center gap-2 min-w-0 flex-1">
-        <span class="material-symbols-outlined text-primary shrink-0" style="font-size:20px;font-variation-settings:'FILL' 0">dns</span>
+        ${serverOSIcon(LOCAL_APP ? row.os : null)}
         <${titleTag} class="server-card-title text-left text-sm font-bold text-primary tracking-[0.05em] truncate min-w-0"></${titleTag}>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">

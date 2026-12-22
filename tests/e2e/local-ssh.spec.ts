@@ -162,6 +162,7 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
     host: 'saved.example', port: 2201, username: 'guest', password: 'browser-test-password', region: 'apac',
   });
   await expect(page.locator('#tab-bar .tab-label')).toHaveText('Renamed Jump');
+  await expect(page.locator('#terminal-section [data-mcp-open]:not(.hidden)')).toHaveCount(0);
 
   // Restoring the preference reloads the cards, never the SSH connection.
   await page.reload();
@@ -307,7 +308,7 @@ test('LAN /devices iframe promotes dialogs and active sessions to viewport overl
   await expect(optionalUpdate).toHaveText('有新版本可用');
   await optionalUpdate.click();
   const upgrade = page.locator('dialog.local-update-dialog');
-  await expect(upgrade).toContainText('当前组件仍可正常使用');
+  await expect(upgrade).toContainText('当前组件仍可正常使用，但建议升级，运行下方命令后刷新页面。');
   await expect(upgrade.locator('select option')).toHaveCount(6);
   await upgrade.locator('select').selectOption('windows-arm64');
   await expect(upgrade.locator('a')).toHaveAttribute('href', /^https:\/\/github\.com\/newbietan\/CloudSSH\/actions\//);
@@ -827,6 +828,11 @@ test('unified tab bar hosts cloud and local devices together and runs cloud AI A
   await expect(page.locator('#tab-bar .tab-item')).toHaveCount(1);
   await expect(page.locator('#tab-bar .tab-item .tab-dot-connected')).toHaveCount(1);
 
+  const terminalMcp = page.locator('#terminal-section [data-mcp-open]');
+  const desktopMcp = page.locator('#terminal-section .desktop-terminal-action[data-mcp-open]');
+  await expect(terminalMcp).toHaveCount(2);
+  await expect(desktopMcp).toBeVisible();
+
   // 2. Click + to return to Server List, enable local devices, and launch a LAN tab.
   await page.click('#new-tab-btn');
   await page.check('#show-local-devices');
@@ -843,15 +849,23 @@ test('unified tab bar hosts cloud and local devices together and runs cloud AI A
   await expect(tabs.nth(1).locator('.tab-dot-connected')).toHaveCount(1);
   expect(agentMessages).toEqual([]); // Lazy: no cloud AI connection before user opens & sends!
 
-  // Switch to Cloud tab and back to Local tab.
+  // Both terminal entry points follow the active tab; account settings stay available.
+  await expect(page.locator('#terminal-section [data-mcp-open]:not(.hidden)')).toHaveCount(0);
+  await page.click('#new-tab-btn');
+  await expect(page.locator('#user-space-header-actions [data-mcp-open]')).toBeVisible();
+  await page.click('#back-to-terminal-btn');
+  await expect(desktopMcp).toBeHidden();
   await tabs.nth(0).click();
   await expect(tabs.nth(0)).toHaveClass(/active/);
+  await expect(desktopMcp).toBeVisible();
+  await expect(page.locator('#terminal-section [data-mcp-open]:not(.hidden)')).toHaveCount(2);
   await tabs.nth(1).click();
   await expect(tabs.nth(1)).toHaveClass(/active/);
+  await expect(desktopMcp).toBeHidden();
 
-  // 4. Open Cloud AI Agent on the Local tab -> shows local notice, hides cloud memory, executes tool locally!
+  // 4. Local AI keeps the same chat surface without a notice or cloud memory.
   await page.click('#agent-toggle-btn');
-  await expect(page.locator('#agent-local-notice')).toBeVisible();
+  await expect(page.locator('#agent-local-notice')).toHaveCount(0);
   await expect(page.locator('#agent-memory-btn')).toBeHidden();
   await page.fill('#agent-input', 'check kernel');
   await page.click('#agent-send-btn');
@@ -865,6 +879,7 @@ test('unified tab bar hosts cloud and local devices together and runs cloud AI A
   await tabs.nth(1).locator('.tab-close').click();
   await expect(tabs).toHaveCount(1);
   await expect(tabs.nth(0)).toContainText('Cloud Prod');
+  await expect(desktopMcp).toBeVisible();
   await expect.poll(() => agentWsClosed).toBe(true);
   await expect.poll(() => frame.locator('body').evaluate(() => (window as any).__closed)).toBe(true);
 });

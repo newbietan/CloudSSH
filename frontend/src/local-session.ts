@@ -5,6 +5,7 @@ import {
   type LocalEvent,
   type LocalRequest,
 } from '../../src/local-protocol';
+import type { DetectedOS } from '../../src/os-key';
 import { rawHostKeyType } from '../../src/ssh/algorithms';
 import { signLocalDestination } from './device-identity';
 import { setLocale, t, type TranslationKey } from './i18n';
@@ -33,6 +34,25 @@ export interface LocalExecResult {
   error?: string;
 }
 
+type OSProbe = (report: (os: DetectedOS) => void) => void;
+export type FirstShellReady = (detectOS?: OSProbe) => void;
+
+// Private to the loopback frame: never expose the probe or its result on the parent port.
+function localOSProbe(worker: Worker) {
+  let report: ((os: DetectedOS) => void) | undefined;
+  const request: OSProbe = callback => {
+    report = callback;
+    worker.postMessage({ kind: 'detect_os' } satisfies LocalRequest);
+  };
+  return {
+    request,
+    finish(os: DetectedOS | null) {
+      if (os) report?.(os);
+      report = undefined;
+    },
+  };
+}
+
 export interface SessionSocket {
   readyState: number;
   binaryType: BinaryType;
@@ -44,6 +64,7 @@ export interface SessionSocket {
   close(code?: number, reason?: string): void;
   openSftp?: () => SessionSocket;
   isLocal?: boolean;
+  detectOS?: OSProbe;
   executeAgentCommand?: (execId: string, command: string, timeout: number) => Promise<LocalExecResult>;
   abortAgentExec?: (execId: string) => void;
 }
@@ -216,7 +237,7 @@ export function localFailureKey(reason: string): TranslationKey {
 export function startBridgedLocalSession(
   label: string,
   initialConfig: SSHConnectionConfig,
-  options: { onFirstShellReady?: () => void } = {}
+  options: { onFirstShellReady?: FirstShellReady } = {}
 ): Promise<boolean> {
   if (!isUnifiedLocalSession() || !parentOrigin) return Promise.resolve(false);
   const site = parentOrigin;
@@ -238,6 +259,7 @@ export function startBridgedLocalSession(
       const attemptConfig = currentConfig;
       const expectedFp = attemptConfig.expectedFingerprint ?? null;
       const worker = new Worker('/assets/engine.js');
+      const probe = localOSProbe(worker);
       const sessionId = crypto.randomUUID();
       let sentConfig = false;
       let handedOff = false;
@@ -400,6 +422,7 @@ export function startBridgedLocalSession(
           }
           return;
         }
+        if (data.kind === 'os_detected') return probe.finish(data.os);
         if (data.kind === 'agent_exec_result') {
           if (handedOff) sendToParent(data);
           return;
@@ -476,7 +499,7 @@ export function startBridgedLocalSession(
               if (msg.type === 'status') {
                 if (msg.event === 'shell_ready' && !shellCommitted) {
                   shellCommitted = true;
-                  options.onFirstShellReady?.();
+                  options.onFirstShellReady?.(probe.request);
                 }
                 if (!handedOff && (
                   msg.event === 'host_key_accepted' || msg.event === 'auth_service_accepted' ||
@@ -517,6 +540,7 @@ class Channel implements SessionSocket {
   onclose: SessionSocket['onclose'] = null;
   openSftp?: () => SessionSocket;
   isLocal = true;
+  detectOS?: OSProbe;
 
   constructor(private id: number, private sendToEngine: (message: LocalRequest) => void,
     private release: (id: number) => void) {}
@@ -551,6 +575,8 @@ export function localSocket(host: string, port: number): SessionSocket {
     } else if (channels.has(0)) sendToEngine({ kind: 'close', channel: id });
   };
   const terminal = new Channel(0, sendToEngine, release);
+  const probe = localOSProbe(worker);
+  terminal.detectOS = probe.request;
   channels.set(0, terminal);
   terminal.openSftp = () => {
     const channel = ++serial;
@@ -584,6 +610,7 @@ export function localSocket(host: string, port: number): SessionSocket {
       });
       return;
     }
+    if (data.kind === 'os_detected') return probe.finish(data.os);
     if (data.kind === 'agent_exec_result') return;
     const socket = channels.get(data.channel);
     if (!socket) return;

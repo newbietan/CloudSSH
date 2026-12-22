@@ -24,7 +24,7 @@ import { getLocale, onLocaleChange, t } from './i18n';
 import { confirmLocalClose, type LocalDeviceMount, mountLocalDevice } from './local-setup';
 import { supportsLocalDevice } from './local-platform';
 import { BrowserDevices } from './browser-devices';
-import { osDisplayName, osIconSvg } from './os-icons';
+import { serverOSIcon } from './os-icons';
 import { parsePort } from './port';
 import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
 import { requestCloudflareSshCertificate } from './cf-ssh-ca';
@@ -221,6 +221,7 @@ export class ServerList {
   private browserDevices: BrowserDevices;
   private servers: ServerConfig[] = [];
   private rdpProfiles: RdpCard[] = [];
+  private listView: 'all' | 'ssh-picker' = 'all';
   private readonly rdp?: RdpManager;
   private readonly rdpConnector?: RdpConnectorSetup;
   private readonly modalEvents = new AbortController();
@@ -295,7 +296,8 @@ export class ServerList {
     const fields = document.querySelector<HTMLFieldSetElement>('#server-rdp-fields');
     if (config.rdpEnabled === true && fields) {
       if (config.rdpConnectorEnabled === true) this.rdpConnector = new RdpConnectorSetup(
-        id => { if (!this.disposed) this.openRdp?.(id); }, () => { void this.fetchRdpProfiles(); }, config.rdpConnectorPreview === true);
+        id => { if (!this.disposed && this.allowWindows) this.openRdp?.(id); },
+        () => { void this.fetchRdpProfiles(); }, config.rdpConnectorPreview === true);
       this.rdp = new RdpManager(fields, () => this.syncModalSubmit(), !!this.rdpConnector,
         row => { if (!this.disposed) this.rdpConnector?.open(row, false); });
     }
@@ -385,7 +387,8 @@ export class ServerList {
   }
 
   /** 用户切回主页或重新展示时调用：先使用内存状态即时重排，再静默拉取后台最新数据同步 */
-  async refresh(): Promise<void> {
+  async refresh(view: 'all' | 'ssh-picker' = 'all'): Promise<void> {
+    this.listView = view;
     void this.browserDevices.refresh();
     this.renderServerGrid();
     await this.fetchServers();
@@ -569,7 +572,7 @@ export class ServerList {
       const button = document.getElementById(id);
       button?.addEventListener('click', () => {
         const submit = document.querySelector<HTMLButtonElement>('#server-submit-btn');
-        if (this.rdp && (!submit?.disabled || this.localModeActive) && !this.disposed && this.modalKind !== kind) {
+        if (this.allowWindows && (!submit?.disabled || this.localModeActive) && !this.disposed && this.modalKind !== kind) {
           this.setModalKind(kind);
         }
       }, events);
@@ -752,6 +755,12 @@ export class ServerList {
     }
   }
 
+  // Only the terminal's + picker excludes desktops. Background tabs alone must
+  // not change normal User Space. Apply the view before filtering and pagination.
+  private get allowWindows(): boolean {
+    return !!this.rdp && this.listView === 'all';
+  }
+
   private async fetchServers(onList?: () => boolean): Promise<void> {
     await Promise.all([this.fetchList('ssh', onList), this.fetchList('rdp', onList)]);
   }
@@ -759,7 +768,7 @@ export class ServerList {
   fetchRdpProfiles(): Promise<void> { return this.fetchList('rdp'); }
 
   private async fetchList(kind: 'ssh' | 'rdp', onList?: () => boolean): Promise<void> {
-    if (this.disposed || this.listAccessDenied || (kind === 'rdp' && !this.rdp)) return;
+    if (this.disposed || this.listAccessDenied || (kind === 'rdp' && !this.allowWindows)) return;
     if (this.retryOwnerCheck) return this.refreshOnResume('retry');
     const state = this.listState[kind];
     const generation = ++state.generation;
@@ -801,7 +810,9 @@ export class ServerList {
   }
 
   private renderListNotice(): void {
-    const failed = (['ssh', 'rdp'] as const).filter(kind => this.listState[kind].failed);
+    const failed = (['ssh', 'rdp'] as const).filter(kind =>
+      (kind === 'ssh' || this.allowWindows) && this.listState[kind].failed
+    );
     const status = document.getElementById('server-list-status');
     if (!status) return;
     const message = this.listAccessDenied ? t('server.listSessionChanged') : failed.map(kind =>
@@ -838,14 +849,15 @@ export class ServerList {
     // The device switch must be reachable even with no cloud servers.
     searchWrapper.classList.toggle('hidden', this.listAccessDenied);
     const query = this.searchQuery.trim().toLocaleLowerCase();
+    const profiles = this.allowWindows ? this.rdpProfiles : [];
     const allTags = [...new Set([
       ...this.servers.flatMap((server) => server.tags || []),
-      ...this.rdpProfiles.flatMap((profile) => profile.tags || []),
+      ...profiles.flatMap((profile) => profile.tags || []),
       ...(this.listAccessDenied ? [] : this.browserDevices.tags()),
     ])].sort((a, b) => a.localeCompare(b));
     if (this.selectedTag && !allTags.includes(this.selectedTag)) this.selectedTag = '';
     const devices = this.browserDevices.entries(query, this.selectedTag, this.expiryFilterOnly || this.listAccessDenied);
-    const hasAnyItem = this.servers.length > 0 || this.rdpProfiles.length > 0 || this.browserDevices.hasAny;
+    const hasAnyItem = this.servers.length > 0 || profiles.length > 0 || this.browserDevices.hasAny;
     if (!hasAnyItem && !query) {
       grid.innerHTML = '';
       document.getElementById('server-device-filter')?.classList.remove('hidden');
@@ -858,7 +870,7 @@ export class ServerList {
       searchEmptyState.classList.add('hidden');
       searchEmptyState.classList.remove('flex');
       const listed = (s: typeof this.listState.ssh) => s.loaded && !s.failed;
-      const confirmedEmpty = !this.listAccessDenied && !this.browserDevices.hasLocalHost && listed(this.listState.ssh) && (!this.rdp || listed(this.listState.rdp));
+      const confirmedEmpty = !this.listAccessDenied && !this.browserDevices.hasLocalHost && listed(this.listState.ssh) && (!this.allowWindows || listed(this.listState.rdp));
       emptyState.classList.toggle('hidden', !confirmedEmpty);
       emptyState.classList.toggle('flex', confirmedEmpty);
       return;
@@ -883,13 +895,13 @@ export class ServerList {
     }
 
     const todayIso = localTodayIso();
-    const attentionCount = [...this.servers, ...this.rdpProfiles].filter(
+    const attentionCount = [...this.servers, ...profiles].filter(
       (item) => evaluateExpiryStatus(item.expiry, todayIso, this.remindDaysBefore)?.needsAttention
     ).length;
     this.renderExpiryBanner(attentionCount);
 
     const filteredServers = filterServers(this.servers, this.searchQuery, this.selectedTag);
-    const windows = this.rdpProfiles.filter((row) =>
+    const windows = profiles.filter((row) =>
       (!this.selectedTag || (row.tags ?? []).includes(this.selectedTag)) &&
       (!query || [row.name, row.host, row.username ?? '', 'Windows Server', 'RDP', ...(row.tags ?? [])].some((value) => value.toLocaleLowerCase().includes(query)))
     );
@@ -985,17 +997,6 @@ export class ServerList {
     grid.innerHTML = Array.from({ length: this.pageSize }, () => skeletonCard).join('');
   }
 
-  /** 渲染服务器名称前的图标：已识别操作系统 → 品牌 SVG，否则回退到默认 dns 图标 */
-  private renderOSIconMarkup(os: string | null | undefined): string {
-    const svg = osIconSvg(os);
-    if (svg) {
-      const label = osDisplayName(os) ?? t('os.linux');
-      return `<span class="server-os-icon shrink-0" title="${this.escapeAttr(label)}">${svg}</span>`;
-    }
-    return `<span class="material-symbols-outlined text-primary shrink-0" style="font-size: 20px; font-variation-settings: 'FILL' 0;">dns</span>`;
-  }
-
-
   private renderHostRow(id: string | number, host: string, port: number | null): string {
     const masked = maskIPAddress(host);
     const display = Number.isInteger(port) && masked && host.includes(':') ? `[${masked}]` : masked ?? host;
@@ -1007,7 +1008,7 @@ export class ServerList {
   }
 
   private async openWindowsCard(row: RdpCard, button: HTMLButtonElement): Promise<void> {
-    if (this.disposed || button.disabled) return;
+    if (this.disposed || !this.allowWindows || button.disabled) return;
     if (!row.hasLogin) return this.editRdp(row);
     if (row.route === 'connector' && this.rdpConnector && (!row.connector || ['unbound', 'waiting', 'other_origin'].includes(row.connector.state))) {
       // The user may have closed the installer guide before Windows came online. A stale card must not
@@ -1017,7 +1018,7 @@ export class ServerList {
         signal: AbortSignal.any([this.modalEvents.signal, AbortSignal.timeout(4000)]),
       }).then(res => res.ok ? res.json() as Promise<RdpConnector> : undefined).catch(() => undefined);
       button.disabled = false;
-      if (this.disposed || !button.isConnected) return;
+      if (this.disposed || !this.allowWindows || !button.isConnected) return;
       if (connector?.state !== 'online' && connector?.state !== 'offline') {
         this.rdpConnector.open({ ...row, connector: connector ?? row.connector });
         return;
@@ -1128,7 +1129,7 @@ export class ServerList {
     const expiryMarkup = this.renderExpiryMetaRow(row.expiry, todayIso);
     return `<div class="server-card p-5 relative group${expiryMod}" id="rdp-card-${row.id}">
       <div class="flex items-center gap-2 mb-3 min-w-0">
-        ${this.renderOSIconMarkup('windows')}
+        ${serverOSIcon('windows')}
         <h3 class="server-card-title text-sm font-bold text-primary truncate min-w-0 flex-1" title="${this.escapeAttr(row.name)}">${this.escapeHtml(row.name)}</h3>
         <span class="shrink-0 text-[10px] text-muted border border-dim px-2 py-0.5">RDP</span>
       </div>
@@ -1249,7 +1250,7 @@ export class ServerList {
 
         <div class="flex items-start justify-between gap-2 mb-3">
           <div class="flex items-center gap-2 min-w-0 flex-1">
-            ${this.renderOSIconMarkup(server.os)}
+            ${serverOSIcon(server.os)}
             <h3 class="server-card-title text-sm font-bold text-primary tracking-[0.05em] truncate min-w-0" title="${this.escapeAttr(server.name)}">${this.escapeHtml(server.name)}</h3>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
@@ -1547,7 +1548,7 @@ export class ServerList {
     this.setModalKind('ssh', false);
     document.getElementById('modal-transport-tab-local')?.toggleAttribute('hidden',
       mode !== 'add' || !supportsLocalDevice());
-    document.getElementById('server-kind-switch')?.classList.toggle('hidden', !this.rdp || mode !== 'add');
+    document.getElementById('server-kind-switch')?.classList.toggle('hidden', !this.allowWindows || mode !== 'add');
     this.editingServerId = mode === 'edit' && server ? server.id : null;
     this.editingOriginalAuthMethod = mode === 'edit' && server ? server.auth_method : null;
     this.editingOriginalCredentialId =

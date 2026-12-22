@@ -5,6 +5,7 @@ afterEach(() => {
   vi.clearAllTimers();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.doUnmock('../../src/worker/ssh-session');
   vi.resetModules();
 });
 
@@ -40,6 +41,54 @@ it.each([
   handlers.get('close')!({ reason });
   handlers.get('close')!({ reason: 'second close' });
   expect(events.filter(event => event.kind === 'failed')).toEqual([{ kind: 'failed', reason: expected }]);
+});
+
+it.each([
+  ['ID=alpine\nPRIVATE=do-not-forward', 'alpine'],
+  ['ID=unrecognized', null],
+  ['rejected', null],
+])('runs only the fixed local OS probe once after readiness (%s)', async (output, expected) => {
+  const { DETECT_OS_COMMAND } = await import('../../src/worker/os-detect');
+  const events: LocalEvent[] = [];
+  let receive!: (event: { data: string }) => void;
+  let ready = false;
+  const execute = vi.fn(async () => {
+    if (output === 'rejected') throw Error('exec denied');
+    return { stdout: output, stderr: 'Ubuntu private diagnostics', exitCode: 0 };
+  });
+  vi.doMock('../../src/worker/ssh-session', () => ({
+    SSHSession: class {
+      isReady() { return ready; }
+      async startHandshake() {}
+      executeCommand = execute;
+    },
+  }));
+  vi.stubGlobal('WebSocket', class {
+    addEventListener(name: string, callback: typeof receive) {
+      if (name === 'message') receive = callback;
+    }
+    send() {}
+  });
+  vi.stubGlobal('postMessage', (event: LocalEvent) => events.push(event));
+  vi.stubGlobal('onmessage', null);
+  await import('../../src/local/engine');
+  const worker = globalThis as unknown as { onmessage(event: { data: LocalRequest }): void };
+  const send = (data: LocalRequest) => worker.onmessage({ data });
+  send({ kind: 'send', channel: 0, data: JSON.stringify({
+    host: '192.168.1.77', port: 22, username: 'tester', authMethod: 'none',
+  }) });
+  receive({ data: 'challenge' });
+  send({ kind: 'proof', proof: 'test proof' });
+  receive({ data: 'open' });
+  send({ kind: 'detect_os' });
+  expect(execute).not.toHaveBeenCalled();
+  events.length = 0;
+  ready = true;
+  send({ kind: 'detect_os' });
+  send({ kind: 'detect_os' });
+  await vi.waitFor(() => expect(events).toHaveLength(1));
+  expect(execute).toHaveBeenCalledExactlyOnceWith(DETECT_OS_COMMAND, 5000);
+  expect(events).toEqual([{ kind: 'os_detected', os: expected }]);
 });
 
 it('answers terminal probes before SSHSession exists without extending a stalled local dial', async () => {

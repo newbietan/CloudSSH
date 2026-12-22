@@ -35,6 +35,75 @@ test.beforeEach(async ({ page }) => {
   );
 });
 
+test('SSH new-tab picker excludes Windows without losing the first shell or changing normal User Space', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const windows = {
+    id: '12345678-1234-1234-1234-123456789abc', revision: 1, name: 'A Windows desk', host: 'win.example',
+    route: 'direct', tags: ['desktop-only'], hasLogin: true, hasAccessToken: false, fingerprint: null,
+    expiry: { expires_at: '2025-01-01', auto_renew: false, renew_cycle: null, anchor_day: 1 },
+  };
+  let profileReads = 0;
+  await page.route('**/api/config', route => route.fulfill({ json: {
+    authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true, turnstileEnabled: false, rdpEnabled: true,
+  } }));
+  await page.route('**/api/servers', route => route.fulfill({ json: servers.slice(0, 6) }));
+  await page.route('**/api/rdp/profiles', route => {
+    profileReads++;
+    return route.fulfill({ json: { profiles: [windows] } });
+  });
+  await page.route('**/api/servers/*/connect', route => route.fulfill({
+    json: { wsUrl: new URL('/api/ssh?token=test', page.url()).toString().replace(/^http/, 'ws') },
+  }));
+  await page.routeWebSocket('**/api/ssh*', socket => {
+    socket.onMessage(data => {
+      if (typeof data !== 'string') return;
+      const msg = JSON.parse(data);
+      if (msg.type === 'ping') socket.send(JSON.stringify({ type: 'pong', id: msg.id }));
+    });
+    socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
+  });
+  await page.goto('/?lang=en-US');
+  await page.selectOption('#server-sort', 'name');
+  const desktop = page.locator('#rdp-card-' + windows.id);
+  const desktopTag = page.locator('#server-tag-filter option[value="desktop-only"]');
+  const tabs = page.locator('#tab-bar .tab-item');
+  await expect(desktop).toBeVisible();
+  await expect(desktopTag).toHaveCount(1);
+  await expect(page.locator('#server-expiry-banner')).toBeVisible();
+  await expect(page.locator('#server-pagination')).toBeVisible();
+  await page.click('#card-1 .server-connect-button');
+  await expect(tabs.first().locator('.tab-dot-connected')).toBeAttached();
+  const original = await tabs.first().getAttribute('data-tab-id');
+  const initialReads = profileReads;
+  await page.click('#new-tab-btn');
+  await expect(desktop).toHaveCount(0);
+  await expect(desktopTag).toHaveCount(0);
+  await expect(page.locator('#server-expiry-banner')).toBeHidden();
+  await expect(page.locator('#server-pagination')).toBeHidden();
+  await expect(page.locator('#card-6')).toBeVisible();
+  await page.fill('#server-search', 'Windows');
+  await expect(page.locator('#server-search-empty')).toBeVisible();
+  await page.fill('#server-search', '');
+  await page.click('#add-server-btn');
+  await expect(page.locator('#server-kind-windows')).toBeHidden();
+  await page.click('#modal-close-btn');
+  await page.click('#back-to-terminal-btn');
+  await expect(tabs.first()).toHaveAttribute('data-tab-id', original!);
+  await page.click('#new-tab-btn');
+  await page.click('#card-2 .server-connect-button');
+  await expect(tabs.locator('.tab-dot-connected')).toHaveCount(2);
+  expect(profileReads).toBe(initialReads);
+  await tabs.last().locator('.tab-close').click();
+  await expect(tabs).toHaveCount(1);
+  await expect(tabs).toHaveAttribute('data-tab-id', original!);
+  await tabs.locator('.tab-close').click();
+  await expect(desktop).toBeVisible();
+  await expect(desktopTag).toHaveCount(1);
+  await expect(page.locator('#server-expiry-banner')).toBeVisible();
+  await page.click('#add-server-btn');
+  await expect(page.locator('#server-kind-windows')).toBeVisible();
+});
+
 test('list retries distinguish missing and stale data; authorization failure clears both card types', async ({ page }) => {
   let sshStatus = 503, windowsStatus = 503, sshGets = 0;
   const windows = { id: '12345678-1234-1234-1234-123456789abc', revision: 1, name: 'Windows desk', host: '8.8.8.8',

@@ -216,11 +216,14 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 - **浏览器设备卡片与统一凭据库**：`local-vault.ts` / `local-device-form.ts` / `device-fields.ts` / `device-card.ts` 统一承载局域网（回环源 `cloudssh-local-vault`）与匿名模式（站点源 `cloudssh-anonymous-vault`）的「记住设备」生命周期与服务器卡片展示（右上角标 `本地设备`，无云端管理 ID，不混入云端服务器表）。勾选记住设备可附带可选名称与标签，使用每条记录独立的不可导出 AES-256-GCM CryptoKey，绑定站点、目标、用户名、认证方式和 `savedAt`，仅在首次 `shell_ready` 后同事务提交；支持纯元数据版本校验编辑（不解密重写密文）与确认删除，旧版 `localStorage` 仅迁移含 `encryptedCred` 的记录且不导入普通历史，旧版 v1 仅保留重存或删除路径。用户空间本地编辑使用与云端共用的 `server-modal-*` 布局，只含名称标签、主机端口、用户、认证方式及凭据，不显示网络连接方式、凭据库、连接区域、跳板或到期设置；仅匿名连接页可改匿名区域偏好。用户空间移除独立「此浏览器」分组，改为在筛选栏（保留搜索、标签与全套时间/名称排序）提供「显示本地设备」开关（默认关闭，仅 `localStorage.cloudssh_show_local_devices` 为 `true` 时恢复开启，移动端仍禁止回环探测）：站点源匿名卡片参与排序/搜索/标签并可直连，局域网卡片仍在回环 `/devices` 隔离帧内渲染与交互，严禁跨帧传递清单或凭据。禁止存储私钥口令、解锁后的私钥或向表单回填明文。
 - **一次性分享**：必须先完成目标及全部跳板指纹验证；禁用 Agent/OS 检测/换信/交互认证/完整重连；仅允许绑定非可导出 P-256 设备公钥的接收端在 60s 宽限期内挑战签名恢复；撤销/到期须同时终止 `detachedSessions`；审计上限 5MiB/5000 条，写满或写失败即停会话，支持终态手动或按保留期自动清理并记录墓碑。
 
+- **本地设备系统图标**：仅已保存的回环设备在 `shell_ready` 后按需从同一 SSH 会话独立执行固定 OS 检测命令。仅白名单 `src/os-key.ts` 中的标识可按站点、设备 ID 与 `savedAt` 回写本地元数据；不携带原始输出、不跨父帧、不使用云端服务器 ID。更换主机或端口清除图标，未知时保留默认图标。
+
 ### 4. AI Agent 与外部 MCP
 - **Agent（DO 内运行）**：统一使用标准 Responses API + `store:false`，首条 `developer` 项放固定可信指令以支持前缀缓存（400/422 拒绝不降级旧布局），`mainCache` 仅按主模型原始整数报告加权统计；任务上限 175 步、300s 步进 watchdog（等待人工确认时暂停 watchdog 但继续计算 `IDLE_TIMEOUT`）。危险命令确认必须绑定随机 `confirmationId` 与精确命令；`AgentExecChannel` 合计捕获上限 4MiB（头 128KB + 尾 256KB），`write_file(search)` 遇截断必须拒绝覆盖。`POST /api/ai/models` 仅当 `base_url` 与已存一致时允许免密注入。短线恢复仅在 `session_resumed` 时通过 `agent_sync` 同步内存态（≤32K 字符，恢复确认一律人工决定）；浏览器草稿按 `github_id`（本地管理员 `-1`，排除 Access `-2`）+ `serverId` 隔离。服务器记忆唯一后台路径为 UserDBDO Alarm（最多重试 3 次，同事务写记忆与删任务）。详见 [docs/agent-context-memory.md](docs/agent-context-memory.md)。
-- **MCP**：每账户唯一配置与长期密钥（AES-GCM 可回读，根密钥同库非独立 KMS），`GET` 只返回元数据，`POST /credentials` 明确复制解密，`POST /rotate` 按 `expectedId` 原子轮换并立即拒绝旧 Key；工具列表取并集但派发前逐服务器复查权限；SFTP 临时文件必须在 `OPEN` 时原子指定 `0600`；删除服务器同事务清理记忆、MCP 授权与活动。详见 [docs/mcp.md](docs/mcp.md)。
+- **MCP**：本地设备标签隐藏终端 MCP 入口，切换到已保存的云端 SSH 标签恢复，不影响账户设置或内置 Agent。每账户唯一配置与长期密钥（AES-GCM 可回读，根密钥同库非独立 KMS），`GET` 只返回元数据，`POST /credentials` 明确复制解密，`POST /rotate` 按 `expectedId` 原子轮换并立即拒绝旧 Key；工具列表取并集但派发前逐服务器复查权限；SFTP 临时文件必须在 `OPEN` 时原子指定 `0600`；删除服务器同事务清理记忆、MCP 授权与活动。详见 [docs/mcp.md](docs/mcp.md)。
 
 ### 5. 内置 Windows RDP
+- SSH 终端通过「＋」打开新标签选择器时，仅展示 SSH 和本地设备，不显示 Windows 卡片、专属标签、到期统计与新增入口。关闭最后一个 SSH 标签后恢复完整列表。
 - 仅 HTTPS 已登录账户可用，严禁把 HTTP/WS 控制帧或凭据混入 RDP 字节流；`connect` 票据携带浏览器临时 P-256 公钥，UserDBDO 以 ECDH/HKDF/AES-GCM 封装登录凭据，不降级明文。
 - Windows 名称、标签和到期设置不打断已建立的桌面或待安装授权，保存后直接回列表；新建或修改连接配置后，在同一弹窗先查询实时连接器状态，未确认前不得展示下载或打开操作，不以 `revision === 1` 代替新建判定。
 - 公网直连走 `rdp-direct-dns.ts` 双栈 DoH 并只拨已校验字面量；WebRTC 连接器优先，仅在启动 FreeRDP 发字节前失败才静默回退备用中继，绝不在证书/登录阶段自动改线。
