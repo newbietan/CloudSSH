@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, it } from 'vitest';
 
-const moduleUrl = pathToFileURL(join(process.cwd(), 'scripts/local-build-id.mjs')).href;
+const moduleUrl = pathToFileURL(join(process.cwd(), 'scripts/component-build-id.js')).href;
 const { localBuildId, localBuildOrder } = await import(moduleUrl);
 
 it('identifies offline content independently of cloud CI runs, platform and filesystem order', () => {

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 // @ts-expect-error CI runs this dependency-free module directly in Node.js.
 import { findTestValidation, waitForTestPush } from '../../scripts/ci-verify-tested-release.mjs';
 // @ts-expect-error The component build helper runs directly in Node.js.
-import { localBuildOrder } from '../../scripts/local-build-id.mjs';
+import { localBuildOrder } from '../../scripts/component-build-id.js';
 
 const repository = 'newbietan/CloudSSH';
 const prefix = `/repos/${repository}`;

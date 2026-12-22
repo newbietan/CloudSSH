@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { localBuildId, localBuildOrder } from './local-build-id.mjs';
+import { localBuildId, localBuildOrder } from './component-build-id.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const frontend = join(root, 'frontend');

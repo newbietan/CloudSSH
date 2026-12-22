@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.17.1] - 2026-12-22
+
+### Added
+
+- **官方 CI 自动维护两个固定组件 Release**。`main` 分支通过同源码树全量测试核验后，`deploy.yml` 依次调用 `rdp-connector.yml` 验证 Windows 连接器并运行 `scripts/ci-release-components.mjs`，按内容标识自动滚动更新 **CloudSSH Local**（`cloudssh-local`，含六个平台 ZIP 与 `SHA256SUMS`）和 **CloudSSH RDP Connector (Windows x64)**（`rdp-connector-v3`，含通用 ZIP 与 `SHA256SUMS`）；网站版本单独变化且组件内容未变时跳过重复上传，Release 标题与标签保持固定、不附版本号或日期。
+
+### Changed
+
+- **站内本地组件安装与更新直达官方 Release**。正式站、自建站和测试站的安装与更新入口均直接下载 `cloudssh-local` Release 最新 ZIP（无需登录 GitHub），并补充「查看发布说明与校验文件」链接；官方测试站继续额外提供「本次测试包（需登录 GitHub）」预览链接。生产前端构建改为校验 `CLOUDSSH_LOCAL_PUBLISHED_BUILD` 与当前计算的组件内容标识一致，确保页面提示与已发布安装包匹配。
+- **共用组件内容标识与连接器工作流收敛**。将 `scripts/local-build-id.mjs` 重命名为 `scripts/component-build-id.js` 并新增 `rdpBuildId()`，统一检测 CloudSSH Local 与 RDP 连接器的内容变化；`rdp-connector.yml` 改为支持 `workflow_call` 由生产部署核验后调用，不再在 `main` 推送时单独触发。
+
+### Security
+
+- **组件 Release 校验与防损坏滚动替换**。发布脚本仅操作既有的两个可编辑公开 Release（缺失、多余或不可修改时拒绝自动创建或删除），严格核对来源运行、仓库、分支、提交、ZIP 摘要、内部文件列表与共同构建标识；内容变化时先预上传并校验暂存文件，待新附件与发布说明中的校验回执均确认落盘后再移除旧备份，失败或重跑时自动清理暂存并恢复原附件。
+
 ## [2.17.0] - 2026-12-22
 
 ### Added

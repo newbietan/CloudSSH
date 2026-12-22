@@ -12,7 +12,7 @@ CloudSSH 的「打开桌面」优先用 WebRTC 将浏览器接到目标 Windows 
 
 **Access 部署**：浏览器仍按站点策略登录。若站点以 Cloudflare Access 保护，Windows 安装器也需要允许访问**该站点**的独立 Service Auth 凭据，在安装器内录入。它不是 Windows 密码、Tunnel 安装令牌或目标隧道的 Service Token。不要为此配置 Bypass；如果策略要求桌面字节必须经过 Access/Tunnel，应只用中继并且不要绑定连接器。
 
-**安装包来源**：正式站下载维护者通过官方 CI 发布的固定 ZIP，安装器不使用 Authenticode；Windows 可能提示未知发布者，受管机器可能按本机策略阻止安装。核对官方来源及 SHA-256，遵守系统策略，不要关闭防护。官方 `test` 可下载与当前提交对应的测试构建，仅用于受控测试。缺少正式发行包时提示暂不可下载，不以测试构建代替。两种部署都不需要额外 Worker 密钥。
+**安装包来源**：正式站下载官方 CI 自动验证并发布的固定 ZIP，安装器不使用 Authenticode；Windows 可能提示未知发布者，受管机器可能按本机策略阻止安装。核对官方来源及 SHA-256，遵守系统策略，不要关闭防护。官方 `test` 可下载与当前提交对应的测试构建，仅用于受控测试。缺少正式发行包时提示暂不可下载，不以测试构建代替。两种部署都不需要额外 Worker 密钥。
 
 ## 运行、撤销与问题排查
 
@@ -27,7 +27,7 @@ CloudSSH 的「打开桌面」优先用 WebRTC 将浏览器接到目标 Windows 
 ## 维护者打包、发布与验证
 
 - 常规 Worker 部署由版本化的发布资源提供下载，**不构建或打包 Go**。已登录同源 `POST /api/rdp/profiles/:id/connector-setup` 从固定发布源验证有界 ZIP，将授权加入同一归档，不解压、重压或修改原 EXE；最终用户不需要进入 GitHub。专用 ZIP 私有、禁止缓存，旧手动确认授权不转换，首个已签名的设备待机握手才持久绑定。`RdpAuthorityDO` 的 v4 迁移在两个环境均已绑定；部署无需额外 Secret。首次绑定时 DO 生成随机签名根密钥，重启/升级不会重建，不能手工从一个部署复制到另一个部署。签名根与账号数据库不是外部 KMS。
-- 官方 CI **RDP Windows connector** 产出 `rdp-connector-release-<commit>`，内含 `cloudssh-rdp-connector-windows-amd64.zip` 和 `SHA256SUMS`；独立 Windows runner 验证 DPAPI、目录 ACL 与 LocalService 启停。维护者核对提交并等两个作业都通过后，下载这两份文件，发布到官方仓库的 **`rdp-connector-v3`** Release（文件名不变）。CI 不自动发布，正式包不要求 Authenticode 或时间戳。发布前后核对哈希与下载，不以 CI 产物临时直链替代。
+- 官方 CI **RDP Windows connector** 仅在 `test` 推送（相关路径变更）或手动触发时独立运行，并在官方 `main` 推送通过生产核验后由 `deploy.yml` 通过 `workflow_call` 调用；它产出 `rdp-connector-release-<commit>`（内含 `cloudssh-rdp-connector-windows-amd64.zip` 和 `SHA256SUMS`），并由独立 Windows runner 验证 DPAPI、目录 ACL 与 LocalService 启停。两个作业都通过且校验成功后，`release-components` 作业以先暂存校验、后切换替换（异常自动恢复）的方式更新 **CloudSSH RDP Connector (Windows x64)** 的 ZIP 和校验文件。沿用旧站依赖的固定标签 `rdp-connector-v3`，不按版本新增或删除 Release；构建标识取自生产 Go 源码、模块文件、打包脚本和许可声明，未变化时复用现有附件。核对源码请使用发布说明中的提交链接。设备专属包仍然只能从站内下载。正式包不要求 Authenticode 或时间戳。
 - 本地可以运行 `bash scripts/build-rdp-peer.sh`（Go ≥1.24）构建，再执行 `bash scripts/package-rdp-connector.sh dist/rdp-connector dist/rdp-release`（Bash、zip）。打包校验候选 EXE 的 SHA-256，归档只包含 EXE、许可证和内层哈希；外层哈希校验整个正式 ZIP。授权文件只由站点按设备动态注入，不进 Release。
 - 官方 `test` 部署复用打包器生成提交内的 ZIP，并显式用 `rdp-preview-entry.ts` 提供测试下载；正式入口 `rdp-entry.ts` 不嵌入该二进制。常规 Git 集成也不隐式构建连接器；不要把测试入口用于生产。
 - `pnpm run build:frontend && node scripts/test-rdp-peer.mjs` 使用回环 HTTPS、真实 workerd 的签名 DO 及 UserDBDO、Pion 和 Chromium（需 zip/unzip）；加 `--webkit` 使用 WebKit，加 `--tunnel` 验证保留 Cloudflare Tunnel 线路与凭据的备用路径（默认验证公网 TCP）。验证专用 ZIP 完整可解压、EXE 字节不变、自动绑定、进程重启 + 新浏览器登录、首次证书确认信令、2 MiB 分片流控、续租与编辑关闭、ICE 不可用时预登录回退且只启动一次客户端。`--blocked-ice` 在回环保留实际信令和 SDP 应答，将两端测试候选指向不回复的回环 UDP 套接字，验证 ICE 在 `checking` 时被直连截止收口，并记录不含敏感数据的诊断。加 `--native` 验证随包 FreeRDP TCP 首个 X.224 包；不使用真实 Windows 凭据。仍需在 Windows 真机分别测试安装、服务重启、换浏览器直连、无公网 RDP 的「连接器」模式、禁 UDP 的备用路径及解绑，记录两条线路的首帧与操作延迟。

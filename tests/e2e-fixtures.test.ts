@@ -75,5 +75,8 @@ describe('E2E 网络隔离门禁', () => {
     expect(local.plugins).toEqual([]);
     expect(local.define?.__LOCAL_BUILD__).toBe('null');
     expect(local.define?.__LOCAL_ARTIFACTS__).toBe('""');
+    vi.stubEnv('CLOUDSSH_LOCAL_PUBLISHED_BUILD', 'a'.repeat(24));
+    const production = viteConfig({ command: 'build', mode: 'production' });
+    expect(production.define?.__LOCAL_ARTIFACTS__).toBe('""');
   });
 });

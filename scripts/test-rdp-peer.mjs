@@ -1,7 +1,7 @@
 // Explicit opt-in interoperability. No deployment, real account data, public RDP or external ICE.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -20,6 +20,7 @@ const preview = process.argv.includes('--preview');
 const blockedICE = process.argv.includes('--blocked-ice');
 const engine = process.argv.includes('--webkit') ? webkit : chromium;
 const fingerprint = 'b'.repeat(64);
+const fixtureSecret = 'test';
 const route = process.argv.includes('--tunnel') ? 'tunnel' : 'direct';
 const fixture = {
   name: 'Loopback smoke', route, host: 'rdp.example.com',
@@ -87,7 +88,7 @@ try {
   mf = new Miniflare(convertV4MiniflareOptions({
     cf: false, modules: true, script: outputFiles[0].text, compatibilityDate: '2026-07-01', host: '127.0.0.1', port: 0, https: true,
     httpsCert: readFileSync(cert, 'utf8'), httpsKey: readFileSync(key, 'utf8'), log: new Log(LogLevel.ERROR),
-    bindings: { GITHUB_CLIENT_ID: 'test', GITHUB_CLIENT_SECRET: 'test' },
+    bindings: { GITHUB_CLIENT_ID: 'test', GITHUB_CLIENT_SECRET: fixtureSecret },
     durableObjects: { USER_DB: { className: 'UserDBDO', useSQLite: true }, RDP_AUTHORITY: { className: 'RdpAuthorityDO', useSQLite: true } },
     outboundService: request => request.url === upstream
       ? new Response(genericZip, { headers: { 'Content-Type': 'application/zip', 'Content-Length': String(genericZip.length) } })
@@ -102,7 +103,10 @@ try {
   browser = await engine.launch();
   async function client(fault = '') {
     const forceFallback = !!fault;
-    const { token } = await internal('session/create', { user_id: user.id });
+    // Match the signed OAuth session format for this isolated Miniflare user.
+    const nonce = `42:${randomBytes(32).toString('hex')}`;
+    const mac = createHmac('sha256', fixtureSecret).update(`cloudssh:github-session:v1\n${nonce}`).digest('hex');
+    const { token } = await internal('session/create', { user_id: user.id, token: nonce + mac });
     // The workspace's ?lang must also win in the desktop frame, regardless of the browser language.
     const ctx = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'zh-CN' });
     await ctx.addCookies([{ name: 'session', value: token, url: site, secure: true }]);

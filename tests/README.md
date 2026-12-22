@@ -65,7 +65,7 @@ pnpm run verify
 - `webkit-mobile`（iPhone 13）：运行 9 个移动端、触控、输入法与 PWA 专测 spec（`ios-ime`、`mobile-selection`、`mobile-sftp`、`mobile-terminal`、`mobile-terminal-actions`、`mobile-user-space`、`pwa`、`terminal-focus-report`、`terminal-touch-scroll`）。
 
 CI 策略与报告：
-- `deploy.yml` 对 `test` push、目标为 `test` 的 PR 及 `test` 手动执行默认运行全量验证，仅 `test` push 部署 `cloudssh-test`；`main` 核对当前 Git tree 与最近 30 条全量成功的 `test` push 一致后直接构建并部署生产，不重跑浏览器测试，部署成功后由 `sync-released-test` 以 `--force-with-lease` 对齐 `test`。PR 与手动运行绝不注入 Cloudflare Secrets。
+- `deploy.yml` 对 `test` push、目标为 `test` 的 PR 及 `test` 手动执行默认运行全量验证（含 `CloudSSH Local` Go 检查及 `node tests/local-ssh.mjs [--webkit]` 回环联调；`test` push 另上传六平台 ZIP 与构建测试版连接器预览），仅 `test` push 部署 `cloudssh-test`。`main` push 核对当前 Git tree 与最近 30 条全量成功的 `test` push 一致后不重跑浏览器测试，依次调用 `rdp-connector.yml`（`verify-connector`）、运行 `scripts/ci-release-components.mjs`（`release-components` 按内容滚动更新固定 Release `cloudssh-local` 与 `rdp-connector-v3`），再在 `deploy-production` 校验 `CLOUDSSH_LOCAL_PUBLISHED_BUILD` 一致后部署生产，最后由 `sync-released-test` 以 `--force-with-lease` 对齐 `test`。PR 与手动运行绝不注入 Cloudflare Secrets。
 - **仅 `test` 分支 push** 可通过助手临时缩小当次浏览器验证范围（不读仓库变量、不具备生产放行资格）：
 
 | 推送命令 | 浏览器验证 |
@@ -105,6 +105,14 @@ cd tools/rdp-peer
 CLOUDSSH_RDP_LATENCY_TEST=1 GOWORK=off go test -mod=readonly -run '^TestLimitedDesktopInteraction$' -count=3 -v
 ```
 
+### CloudSSH Local 本机回环联调
+
+```bash
+pnpm run build:frontend && node scripts/build-local.mjs --web && node tests/local-ssh.mjs --webkit
+```
+
+需 macOS/Linux、`sshd` 和 `ssh-keygen`，且回环端口 `37629` 空闲。联调脚本（配合 `tests/local-embed.mjs`、`tests/local-saved.mjs`）仅启动临时测试进程和回环 OpenSSH，验证免配对嵌入、三种认证方式保存提示、首次无弹窗 TOFU 登记与变更拦截、编辑弹窗宽窄布局、Shell 保持与 SFTP 读写；不注册登录项，也不修改系统 SSH 配置。详见 [docs/local-ssh.md](../docs/local-ssh.md)。
+
 ### 真实 SSH 互操作
 
 `pnpm run test:interop` 在 macOS/Linux 启动仅监听 `127.0.0.1` 随机端口的本机 OpenSSH（临时配置/临时授权文件，不修改系统配置）与独立 Go SSH 网关，覆盖裸钥/主机证书、PTY/Shell、exec、SFTP、none/password/OTP 与公钥后 password 二次认证。详见 [tests/interop/README.md](./interop/README.md) 与 [docs/ssh-compatibility.md](../docs/ssh-compatibility.md)。
@@ -114,8 +122,9 @@ CLOUDSSH_RDP_LATENCY_TEST=1 GOWORK=off go test -mod=readonly -run '^TestLimitedD
 - **SSH / SFTP 协议栈（`tests/ssh/`）**：算法协商、密码/`none`/私钥/OpenSSH 用户证书认证、Ed25519/ECDSA/RSA-SHA2 裸主机密钥与主机证书验签、AES-GCM/CTR、HMAC、Packet、KEX 与 SFTP v3 编解码。
 - **Worker 与安全边界（`tests/worker/`）**：Turnstile HMAC、Origin/CSRF、端口策略、DoH DNS 防重绑定 SSRF、单管理员密码预拉伸与 GitHub 绑定、CF Access 原生准入与身份隔离、SSH 凭据库、主机密钥 `key_type` 优先与条件补写、跳板链与 `DirectTcpipStream`、Cloudflare Tunnel 16KiB 载体分帧、一次性分享与设备绑定恢复/审计清理、终端 4MiB ACK 背压、SFTP 续传/ZIP 流式打包/有界递归删除、PWA 与版本检查。
 - **Agent 与外部 MCP（`tests/worker/` + `tests/agent-*.test.ts` + `tests/mcp-*.test.ts`）**：Responses API 流式续接、前缀缓存与 `mainCache` 统计、服务商预设、上下文压缩与摘要降级、危险命令 `confirmationId` 守卫、4MiB exec 捕获、短线 `agent_sync` 恢复、浏览器草稿按账号隔离、UserDBDO Alarm 记忆提炼；官方 MCP SDK Client 端到端协议、Access 机器准入、单密钥加密回读与轮换、逐服务器权限与删机级联清理、无头 SFTP `0600` 原子创建与 `exec` 失败诊断。
-- **内置 Windows RDP（`tests/worker/rdp-*.test.ts` + `tests/build/rdp-assets.test.ts` + `tests/e2e/rdp-*.spec.ts`）**：随包 FreeRDP 资产摘要/大小与 GPL/Apache 署名、加密登录封装、设备 CRUD/票据/租约、双栈 DoH 校验、中继 RTT 与绑定回程采样、证书信任与原地换信、原生 WASM 握手/TLS 1.3 扩展与输入、虚拟通道（剪贴板/共享盘/快捷键/音频）。
-- **前端、构建与策略（`tests/*.test.ts` + `tests/build/` + `tests/e2e/`）**：三语 i18n 词条与 `{var}` 占位符对齐、Theme V4 与编辑器预设同步、本地字体字节与构建阻断、可复现单 HTML 构建与无原生弹窗、工作流 owner 守卫、服务器弹窗/分页/凭据库/片段/多标签/SFTP 选择与在线编辑/移动端选区与 IME/首屏防闪烁及 axe 无障碍检查。
+- **内置 Windows RDP（`tests/worker/rdp-*.test.ts` + `tests/build/rdp-*.test.ts` + `tests/e2e/rdp-*.spec.ts`）**：随包 FreeRDP 资产摘要/大小与 GPL/Apache 署名、连接器归档与安装校验、加密登录封装、设备 CRUD/票据/租约、双栈 DoH 校验、中继 RTT 与绑定回程采样、证书信任与原地换信、原生 WASM 握手/TLS 1.3 扩展与输入、虚拟通道（剪贴板/共享盘/快捷键/音频）。
+- **本地设备与组件发布（`tests/local-*.test.ts` + `tests/worker/local-*.test.ts` + `tests/build/local-build-id.test.ts` + `tests/build/ci-release-components.test.ts` + `tests/e2e/local-ssh.spec.ts`）**：回环平台能力检测与桥接、浏览器 IndexedDB 独立密钥设备库与旧版迁移、离线 SSH 引擎与本地 Agent 执行通道、组件内容标识计算与官方排序、固定双 Release 校验/暂存切换/故障恢复，以及站内下载与预览链接策略。
+- **前端、构建与策略（`tests/*.test.ts` + `tests/build/` + `tests/e2e/`）**：三语 i18n 词条与 `{var}` 占位符对齐、Theme V4 与编辑器预设同步、本地字体字节与构建阻断、可复现单 HTML 构建与无原生弹窗、工作流 owner 守卫、服务器到期/自动续期（`server-expiry-schema.test.ts` / `expiry-store.test.ts` / `server-expiry.spec.ts`）、多标签 AI 助手审批（`agent-tabs.spec.ts`）、服务器弹窗/分页/凭据库/片段/多标签/SFTP 选择与在线编辑/移动端选区与 IME/首屏防闪烁及 axe 无障碍检查。
 
 ## 当前限制
 

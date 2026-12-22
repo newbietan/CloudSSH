@@ -80,10 +80,35 @@ describe('CI 验证和部署边界', () => {
     // Checkout must use the current workflow event SHA (PR merge result), not PR head.
     expect(verify).not.toContain('\n          ref:');
     const production = readDeployJob('deploy-production');
-    expect(production).toContain('needs: verify-production');
+    expect(production).toContain('needs: [verify-production, release-components]');
+    expect(production).toContain('CLOUDSSH_LOCAL_PUBLISHED_BUILD: ${{ needs.release-components.outputs.local_id }}');
     expect(production).toMatch(/^    if: github\.repository_owner == 'newbietan' && github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'$/m);
     expect(production).toContain('pnpm install --frozen-lockfile');
     expect(production).not.toMatch(/playwright|pnpm test|typecheck|test:e2e|always\(\)/i);
+  });
+
+  it('promotes exact Local artifacts and tested Windows installers only on a verified main push', () => {
+    const connector = readDeployJob('verify-connector');
+    const release = readDeployJob('release-components');
+    for (const job of [connector, release]) {
+      expect(job).toContain("github.repository == 'newbietan/CloudSSH'");
+      expect(job).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main'");
+      expect(job).not.toMatch(/always\(\)|secrets\.|pnpm|wrangler|continue-on-error/);
+    }
+    expect(connector).toContain('needs: verify-production');
+    expect(connector).toContain('uses: ./.github/workflows/rdp-connector.yml');
+    const workflow = readWorkflow('rdp-connector.yml');
+    expect(workflow).toContain('  workflow_call:');
+    expect(workflow).toContain('  windows-service:');
+    expect(workflow).toContain('CLOUDSSH_WINDOWS_SCM_TEST: \'1\'');
+    expect(workflow).not.toContain('contents: write');
+    expect(readDeployJob('verify-production')).toContain('tested_run_id: ${{ steps.proof.outputs.tested_run_id }}');
+    expect(release).toContain('needs: [verify-production, verify-connector]');
+    expect(release).toContain('actions: read\n      contents: write');
+    expect(release).toContain('ref: ${{ github.sha }}\n          persist-credentials: false');
+    expect(release).toContain('TESTED_RUN_ID: ${{ needs.verify-production.outputs.tested_run_id }}');
+    expect(release).toContain('TESTED_SHA: ${{ needs.verify-production.outputs.tested_sha }}');
+    expect(release).toContain('run: node scripts/ci-release-components.mjs');
   });
 
   it('aligns test only after a proven main push deploy with an isolated repository token', () => {
@@ -98,7 +123,7 @@ describe('CI 验证和部署边界', () => {
     expect(sync).toContain("github.repository == 'newbietan/CloudSSH' &&");
     expect(sync).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main'");
     expect(sync).toContain('contents: write\n      pull-requests: read');
-    expect(deploy.match(/contents: write/g)).toHaveLength(1);
+    expect(deploy.match(/contents: write/g)).toHaveLength(2);
     expect(sync).toContain('ref: ${{ github.sha }}\n          persist-credentials: false');
     expect(sync).toContain('GH_TOKEN: ${{ github.token }}');
     expect(sync).toContain('TESTED_SHA: ${{ needs.verify-production.outputs.tested_sha }}');
