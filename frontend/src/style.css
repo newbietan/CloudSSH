@@ -1285,11 +1285,15 @@ select optgroup {
   }
 }
 
-/* Keep theme materials intact; only this dialog's geometry and scrolling change. */
-#server-modal .server-modal-panel {
+/* The cloud overlay and the browser-local native dialog share the same editor geometry. */
+:is(#server-modal, #device-edit-dialog) {
+  --app-modal-width: 38rem;
+}
+
+:is(#server-modal, #device-edit-dialog) .server-modal-panel {
   display: flex;
   flex-direction: column;
-  max-width: 38rem;
+  max-width: var(--app-modal-width);
   min-width: 0;
   overflow: hidden;
 }
@@ -1409,7 +1413,7 @@ select optgroup {
   border-top: 1px solid var(--border);
 }
 
-#server-modal #server-submit-btn {
+:is(#server-modal, #device-edit-dialog) .server-modal-actions > button {
   width: auto;
   min-width: 12rem;
   max-width: 100%;
@@ -1417,8 +1421,8 @@ select optgroup {
 }
 
 @media (min-width: 900px) {
-  #server-modal .server-modal-panel {
-    max-width: 64rem;
+  :is(#server-modal, #device-edit-dialog) {
+    --app-modal-width: 64rem;
   }
 
   .server-identity-fields,
@@ -1440,19 +1444,19 @@ select optgroup {
 }
 
 @media (max-width: 520px) {
-  #server-modal #server-submit-btn {
+  :is(#server-modal, #device-edit-dialog) .server-modal-actions > button {
     width: 100%;
     min-width: 0;
   }
 }
 
 @media (max-width: 520px), (pointer: coarse) {
-  #server-modal .terminal-input {
+  :is(#server-modal, #device-edit-dialog) .terminal-input {
     font-size: 16px;
   }
 
-  #server-modal .auth-tab,
-  #server-modal #server-submit-btn {
+  :is(#server-modal, #device-edit-dialog) .auth-tab,
+  :is(#server-modal, #device-edit-dialog) .server-modal-actions > button {
     min-height: 44px;
   }
 }

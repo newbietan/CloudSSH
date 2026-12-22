@@ -42,6 +42,7 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
   await page.fill('#username', 'guest');
   await page.fill('#password', 'browser-test-password');
   await page.fill('#port', '2201');
+  await page.selectOption('#anon-region', 'apac');
   // Name and tags stay visible without "· 可选", survive auth switches,
   // and checking Remember device switches the submit label to "保存设备并连接".
   await expect(page.locator('#device-remember-name')).toBeVisible();
@@ -133,6 +134,13 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
 
   // Edit from user space, then connect across accounts with the unchanged encrypted credential.
   await list.locator('.local-saved-edit').click();
+  await expect(editDialog.locator('.server-modal-header .app-modal__title')).toHaveText('编辑本地设备');
+  await expect(editDialog.locator('.server-identity-fields input')).toHaveCount(2);
+  await expect(editDialog.locator('.server-settings-columns > .server-settings-section')).toHaveCount(2);
+  await expect(editDialog.locator('.server-choice-tabs .auth-tab')).toHaveCount(3);
+  await expect(editDialog.locator('select, #device-edit-region')).toHaveCount(0);
+  await expect(editDialog).not.toContainText(/网络连接|凭据库|凭证库|连接区域|跳板服务器|到期提醒/);
+  await expect(editDialog.getByRole('button', { name: '保存设备', exact: true })).toBeDisabled();
   await page.fill('#device-edit-name', 'Renamed Jump');
   await page.click('#device-edit-dialog button[type="submit"]');
   await expect(list.locator('.server-card-title')).toHaveText('Renamed Jump');
@@ -150,7 +158,9 @@ test('remembered anonymous credentials support name/tags, editing, sorting and s
   await toggle.check();
   await list.locator('.local-saved-connect').click();
   await expect.poll(() => logins.length).toBe(2);
-  expect(logins[1]).toMatchObject({ host: 'saved.example', port: 2201, username: 'guest', password: 'browser-test-password' });
+  expect(logins[1]).toMatchObject({
+    host: 'saved.example', port: 2201, username: 'guest', password: 'browser-test-password', region: 'apac',
+  });
   await expect(page.locator('#tab-bar .tab-label')).toHaveText('Renamed Jump');
 
   // Restoring the preference reloads the cards, never the SSH connection.

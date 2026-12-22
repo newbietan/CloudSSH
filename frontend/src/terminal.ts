@@ -928,6 +928,7 @@ export class SSHTerminal {
       // Reconnecting this tab must keep the verified fingerprint even if storage is unavailable.
       this.lastConfig = { ...config, expectedFingerprint: hostKey.fingerprint, expectedHostKeyType: hostKey.keyType };
     }
+    if (LOCAL_APP && hostKey.firstSeen) return; // Already pinned by the local pre-auth check.
     try {
       await saveKnownHost(hostKey, previous, Boolean(this.lastHostInfo?.serverId));
     } catch {

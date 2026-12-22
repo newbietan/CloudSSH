@@ -90,11 +90,17 @@ try {
       await page.fill('#username', username);
       await page.click('#auth-tab-key');
       await page.fill('#private-key', readFileSync(join(temp, 'client'), 'utf8'));
+      // An existing, different key must still stop both connection paths before login.
+      const previousKey = execFileSync('ssh-keygen', ['-lf', join(temp, 'client.pub')], { encoding: 'utf8' }).split(' ')[1];
+      await page.evaluate(old => {
+        localStorage.setItem('cloudssh_known_hosts', JSON.stringify({ '192.168.1.77:22': old }));
+      }, previousKey);
       if (embedded) await root.fill('#server-name', 'Draft before verification');
       await page.click('#connect-btn');
       await page.waitForSelector('dialog[open] .app-dialog__button--confirm');
       const fingerprint = execFileSync('ssh-keygen', ['-lf', join(temp, 'host.pub')], { encoding: 'utf8' }).split(' ')[1];
-      assert.ok((await page.locator('dialog[open]').innerText()).includes(fingerprint));
+      const change = await page.locator('dialog[open]').innerText();
+      assert.ok(change.includes(previousKey) && change.includes(fingerprint));
       if (embedded) {
         // Before handoff the dialog belongs to the frame. The surrounding form must
         // yield its scrollport so both trust actions are reachable without forcing clicks.
@@ -112,6 +118,11 @@ try {
         await page.waitForSelector('.tab-dot-disconnected', { state: 'attached' });
       }
       assert.equal(approvals, 1);
+      const pin = () => page.evaluate(() =>
+        JSON.parse(localStorage.getItem('cloudssh_known_hosts'))['192.168.1.77:22']);
+      assert.equal(await pin(), previousKey);
+      // Start the first-contact case with no pin in the isolated loopback origin.
+      await page.evaluate(() => localStorage.removeItem('cloudssh_known_hosts'));
       if (embedded) page = await openEmbedded(root, 1);
       else await page.reload();
       await page.fill('#host', '192.168.1.77');
@@ -132,11 +143,11 @@ try {
         await page.press('#app-dialog-input', 'Enter');
       };
       if (embedded) await enter(phrase); // Only the original encrypted SSH file asks for a passphrase.
-      await page.waitForSelector('dialog[open] .app-dialog__button--confirm');
-      assert.ok((await page.locator('dialog[open]').innerText()).includes(fingerprint));
-      await page.click('dialog[open] .app-dialog__button--confirm');
       const term = embedded ? root : page;
       await term.waitForSelector('.tab-dot-connected', { state: 'attached' });
+      assert.equal(await page.locator('dialog[open]').count(), 0);
+      assert.equal(await pin(), fingerprint);
+      if (embedded) assert.equal(await root.evaluate(() => localStorage.getItem('cloudssh_known_hosts')), null);
       if (embedded) {
         // Cross the 10s foreground probe deadline and the first 2s retry.
         // A fresh authenticated shell can look identical; count actual dials.
@@ -188,9 +199,7 @@ try {
           if (engine === chromium) {
             // Simulate a different machine previously occupying this LAN address.
             // Using a remembered credential must not bypass a changed host pin.
-            const previous = execFileSync('ssh-keygen', ['-lf', join(temp, 'client.pub')], { encoding: 'utf8' }).split(' ')[1];
-            const pin = () => page.evaluate(() =>
-              JSON.parse(localStorage.getItem('cloudssh_known_hosts'))['192.168.1.77:22']);
+            const previous = previousKey;
             assert.equal(await pin(), fingerprint);
             await page.evaluate(old => {
               localStorage.setItem('cloudssh_known_hosts', JSON.stringify({ '192.168.1.77:22': old }));
@@ -230,7 +239,7 @@ try {
       assert.equal([...endpoints].some(path => /\/(pair|check)$/.test(path)), false);
       for (const endpoint of endpoints) assert.ok(endpoint.startsWith(url + '/') && !endpoint.includes('/api/') || endpoint === 'ws://127.0.0.1:37629/ssh', 'Unexpected network endpoint');
       assert.equal(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections')), null);
-      console.log(`${engine.name()}${embedded ? ' embedded (two sites)' : ''}: no manual setup, reload, private-only routing, rejected then accepted host, shell, SFTP read/write OK`);
+      console.log(`${engine.name()}${embedded ? ' embedded (two sites)' : ''}: no manual setup, reload, private-only routing, changed host blocked, automatic first pin, shell, SFTP read/write OK`);
     } catch (error) {
       console.error({ errors, endpoints: [...endpoints].map(endpoint => new URL(endpoint).pathname),
         ui: await page.locator('.app-toast__message, [data-sftp-status-text], #status-text, #app-loading-error:visible').allTextContents().catch(() => ['frame detached']) });

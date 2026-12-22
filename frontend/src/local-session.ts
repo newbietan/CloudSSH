@@ -10,13 +10,14 @@ import { signLocalDestination } from './device-identity';
 import { setLocale, t, type TranslationKey } from './i18n';
 import { localizedSSHMessage } from './terminal-status';
 import {
+  confirmLocalFirstKey,
   normalizeChangedHostKeyMessage,
   normalizeVerifiedHostKeyMessage,
   saveKnownHost,
 } from './known-hosts';
 import { deviceDetails, type DeviceDetails } from './local-vault';
 import type { SSHConnectionConfig } from './terminal';
-import { chooseConfirmAction, confirmAction, notify } from './ui-feedback';
+import { chooseConfirmAction, notify } from './ui-feedback';
 import { applyBuiltInTheme, isBuiltInTheme } from './theme';
 
 import { LOCAL_APP } from './local-platform';
@@ -241,7 +242,6 @@ export function startBridgedLocalSession(
       let sentConfig = false;
       let handedOff = false;
       let portReady = false;
-      let cancelledByUser = false;
       let retrying = false;
       let closed = false;
       let localPort: MessagePort | null = null;
@@ -363,24 +363,21 @@ export function startBridgedLocalSession(
           return;
         }
         if (data.kind === 'verify') {
-          void confirmAction({
-            title: t('local.verify'),
-            variant: 'warning',
-            message: t('local.fingerprint', {
-              host: attemptConfig.host, port: attemptConfig.port,
-              key: data.keyType, fingerprint: data.fingerprint,
-            }),
-            confirmText: t('local.trust'),
-          }).then(approved => {
+          void confirmLocalFirstKey(
+            attemptConfig.host, attemptConfig.port, data.fingerprint, data.keyType
+          ).then(() => {
+            if (!closed) worker.postMessage({ kind: 'trust', approved: true });
+          }).catch(() => {
             if (closed) return;
-            if (!approved) cancelledByUser = true;
-            worker.postMessage({ kind: 'trust', approved });
+            notify(t('local.pinFailed'), { variant: 'danger' });
+            teardown(false);
+            finish(false);
           });
           return;
         }
         if (data.kind === 'failed') {
           if (!handedOff) {
-            if (!cancelledByUser) notify(t(localFailureKey(data.reason)), { variant: 'danger' });
+            notify(t(localFailureKey(data.reason)), { variant: 'danger' });
             teardown(false);
             finish(false);
           } else {
@@ -412,18 +409,17 @@ export function startBridgedLocalSession(
             let msg: Record<string, unknown> | null = null;
             try { msg = JSON.parse(data.data) as Record<string, unknown>; } catch { /* terminal text */ }
             if (msg && typeof msg === 'object') {
-              if (msg.type === 'host_key_verified' || msg.type === 'host_key_type_learned') {
+              // First-contact pins were already committed before acknowledging 'verify'.
+              if (msg.type === 'host_key_verified') return;
+              if (msg.type === 'host_key_type_learned') {
                 const hostKey = normalizeVerifiedHostKeyMessage(msg);
-                if (hostKey && hostKey.firstSeen === (msg.type === 'host_key_verified') &&
+                if (hostKey && !hostKey.firstSeen && expectedFp === hostKey.fingerprint &&
                     hostKey.host === attemptConfig.host && hostKey.port === attemptConfig.port) {
-                  const previous = hostKey.firstSeen ? null : hostKey.fingerprint;
-                  if (expectedFp === previous) {
-                    void saveKnownHost(hostKey, previous, false).catch(() => {
-                      notify(t('terminal.hostKeySaveFailed'), {
-                        title: t('terminal.hostKeySaveTitle'), variant: 'danger',
-                      });
+                  void saveKnownHost(hostKey, expectedFp, false).catch(() => {
+                    notify(t('terminal.hostKeySaveFailed'), {
+                      title: t('terminal.hostKeySaveTitle'), variant: 'danger',
                     });
-                  }
+                  });
                 }
                 return;
               }
@@ -491,14 +487,12 @@ export function startBridgedLocalSession(
               } else if (msg.type === 'auth_challenge' && !handedOff) {
                 handoff();
               } else if (msg.type === 'error' && !handedOff) {
-                if (!cancelledByUser) {
-                  const event = typeof msg.event === 'string' ? msg.event : undefined;
-                  const detail = msg.params && typeof msg.params === 'object' && 'message' in msg.params
-                    ? msg.params.message : undefined;
-                  const fallback = t('local.sshHandshakeFailed');
-                  const message = typeof detail === 'string' ? detail : fallback;
-                  notify(localizedSSHMessage(fallback, event, { message }), { variant: 'danger' });
-                }
+                const event = typeof msg.event === 'string' ? msg.event : undefined;
+                const detail = msg.params && typeof msg.params === 'object' && 'message' in msg.params
+                  ? msg.params.message : undefined;
+                const fallback = t('local.sshHandshakeFailed');
+                const message = typeof detail === 'string' ? detail : fallback;
+                notify(localizedSSHMessage(fallback, event, { message }), { variant: 'danger' });
                 teardown(false);
                 finish(false);
                 return;
@@ -581,10 +575,13 @@ export function localSocket(host: string, port: number): SessionSocket {
       return;
     }
     if (data.kind === 'verify') {
-      void confirmAction({ title: t('local.verify'), variant: 'warning',
-        message: t('local.fingerprint', { host, port, key: data.keyType, fingerprint: data.fingerprint }),
-        confirmText: t('local.trust'),
-      }).then(approved => { if (channels.has(0)) sendToEngine({ kind: 'trust', approved }); });
+      void confirmLocalFirstKey(host, port, data.fingerprint, data.keyType).then(() => {
+        if (channels.has(0)) sendToEngine({ kind: 'trust', approved: true });
+      }).catch(() => {
+        if (!channels.has(0)) return;
+        notify(t('local.pinFailed'), { variant: 'danger' });
+        terminal.close();
+      });
       return;
     }
     if (data.kind === 'agent_exec_result') return;

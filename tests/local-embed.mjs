@@ -55,6 +55,43 @@ export async function checkInventory(page, phrase) {
   // Full edit dialog in /devices promotes to viewport dialog overlay and preserves key decryption.
   await preview.locator('.device-card .local-saved-edit').click();
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
+  const editor = preview.locator('#device-edit-dialog[open]');
+  const submit = editor.locator('.server-modal-actions > button[type="submit"]');
+  assert.equal(await editor.locator('.server-modal-header .app-modal__close').isVisible(), true);
+  assert.equal(await editor.locator('.server-identity-fields input').count(), 2);
+  assert.equal(await editor.locator('.server-settings-columns > .server-settings-section').count(), 2);
+  assert.equal(await editor.locator('.server-choice-tabs .auth-tab').count(), 3);
+  assert.equal(await editor.locator('select, #device-edit-region').count(), 0);
+  assert.equal(await editor.locator('#device-edit-key').inputValue(), '');
+  assert.equal(await submit.isDisabled(), true);
+  // The same full-viewport iframe must adapt from the wide two-column editor
+  // to a narrow window with only the field area scrolling.
+  const originalSize = page.viewportSize();
+  const frame = await (await panel.elementHandle()).contentFrame();
+  for (const width of [1280, 320]) {
+    await page.setViewportSize({ width, height: width === 320 ? 500 : 720 });
+    await frame.waitForFunction(size => innerWidth === size.width && innerHeight === size.height,
+      page.viewportSize());
+    const layout = await editor.evaluate(dialog => {
+      const fields = dialog.querySelector('.server-modal-fields');
+      const [left, right] = fields.querySelectorAll('.server-settings-section');
+      const save = dialog.querySelector('button[type="submit"]');
+      return {
+        width: dialog.offsetWidth,
+        horizontalOverflow: fields.scrollWidth > fields.clientWidth,
+        verticalScroll: fields.scrollHeight > fields.clientHeight,
+        twoColumns: left.offsetTop === right.offsetTop,
+        headerAndSaveVisible: dialog.getBoundingClientRect().top >= 0 &&
+          save.getBoundingClientRect().bottom <= innerHeight,
+      };
+    });
+    assert.equal(layout.horizontalOverflow, false);
+    assert.equal(layout.headerAndSaveVisible, true);
+    assert.equal(layout.twoColumns, width === 1280);
+    if (width === 1280) assert.equal(layout.width, 1024);
+    else assert.equal(layout.verticalScroll, true);
+  }
+  await page.setViewportSize(originalSize);
   assert.equal(await preview.locator('#device-edit-host').inputValue(), '192.168.1.77');
   assert.equal(await preview.locator('#device-edit-port').inputValue(), '22');
   assert.equal(await preview.locator('#device-edit-auth-publickey').getAttribute('aria-pressed'), 'true');

@@ -258,7 +258,7 @@ export class BrowserDeviceForm {
         edit: legacy ? undefined : () => editDevice(row, () => {
           if (this.selected?.id === row.id) this.clear();
           void this.refresh();
-        }),
+        }, LOCAL_APP ? 'devices' : 'anonymous'),
         remove: async () => {
           if (!await removeDevice(row)) return;
           if (this.selected?.id === row.id) this.clear();

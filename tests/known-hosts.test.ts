@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  confirmLocalFirstKey,
   loadKnownHost,
   normalizeChangedHostKeyMessage,
   normalizeVerifiedHostKeyMessage,
@@ -31,6 +32,39 @@ describe('known_hosts 浏览器边界', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  describe('本地设备认证前自动确认首个指纹', () => {
+    const lan = '192.168.1.77';
+    const pin = (fp = NEW_FINGERPRINT) => confirmLocalFirstKey(lan, 22, fp, key.keyType);
+
+    beforeEach(() => {
+      vi.stubGlobal('navigator', { locks: { request: (_: string, run: () => Promise<void>) => run() } });
+      vi.stubGlobal('fetch', vi.fn());
+    });
+
+    it('按地址和端口记录并回读，不向云端同步，不覆盖其他连接先写入的指纹', async () => {
+      await pin();
+      expect(await loadKnownHost(lan, 22, true)).toEqual({
+        fingerprint: NEW_FINGERPRINT, keyType: key.keyType,
+      });
+      expect(await loadKnownHost(lan, 2222, true)).toBeNull();
+      await pin();
+      await expect(pin(OLD_FINGERPRINT)).rejects.toThrow('Known host record changed');
+      expect((await loadKnownHost(lan, 22, true))?.fingerprint).toBe(NEW_FINGERPRINT);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('拒绝无效目标、损坏的指纹和未落盘的写入', async () => {
+      await expect(confirmLocalFirstKey(host, 22, NEW_FINGERPRINT, key.keyType)).rejects.toThrow();
+      await expect(pin('invalid')).rejects.toThrow();
+      localStorage.setItem('cloudssh_known_hosts', JSON.stringify({ [lan + ':22']: 'broken' }));
+      await expect(loadKnownHost(lan, 22, true)).rejects.toThrow('Invalid local host key');
+      await expect(pin()).rejects.toThrow('Invalid local host key');
+      vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} });
+      await expect(pin()).rejects.toThrow('Local host key not confirmed');
+      expect(fetch).not.toHaveBeenCalled();
+    });
   });
 
   it('接受签名验证后的首次指纹和完整跳板路由身份', () => {

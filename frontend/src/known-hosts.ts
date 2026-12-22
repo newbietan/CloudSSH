@@ -1,4 +1,5 @@
 import { isHostKeyFingerprint, MAX_KNOWN_HOST_IDENTITY_LENGTH } from '../../src/known-hosts-schema';
+import { localAddress } from '../../src/local-protocol';
 import { normalizeHostKeyType } from '../../src/ssh/algorithms';
 
 const STORAGE_KEY = 'cloudssh_known_hosts';
@@ -119,10 +120,38 @@ export async function saveKnownHost(
   }
 }
 
+/** Only the loopback engine asks for this, after verifying the KEX signature
+ * and before it can authenticate. Never replace a known key, even across two tabs. */
+export async function confirmLocalFirstKey(
+  host: string, port: number, fingerprint: string, keyType: string
+): Promise<void> {
+  const key = normalizeHostKeyBase({ host, port, fingerprint, keyType });
+  if (!key || localAddress(host) !== host) throw new Error('Invalid local host key');
+  // All endpoints share one localStorage document, so serialize the entire update.
+  await navigator.locks.request(STORAGE_KEY, async () => {
+    // Recheck the record after KEX: another frame may have set it in the meantime.
+    const current = await loadKnownHost(host, port, true);
+    if (current && current.fingerprint !== key.fingerprint) throw new Error('Known host record changed');
+    await saveKnownHost(key, null);
+    const pinned = await loadKnownHost(host, port, true);
+    if (pinned?.fingerprint !== key.fingerprint || pinned.keyType !== key.keyType) {
+      throw new Error('Local host key not confirmed');
+    }
+  });
+}
+
 /** Prefer the authenticated cloud record; old local string pins still carry full trust. */
 export async function loadKnownHost(host: string, port: number, localOnly = false): Promise<KnownHostRecord | null> {
   // Never disclose a loopback workspace target to a server API. Corrupt pins must fail closed.
-  if (localOnly) return readLocalRecord(localRecords(), `${host}:${port}`);
+  if (localOnly) {
+    const map = localRecords();
+    const id = `${host}:${port}`;
+    const record = readLocalRecord(map, id);
+    if (!record && (Object.hasOwn(map, id) || map.keyTypes?.[id])) {
+      throw new Error('Invalid local host key');
+    }
+    return record;
+  }
   try {
     const response = await fetch(`/api/known-hosts?host=${encodeURIComponent(host)}&port=${port}`);
     if (response.ok) {

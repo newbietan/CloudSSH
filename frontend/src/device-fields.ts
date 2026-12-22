@@ -13,6 +13,21 @@ import { bindPrivateKeyFile } from './private-key-import';
 import { populateRegionSelect } from './regions';
 import { confirmAction, notify } from './ui-feedback';
 
+function withPrefix(input: HTMLInputElement, prefix: 'label' | '>' | ':' | 'person' | 'key') {
+  const row = document.createElement('div');
+  row.className = 'flex items-center';
+  const icon = document.createElement('span');
+  icon.className = 'text-muted mr-2';
+  if (prefix !== '>' && prefix !== ':') {
+    icon.classList.add('material-symbols-outlined');
+    icon.style.fontSize = '16px';
+  }
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = prefix;
+  row.append(icon, input);
+  return row;
+}
+
 /** Shared by the connection form and device editor on either browser origin. */
 export function deviceFields(prefix: string) {
   const fields = document.createElement('div');
@@ -31,19 +46,7 @@ export function deviceFields(prefix: string) {
     const placeholder = kind === 'name' ? 'server.namePlaceholder' : 'server.tagsPlaceholder';
     input.dataset.i18nPlaceholder = placeholder;
     input.placeholder = t(placeholder);
-    if (kind === 'name') {
-      const row = document.createElement('div');
-      row.className = 'flex items-center';
-      const icon = document.createElement('span');
-      icon.className = 'material-symbols-outlined text-muted mr-2';
-      icon.style.fontSize = '16px';
-      icon.setAttribute('aria-hidden', 'true');
-      icon.textContent = 'label';
-      row.append(icon, input);
-      label.append(title, row);
-    } else {
-      label.append(title, input);
-    }
+    label.append(title, kind === 'name' ? withPrefix(input, 'label') : input);
     fields.append(label);
     return input;
   }
@@ -66,78 +69,76 @@ function editLabel(next: LocalTarget & DeviceDetails): string {
   return `${base} · ${t(method)}`;
 }
 
-export function editDevice(row: SavedDevice, refresh: () => void): void {
+export function editDevice(
+  row: SavedDevice, refresh: () => void, source: 'devices' | 'anonymous' = 'devices'
+): void {
   if (document.getElementById('device-edit-dialog')) return;
   const dialog = document.createElement('dialog');
   dialog.id = 'device-edit-dialog';
   dialog.className = 'app-modal';
   dialog.setAttribute('aria-labelledby', 'device-edit-title');
-  dialog.style.setProperty('--app-modal-width', '34rem');
-  const form = document.createElement('form');
-  form.className = 'app-modal__panel app-modal__inset space-y-4';
-  form.noValidate = true;
+  dialog.setAttribute('closedby', 'any');
+  // Share the server editor's layout without copying any live cloud form values.
+  const panel = document.createElement('div');
+  panel.className = 'app-modal__panel app-modal__inset responsive-modal-panel server-modal-panel';
   const { header } = createModalHeader('device-edit-title', 'local.editDevice', () => dialog.close());
-
+  header.classList.add('server-modal-header');
+  const form = document.createElement('form');
+  form.className = 'server-modal-form';
+  form.noValidate = true;
+  const fields = document.createElement('div');
+  fields.className = 'server-modal-fields';
   const controls = deviceFields('device-edit');
+  controls.fields.className = 'server-identity-fields';
   controls.fill(row);
+  const columns = document.createElement('div');
+  columns.className = 'server-settings-columns';
+  const connection = document.createElement('section');
+  connection.className = 'server-settings-section';
+  const authentication = document.createElement('section');
+  authentication.className = 'server-settings-section';
+  authentication.setAttribute('aria-labelledby', 'device-edit-auth-label');
 
-  // Host + Port row
+  function connectionInput(
+    field: 'host' | 'port' | 'username',
+    title: 'auth.host' | 'auth.port' | 'auth.user',
+    prefix: '>' | ':' | 'person',
+    placeholder: string
+  ) {
+    const wrap = document.createElement('div');
+    const label = localizedElement('label', title);
+    const input = document.createElement('input');
+    input.id = label.htmlFor = 'device-edit-' + field;
+    label.className = 'block text-xs font-bold tracking-[0.1em] text-muted mb-2';
+    input.type = field === 'port' ? 'number' : 'text';
+    input.autocomplete = 'off';
+    input.required = true;
+    input.className = 'terminal-input text-[13px] w-full';
+    input.placeholder = placeholder;
+    input.value = String(row[field]);
+    if (field !== 'port') input.maxLength = 1024;
+    wrap.append(label, withPrefix(input, prefix));
+    return { wrap, input };
+  }
   const endpointRow = document.createElement('div');
   endpointRow.className = 'ssh-endpoint-fields';
-  const hostWrap = document.createElement('div');
+  const { wrap: hostWrap, input: hostInput } = connectionInput(
+    'host', 'auth.host', '>', LOCAL_APP ? '192.168.1.10 / fd00::10' : '192.168.1.1'
+  );
   hostWrap.className = 'ssh-host-field';
-  const hostLabel = localizedElement('label', 'auth.host');
-  hostLabel.htmlFor = 'device-edit-host';
-  hostLabel.className = 'block text-xs font-bold tracking-[0.1em] text-muted mb-2';
-  const hostInput = document.createElement('input');
-  hostInput.id = 'device-edit-host';
-  hostInput.type = 'text';
-  hostInput.autocomplete = 'off';
-  hostInput.maxLength = 1024;
-  hostInput.required = true;
-  hostInput.className = 'terminal-input text-[13px] w-full';
-  hostInput.placeholder = LOCAL_APP ? '192.168.1.10 / fd00::10' : '192.168.1.1 or 2001:db8::1';
-  hostInput.value = row.host;
-  hostWrap.append(hostLabel, hostInput);
-
-  const portWrap = document.createElement('div');
+  const { wrap: portWrap, input: portInput } = connectionInput('port', 'auth.port', ':', '22');
   portWrap.className = 'ssh-port-field';
-  const portLabel = localizedElement('label', 'auth.port');
-  portLabel.htmlFor = 'device-edit-port';
-  portLabel.className = 'block text-xs font-bold tracking-[0.1em] text-muted mb-2';
-  const portInput = document.createElement('input');
-  portInput.id = 'device-edit-port';
-  portInput.type = 'number';
   portInput.inputMode = 'numeric';
   portInput.min = '1';
   portInput.max = '65535';
   portInput.step = '1';
-  portInput.required = true;
-  portInput.className = 'terminal-input text-[13px] w-full';
-  portInput.value = String(row.port);
-  portWrap.append(portLabel, portInput);
   endpointRow.append(hostWrap, portWrap);
+  const { wrap: userWrap, input: userInput } = connectionInput('username', 'auth.user', 'person', 'root');
+  connection.append(endpointRow, userWrap);
 
-  // Username (+ Region for anonymous site-origin devices)
-  const identityRow = document.createElement('div');
-  identityRow.className = LOCAL_APP ? '' : 'device-fields';
-  const userWrap = document.createElement('div');
-  const userLabel = localizedElement('label', 'auth.user');
-  userLabel.htmlFor = 'device-edit-username';
-  userLabel.className = 'block text-xs font-bold tracking-[0.1em] text-muted mb-2';
-  const userInput = document.createElement('input');
-  userInput.id = 'device-edit-username';
-  userInput.type = 'text';
-  userInput.autocomplete = 'off';
-  userInput.maxLength = 1024;
-  userInput.required = true;
-  userInput.className = 'terminal-input text-[13px] w-full';
-  userInput.value = row.username;
-  userWrap.append(userLabel, userInput);
-  identityRow.append(userWrap);
-
+  // Only anonymous site-origin connections can select a Worker region.
   let regionSelect: HTMLSelectElement | undefined;
-  if (!LOCAL_APP) {
+  if (!LOCAL_APP && source === 'anonymous') {
     const regionWrap = document.createElement('div');
     const regionLabel = localizedElement('label', 'auth.regionHint');
     regionLabel.htmlFor = 'device-edit-region';
@@ -147,15 +148,18 @@ export function editDevice(row: SavedDevice, refresh: () => void): void {
     regionSelect.className = 'terminal-input text-[13px] w-full cursor-pointer';
     populateRegionSelect(regionSelect, row.region ?? '');
     regionWrap.append(regionLabel, regionSelect);
-    identityRow.append(regionWrap);
+    authentication.append(regionWrap);
   }
 
   // Auth method tabs + credential section (never prefill saved secret!)
   const authWrap = document.createElement('div');
-  const authLabel = localizedElement('label', 'auth.method');
+  const authLabel = localizedElement('span', 'auth.method');
+  authLabel.id = 'device-edit-auth-label';
   authLabel.className = 'block text-xs font-bold tracking-[0.1em] text-muted mb-2';
   const authTabs = document.createElement('div');
-  authTabs.className = 'flex gap-2 mb-3';
+  authTabs.className = 'server-choice-tabs mb-3';
+  authTabs.setAttribute('role', 'group');
+  authTabs.setAttribute('aria-labelledby', authLabel.id);
   const methods: Array<[SavedDevice['authMethod'], 'common.password' | 'common.privateKey' | 'auth.none']> = [
     ['password', 'common.password'],
     ['publickey', 'common.privateKey'],
@@ -187,14 +191,15 @@ export function editDevice(row: SavedDevice, refresh: () => void): void {
   emptyPasswordCheck.className = 'accent-[var(--accent)] w-4 h-4 cursor-pointer';
   emptyPasswordRow.append(emptyPasswordCheck, localizedElement('span', 'server.useEmptyPassword'));
   const passwordHint = localizedElement('p', 'server.passwordEditHint');
-  passwordHint.className = 'text-[11px] text-muted';
-  passwordSection.append(passwordInput, emptyPasswordRow, passwordHint);
+  passwordHint.id = 'device-edit-password-hint';
+  passwordHint.className = 'text-xs text-muted';
+  passwordSection.append(withPrefix(passwordInput, 'key'), passwordHint, emptyPasswordRow);
 
   const keySection = document.createElement('div');
   keySection.className = 'space-y-2';
   const keyInput = document.createElement('textarea');
   keyInput.id = 'device-edit-key';
-  keyInput.rows = 4;
+  keyInput.rows = 3;
   keyInput.className = 'terminal-input text-[11px] w-full';
   keyInput.style.cssText = 'resize:vertical;border:1px solid var(--border-strong);padding:8px;';
   keyInput.setAttribute('aria-label', t('common.privateKey'));
@@ -211,15 +216,17 @@ export function editDevice(row: SavedDevice, refresh: () => void): void {
 
   let authMethod: SavedDevice['authMethod'] = row.authMethod;
   const actions = document.createElement('div');
-  actions.className = 'app-modal__actions';
-  const cancel = localizedElement('button', 'common.cancel');
-  cancel.className = 'app-modal__button';
-  cancel.type = 'button';
-  cancel.addEventListener('click', () => dialog.close());
-  const save = localizedElement('button', 'common.save');
-  save.className = 'app-modal__button app-modal__button--primary';
+  actions.className = 'server-modal-actions';
+  const save = document.createElement('button');
+  save.className = 'cyber-button w-full py-3 px-4 text-xs font-bold tracking-[0.1em] uppercase flex items-center justify-center gap-2 bg-primary text-on-primary';
   save.type = 'submit';
   save.disabled = true;
+  const icon = document.createElement('span');
+  icon.className = 'material-symbols-outlined';
+  icon.style.fontSize = '18px';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = 'save';
+  save.append(icon, localizedElement('span', 'local.saveDevice'));
 
   const snapshot = () => JSON.stringify({
     details: controls.read(),
@@ -247,7 +254,11 @@ export function editDevice(row: SavedDevice, refresh: () => void): void {
     const keepingPassword = authMethod === 'password' && row.authMethod === 'password';
     emptyPasswordRow.hidden = !keepingPassword;
     passwordHint.hidden = !keepingPassword;
-    if (!keepingPassword) emptyPasswordCheck.checked = false;
+    if (keepingPassword) passwordInput.setAttribute('aria-describedby', passwordHint.id);
+    else {
+      passwordInput.removeAttribute('aria-describedby');
+      emptyPasswordCheck.checked = false;
+    }
     passwordInput.disabled = keepingPassword && emptyPasswordCheck.checked;
     if (passwordInput.disabled) passwordInput.value = '';
     passwordInput.placeholder = keepingPassword ? t('rdp.keepLogin') : '••••••••';
@@ -324,13 +335,15 @@ export function editDevice(row: SavedDevice, refresh: () => void): void {
       }
     }
 
+    // Editing a browser card in User Space must not reset its anonymous routing preference.
+    const region = regionSelect ? regionSelect.value : row.region;
     const next: DeviceUpdate = {
       ...controls.read(),
       host,
       port,
       username,
       authMethod,
-      ...(regionSelect?.value ? { region: regionSelect.value } : {}),
+      ...(region ? { region } : {}),
       ...(secret !== undefined ? { secret } : {}),
     };
 
@@ -374,9 +387,13 @@ export function editDevice(row: SavedDevice, refresh: () => void): void {
     }
   });
 
-  actions.append(cancel, save);
-  form.append(header, controls.fields, endpointRow, identityRow, authWrap, actions);
-  dialog.append(form);
+  authentication.prepend(authWrap);
+  columns.append(connection, authentication);
+  fields.append(controls.fields, columns);
+  actions.append(save);
+  form.append(fields, actions);
+  panel.append(header, form);
+  dialog.append(panel);
   dialog.addEventListener('close', () => {
     dialogEvents.abort();
     passwordInput.value = '';
