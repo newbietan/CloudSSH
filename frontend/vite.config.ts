@@ -1,8 +1,32 @@
-import { defineConfig, normalizePath } from 'vite';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { defineConfig, normalizePath, type Plugin } from 'vite';
 import { e2eApiIsolation } from './e2e-server';
+
+// Reading vite.config.ts must be side-effect free. Only a real cloud server/build
+// needs the offline content ID, never the nested local-ssh build itself.
+function localBuildInfo(): Plugin {
+  return {
+    name: 'cloudssh-local-build-info',
+    async config() {
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        ['scripts/build-local.mjs', '--print-build'],
+        {
+          cwd: fileURLToPath(new URL('../', import.meta.url)),
+          encoding: 'utf8',
+          env: { ...process.env, NODE_ENV: 'production', E2E_TEST: 'false' },
+        }
+      );
+      return { define: { __LOCAL_BUILD__: JSON.stringify(JSON.parse(stdout)) } };
+    },
+  };
+}
 
 export default defineConfig(({ mode }) => {
   const isE2E = process.env.E2E_TEST === 'true' || mode === 'e2e';
+  const local = mode === 'local-ssh';
 
   return {
     // @xterm/xterm 6 ships pre-minified ESM. Re-running esbuild's syntax
@@ -13,7 +37,12 @@ export default defineConfig(({ mode }) => {
     esbuild: {
       minifySyntax: false,
     },
-    plugins: isE2E ? [e2eApiIsolation()] : [],
+    define: {
+      __CLOUDSSH_LOCAL__: JSON.stringify(local),
+      __LOCAL_BUILD__: 'null',
+      __LOCAL_ARTIFACTS__: JSON.stringify(local ? '' : process.env.CLOUDSSH_LOCAL_ARTIFACTS ?? ''),
+    },
+    plugins: [...(local ? [] : [localBuildInfo()]), ...(isE2E ? [e2eApiIsolation()] : [])],
     server: {
       // 本地全栈开发代理到 wrangler；E2E 不启动后端，API 由自动 fixture 拦截。
       // 漏网请求由 E2E 专用中间件返回带标记的 501 JSON，绝不落入 SPA HTML 回退。

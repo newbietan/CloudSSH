@@ -13,9 +13,10 @@
 
 CloudSSH is a serverless Web SSH terminal, SFTP file manager, built-in Windows Remote Desktop (RDP), AI Agent assistant, and external MCP server built on Cloudflare Workers and SQLite Durable Objects.
 
-当前版本：`2.16.1`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.17.0`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 专题设计、用户说明与真机验收清单已拆分至独立文档，勿在本文件重复展开：
+- [docs/local-ssh.md](docs/local-ssh.md)：本地 SSH/SFTP、用户级登录项、跨站复用、浏览器统一凭据库与卡片开关展示
 - [docs/ssh-compatibility.md](docs/ssh-compatibility.md)：SSH 主机密钥/证书 TOFU、MFA、浏览器私钥解锁与互操作边界
 - [docs/rdp.md](docs/rdp.md) / [docs/rdp-peer.md](docs/rdp-peer.md)：内置 Windows RDP、虚拟通道、FreeRDP WASM 与 WebRTC 常驻连接器
 - [docs/agent-context-memory.md](docs/agent-context-memory.md)：Responses Agent 上下文压缩、提示词缓存统计、短线恢复与服务器记忆
@@ -85,6 +86,7 @@ frontend/
     ├── host-display.ts / network-quality.ts / os-icons.ts / port.ts / regions.ts / clipboard.ts
     └── i18n/                 # index.ts + locales/{zh-CN,zh-TW,en-US}.ts
 
+tools/cloudssh-local/         # Go 本机回环服务，内嵌独立构建的前端和 src/local/engine.ts Web Worker
 tools/rdp-peer/               # Windows 常驻 WebRTC 连接器（Go，独立打包发布，不进 Worker/前端）
 docs/                         # 专题文档 + GitHub Pages（docs/index.html, docs/theme-editor/**）
 scripts/                      # build-html / font-assets / subset-material-symbols / sync-theme-editor /
@@ -101,6 +103,9 @@ pnpm install --frozen-lockfile   # 安装根目录与 frontend 工作区依赖
 pnpm run dev                     # 构建内联前端并启动本地 Wrangler (http://localhost:8787)
 pnpm --dir frontend run dev      # 可选：前端 Vite 热更新（代理 /api 到 localhost:8787）
 pnpm run build:frontend          # 构建并内联前端至 src/worker/html.ts（部署前必需）
+node scripts/build-local.mjs     # 另行生成六套本地设备包至 dist/local；--web 仅生成离线资源和构建标识
+node scripts/build-local.mjs --print-build  # 只在内存构建并输出组件内容标识与可选排序信息，无需 Go
+node tests/local-ssh.mjs --webkit # 构建离线 UI 后，临时 OpenSSH + Chromium/WebKit 本机联调
 pnpm run sync:theme-editor       # 同步内置主题与字体到 docs/theme-editor/
 pnpm run hash-password           # CLI 生成 ADMIN_PASSWORD_HASH
 pnpm run typecheck               # Worker + 双测试 tsconfig + Frontend 全部类型检查
@@ -126,7 +131,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 
 5 个活跃 SQLite Durable Objects（`wrangler.toml` 声明绑定与只追加 migration）：
 
-1. **SSHSessionDO** (`src/worker/durable-object.ts`)：管理浏览器 WebSocket ↔ 出站 TCP/Tunnel/跳板链与 SSH 会话；虽通过 Hibernation API 接收 WS，但活跃出站 TCP 期间不会休眠。
+1. **SSHSessionDO** (`src/worker/durable-object.ts`)：管理浏览器 WebSocket ↔ 出站 TCP/Tunnel/跳板链与 SSH 会话；SSH/SFTP 通过 Hibernation API 接收 WS，但活跃出站 TCP 期间不会休眠。只有 `waiting` 状态的匿名连接可一次性提交配置。`/api/agent/local` 用标准 WebSocket 独立分流，断线后不复用确认或执行状态。
 2. **UserDBDO** (`src/worker/user-db.ts`)：按账户路由键分片的 SQLite 存储（用户、SSH 服务器、凭据库、已知主机、命令片段、自定义主题、移动快捷键、AI 配置、服务器记忆与 Alarm 后台提炼、到期提醒配置与 Alarm 推送调度、MCP 单例配置与近期活动、RDP 设备与待机连接器）。仅受信任的账号/建库入口可初始化新分片，未建库分片收到会话/票据查询只读返回 404；会话过期按 SQLite 日期值比较。
 3. **SSHShareDO** (`src/worker/share-do.ts`)：单个随机分享能力的单次领取、短时票据、设备绑定断线恢复、到期/撤销与只追加审计日志。
 4. **MCPExecutionDO** (`src/worker/mcp-execution.ts`)：每个个人 MCP 密钥对应的无头 SSH 连接池（最多 2 台服务器、每台一次操作、约 60s Alarm 空闲释放，`v3`）。
@@ -172,7 +177,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 | `/api/servers/:id/shares` | GET/POST | Yes | 列出或签发一次性 SSH 分享 |
 | `/api/shares/:id` / `/api/shares/:id/audit` | DELETE / GET,DELETE | Yes | 撤销分享；读取或终态清空分享审计 |
 | `/api/share/claim` | POST | No | 原子领取分享能力并返回短时连接票据 |
-| `/api/ssh` / `/api/ssh/sftp` | WebSocket | Conditional | 同源 SSH 终端与独立 SFTP 附着连接（含路由前内存限流） |
+| `/api/ssh` / `/api/ssh/sftp` / `/api/agent/local` | WebSocket | Conditional / Yes | 同源 SSH 终端、独立 SFTP 附着连接与本地设备云端 AI Agent 编排通道（含限流） |
 | `/api/cf-ssh-ca/sign` | POST | Access + Same-Origin | Cloudflare Zero Trust 原生 SSH CA 证书签发代理 |
 | `/mcp` | POST | Personal Bearer (+ Access) | 无状态 Streamable HTTP MCP 端点（GET/DELETE 返回 405） |
 | `/api/mcp/config[/credentials\|/rotate]` | GET/POST/PUT / POST | Yes | 账户唯一 MCP 元数据、权限保存、明确复制解密、按 `expectedId` 原子轮换密钥 |
@@ -207,14 +212,20 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 - **跳板链、Tunnel 与 SSRF**：跳板链最多 3 跳且不可成环/删除被引用节点；公网 SSRF 与 DoH DNS 防重绑定（`dns-check.ts`）作用于最外层直连目标与 AI `base_url`；`DirectTcpipStream` 正常 EOF/CLOSE 须先排空缓冲区。Tunnel `TunnelWebSocketStream` 必须在 **SSH 加密后**限制单条 WS 二进制消息 ≤16KiB，出站握手 `redirect: 'manual'`，且禁用自动 IPinfo 推断（跳板下游同样禁止 IPinfo 查询）。
 - **背压与解析有界性**：SSH 前导 ≤64KiB、单行 ≤255B；GCM/CTR 解密错误立即断开并标 `packet_error`（前端不自动重连）。`TerminalOutputGuard` 限制已连接终端未确认输出 ≤4MiB 且 60s 无 ACK 进展时正常关闭（不自动重连）；保活每会话最多 1 个在途探针、按真实出站序号匹配 `81/82/UNIMPLEMENTED`。
 - **SFTP**：共享前后端策略（`sftp-upload-policy.ts` / `sftp-download-policy.ts` / `sftp-drop-policy.ts`）；流式 SHA-256 校验与断点续传、下载/上传 500MiB 上限、流式 ZIP 打包与有界递归删除（`SFTPDeleteBudget`）、按需软链接 `STAT`（删除链接本身绝不递归）、混合拖放先扫描后父级优先创建、CodeMirror 在线编辑（≤2MB、冲突检测、UTF-8 可存 / GB18030 只读）。
+- **本地设备**：桌面端仅在用户选择本地设备或用户空间「显示本地设备」已开启（含刷新恢复）时，对固定回环根地址发起无凭据 HEAD 检测；组件不绑定站点、不人工配对；对 HTTPS 或本机开发来源按短时检测记录和精确 CSP 限制嵌入（`/`、`/devices` 及兼容 `/saved`），展示不代表信任。跨帧仅同步白名单语言、内置主题与布局（含列宽、对话框及会话全屏态），禁止云端传入连接参数、搜索词、标签或凭据。仅本机表单或 `/devices` 卡片用户操作可发起连接，授权接口和 WS 严格同源，临时公钥按单次挑战登记。禁止用 URL 或配置切换本地构建模式；本地 UI 无第三方脚本、不走云端 API，按签名目标限制私有 IP、校验 Host/Origin 与 SSH 标识，本地组件须在 KEX 验签后、认证前按目标 IP 与端口自动登记并回读首个指纹（无需人工弹窗），存储失败或指纹损坏时拒绝登录；已有指纹变化仍须拦截并提示人工核对。连接表单与卡片帧要求 `early-pong`、`device-cards`、`device-edit` 及 `unified-tabs` 能力；用户点击建立的单条本地会话在 KEX 与 TOFU 完成后通过 `MessageChannel` 桥接到父页统一 `TabManager`（凭据、凭据库、`/authorize` 签名与已知主机指纹仍严格留在回环源）；登录用户可在本地标签按需启用云端编排 / 本地执行的 AI Agent（`/api/agent/local` 同源鉴权 WS，API Key 留在服务端，命令在本地 `engine.js` `exec` 通道执行，不写入云端服务器记忆）。本地引擎在 SSHSession 建立前也必须回传有界心跳 ID，不延长拨号超时或替代 SSH 保活。网页构建通过 `scripts/build-local.mjs --print-build` 计算组件内容标识（`scripts/local-build-id.mjs`：生产 Go 源码、模块依赖与未压缩离线资产，排除站点版本与 Artifact ID），仅在既有 HEAD 读取 `X-CloudSSH-Build` 与可选官方顺序 `X-CloudSSH-Build-Order`。缺能力必须升级，标识缺失或不匹配仅提示可选更新，禁止按哈希排序或引导降级。test CI 另注入本次构建的 GitHub Artifact 数字 ID，不将本地引擎或各平台程序打入 Worker。
+- **浏览器设备卡片与统一凭据库**：`local-vault.ts` / `local-device-form.ts` / `device-fields.ts` / `device-card.ts` 统一承载局域网（回环源 `cloudssh-local-vault`）与匿名模式（站点源 `cloudssh-anonymous-vault`）的「记住设备」生命周期与服务器卡片展示（右上角标 `本地设备`，无云端管理 ID，不混入云端服务器表）。勾选记住设备可附带可选名称与标签，使用每条记录独立的不可导出 AES-256-GCM CryptoKey，绑定站点、目标、用户名、认证方式和 `savedAt`，仅在首次 `shell_ready` 后同事务提交；支持纯元数据版本校验编辑（不解密重写密文）与确认删除，旧版 `localStorage` 仅迁移含 `encryptedCred` 的记录且不导入普通历史，旧版 v1 仅保留重存或删除路径。用户空间本地编辑使用与云端共用的 `server-modal-*` 布局，只含名称标签、主机端口、用户、认证方式及凭据，不显示网络连接方式、凭据库、连接区域、跳板或到期设置；仅匿名连接页可改匿名区域偏好。用户空间移除独立「此浏览器」分组，改为在筛选栏（保留搜索、标签与全套时间/名称排序）提供「显示本地设备」开关（默认关闭，仅 `localStorage.cloudssh_show_local_devices` 为 `true` 时恢复开启，移动端仍禁止回环探测）：站点源匿名卡片参与排序/搜索/标签并可直连，局域网卡片仍在回环 `/devices` 隔离帧内渲染与交互，严禁跨帧传递清单或凭据。禁止存储私钥口令、解锁后的私钥或向表单回填明文。
 - **一次性分享**：必须先完成目标及全部跳板指纹验证；禁用 Agent/OS 检测/换信/交互认证/完整重连；仅允许绑定非可导出 P-256 设备公钥的接收端在 60s 宽限期内挑战签名恢复；撤销/到期须同时终止 `detachedSessions`；审计上限 5MiB/5000 条，写满或写失败即停会话，支持终态手动或按保留期自动清理并记录墓碑。
+
+- **本地设备系统图标**：仅已保存的回环设备在 `shell_ready` 后按需从同一 SSH 会话独立执行固定 OS 检测命令。仅白名单 `src/os-key.ts` 中的标识可按站点、设备 ID 与 `savedAt` 回写本地元数据；不携带原始输出、不跨父帧、不使用云端服务器 ID。更换主机或端口清除图标，未知时保留默认图标。
 
 ### 4. AI Agent 与外部 MCP
 - **Agent（DO 内运行）**：统一使用标准 Responses API + `store:false`，首条 `developer` 项放固定可信指令以支持前缀缓存（400/422 拒绝不降级旧布局），`mainCache` 仅按主模型原始整数报告加权统计；任务上限 175 步、300s 步进 watchdog（等待人工确认时暂停 watchdog 但继续计算 `IDLE_TIMEOUT`）。危险命令确认必须绑定随机 `confirmationId` 与精确命令；`AgentExecChannel` 合计捕获上限 4MiB（头 128KB + 尾 256KB），`write_file(search)` 遇截断必须拒绝覆盖。`POST /api/ai/models` 仅当 `base_url` 与已存一致时允许免密注入。短线恢复仅在 `session_resumed` 时通过 `agent_sync` 同步内存态（≤32K 字符，恢复确认一律人工决定）；浏览器草稿按 `github_id`（本地管理员 `-1`，排除 Access `-2`）+ `serverId` 隔离。服务器记忆唯一后台路径为 UserDBDO Alarm（最多重试 3 次，同事务写记忆与删任务）。详见 [docs/agent-context-memory.md](docs/agent-context-memory.md)。
-- **MCP**：每账户唯一配置与长期密钥（AES-GCM 可回读，根密钥同库非独立 KMS），`GET` 只返回元数据，`POST /credentials` 明确复制解密，`POST /rotate` 按 `expectedId` 原子轮换并立即拒绝旧 Key；工具列表取并集但派发前逐服务器复查权限；SFTP 临时文件必须在 `OPEN` 时原子指定 `0600`；删除服务器同事务清理记忆、MCP 授权与活动。详见 [docs/mcp.md](docs/mcp.md)。
+- **MCP**：本地设备标签隐藏终端 MCP 入口，切换到已保存的云端 SSH 标签恢复，不影响账户设置或内置 Agent。每账户唯一配置与长期密钥（AES-GCM 可回读，根密钥同库非独立 KMS），`GET` 只返回元数据，`POST /credentials` 明确复制解密，`POST /rotate` 按 `expectedId` 原子轮换并立即拒绝旧 Key；工具列表取并集但派发前逐服务器复查权限；SFTP 临时文件必须在 `OPEN` 时原子指定 `0600`；删除服务器同事务清理记忆、MCP 授权与活动。详见 [docs/mcp.md](docs/mcp.md)。
 
 ### 5. 内置 Windows RDP
+- SSH 终端通过「＋」打开新标签选择器时，仅展示 SSH 和本地设备，不显示 Windows 卡片、专属标签、到期统计与新增入口。关闭最后一个 SSH 标签后恢复完整列表。
 - 仅 HTTPS 已登录账户可用，严禁把 HTTP/WS 控制帧或凭据混入 RDP 字节流；`connect` 票据携带浏览器临时 P-256 公钥，UserDBDO 以 ECDH/HKDF/AES-GCM 封装登录凭据，不降级明文。
+- Windows 名称、标签和到期设置不打断已建立的桌面或待安装授权，保存后直接回列表；新建或修改连接配置后，在同一弹窗先查询实时连接器状态，未确认前不得展示下载或打开操作，不以 `revision === 1` 代替新建判定。
 - 公网直连走 `rdp-direct-dns.ts` 双栈 DoH 并只拨已校验字面量；WebRTC 连接器优先，仅在启动 FreeRDP 发字节前失败才静默回退备用中继，绝不在证书/登录阶段自动改线。
 - 随包 FreeRDP 3.33.1 WASM 已包含 TLS 1.3 `psk_key_exchange_modes` 与 MS-NLMP NTLMv2 修正；原生虚拟通道（剪贴板、`\\tsclient\CloudSSH` 共享盘、音频）共用 1MiB 未确认上行背压窗口（`SOCKFS.sendmsg`/`POLLOUT`）与 `pthreadPoolSize=12`。仅隔离壳 `/rdp/:id` 与已登录首页下发 COOP/COEP，不破坏登录/Turnstile 页面。详见 [docs/rdp.md](docs/rdp.md) 与 [docs/rdp-peer.md](docs/rdp-peer.md)。
 

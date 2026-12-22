@@ -380,16 +380,15 @@ export class RdpStore {
       connectorPortFor(input.route, port, connectorPortOverride);
     if (!input.login && !(sameTarget && existing.login && input.login === undefined)) return error(400, 'login_required');
 
-    // Pure metadata update (expiry-only) preserves revision, active desktop leases, and certificate pin.
+    // Omitted credentials retain the saved ones; explicit replacements and token clears are connection edits.
+    const metadataOnly = sameDesktopTarget && !input.login && input.accessId === undefined;
     const nextTags = JSON.stringify(input.tags ?? parseStoredServerTags(existing?.tags));
     const prevTags = JSON.stringify(parseStoredServerTags(existing?.tags));
     const expiryOnly =
       existing !== null &&
       input.expiry !== undefined &&
       input.name === existing.name &&
-      sameDesktopTarget &&
-      !input.login &&
-      input.accessId === undefined &&
+      metadataOnly &&
       nextTags === prevTags;
     if (expiryOnly) {
       const response = this.transaction(() => {
@@ -424,11 +423,19 @@ export class RdpStore {
         const result = this.sql.exec(`UPDATE rdp_profiles SET revision=?, name=?, route=?, host=?, fingerprint=?, access=?
           WHERE user_id=? AND id=? AND revision=?`, revision, input.name, input.route, input.host, fingerprint, access, userId, id, existing.revision);
         if (!result.rowsWritten) return error(409, 'profile_changed');
-        this.peers.invalidate(userId, id);
-        if (sameTarget) this.devices.clearPending(userId, id);
-        else this.devices.unlink(userId, id);
+        if (metadataOnly) {
+          // Keep optimistic edit conflicts and reject old tickets, but don't drop a live desktop or
+          // an in-progress install for a rename/tag edit. Never extend or revive an older grant.
+          this.sql.exec('UPDATE rdp_leases SET revision=? WHERE user_id=? AND profile=? AND revision=?',
+            revision, userId, id, existing.revision);
+          this.devices.preservePendingOnCardEdit(userId, id, existing.revision);
+        } else {
+          this.peers.invalidate(userId, id);
+          if (sameTarget) this.devices.clearPending(userId, id);
+          else this.devices.unlink(userId, id);
+          this.sql.exec('DELETE FROM rdp_leases WHERE user_id = ? AND profile = ?', userId, id);
+        }
         this.sql.exec('DELETE FROM rdp_tickets WHERE user_id = ? AND profile = ?', userId, id);
-        this.sql.exec('DELETE FROM rdp_leases WHERE user_id = ? AND profile = ?', userId, id);
       } else {
         if (this.count('rdp_profiles', userId) >= RDP_MAX_PROFILES) return error(409, 'profile_limit');
         this.sql.exec('INSERT INTO rdp_profiles VALUES (?, ?, ?, ?, ?, ?, ?, ?)', id, userId, revision, input.name, input.route, input.host, fingerprint, access);

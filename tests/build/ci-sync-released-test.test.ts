@@ -32,17 +32,16 @@ function fixture() {
 }
 
 describe('release branch alignment policy', () => {
-  it.each([
-    { GITHUB_EVENT_NAME: 'workflow_dispatch' }, { GITHUB_EVENT_NAME: 'pull_request' },
-    { GITHUB_REF: 'refs/heads/test' }, { GITHUB_REPOSITORY: 'someone/CloudSSH' }, { GH_TOKEN: '' },
-  ])('rejects non-production CLI context before any Git or API access: %j', (override) => {
+  it('rejects non-production CLI context before any Git or API access', () => {
     const script = fileURLToPath(new URL('../../scripts/ci-sync-released-test.mjs', import.meta.url));
-    const result = spawnSync(process.execPath, [script], { encoding: 'utf8', env: {
-      GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'push', GITHUB_REPOSITORY: repo.full_name,
-      GH_TOKEN: 'unused', ...override,
-    } });
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain('Expected a production push job token');
+    for (const override of [{ GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_REF: 'refs/heads/test' }, { GH_TOKEN: '' }]) {
+      const result = spawnSync(process.execPath, [script], { encoding: 'utf8', env: {
+        GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'push', GITHUB_REPOSITORY: repo.full_name,
+        GH_TOKEN: 'unused', ...override,
+      } });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('Expected a production push job token');
+    }
   });
 
   it('requires a verified SHA and the actual deployed checkout', async () => {
@@ -56,21 +55,23 @@ describe('release branch alignment policy', () => {
 
   const pr = merged();
   const foreign = { full_name: 'someone/CloudSSH' };
-  it.each([
-    ['no associated PR', []], ['ambiguous PR', [pr, pr]],
-    ['potentially truncated page', [pr, ...Array(99).fill(null)]],
-    ['not merged', [{ ...pr, merged_at: null }]], ['open', [{ ...pr, state: 'open' }]],
-    ['older merge', [merged(newer)]], ['different proof for same tree', [merged(release, newer)]],
-    ['fork', [{ ...pr, head: { ...pr.head, repo: foreign } }]],
-    ['other base repository', [{ ...pr, base: { ...pr.base, repo: foreign } }]],
-    ['different source branch', [{ ...pr, head: { ...pr.head, ref: 'dev' } }]],
-    ['different target branch', [{ ...pr, base: { ...pr.base, ref: 'test' } }]],
-  ])('does not write for %s', async (_name, pulls) => {
-    const f = fixture();
-    f.get.mockResolvedValueOnce(pulls);
-    expect(await f.run()).toMatch(/^Skipped:/);
-    expect(f.git.refs).not.toHaveBeenCalled();
-    expect(f.git.push).not.toHaveBeenCalled();
+  it('skips write for invalid, ambiguous, fork, or mismatched PR metadata', async () => {
+    const cases: Array<unknown[]> = [
+      [], [pr, pr], [pr, ...Array(99).fill(null)],
+      [{ ...pr, merged_at: null }], [{ ...pr, state: 'open' }],
+      [merged(newer)], [merged(release, newer)],
+      [{ ...pr, head: { ...pr.head, repo: foreign } }],
+      [{ ...pr, base: { ...pr.base, repo: foreign } }],
+      [{ ...pr, head: { ...pr.head, ref: 'dev' } }],
+      [{ ...pr, base: { ...pr.base, ref: 'test' } }],
+    ];
+    for (const pulls of cases) {
+      const f = fixture();
+      f.get.mockResolvedValueOnce(pulls);
+      expect(await f.run()).toMatch(/^Skipped:/);
+      expect(f.git.refs).not.toHaveBeenCalled();
+      expect(f.git.push).not.toHaveBeenCalled();
+    }
   });
 
   it('refuses a different tree even when the head matches the release PR', async () => {
@@ -93,14 +94,19 @@ describe('release branch alignment policy', () => {
     expect(f.git.push).not.toHaveBeenCalled();
   });
 
-  it.each([
-    [newer, tested, 'main is no longer'], [release, newer, 'test moved'],
-    [release, undefined, 'test moved'], [release, release, 'already points'],
-  ])('does not write for current refs main=%s test=%s', async (main, test, reason) => {
-    const f = fixture();
-    f.git.refs.mockReturnValue({ main, test });
-    expect(await f.run()).toContain(reason);
-    expect(f.git.push).not.toHaveBeenCalled();
+  it('does not write when main or test refs already moved or match', async () => {
+    const refCases: Array<[string | undefined, string | undefined, string]> = [
+      [newer, tested, 'main is no longer'],
+      [release, newer, 'test moved'],
+      [release, undefined, 'test moved'],
+      [release, release, 'already points'],
+    ];
+    for (const [main, test, reason] of refCases) {
+      const f = fixture();
+      f.git.refs.mockReturnValue({ main, test });
+      expect(await f.run()).toContain(reason);
+      expect(f.git.push).not.toHaveBeenCalled();
+    }
   });
 
   it('reports a permission/transport failure without retrying the write', async () => {

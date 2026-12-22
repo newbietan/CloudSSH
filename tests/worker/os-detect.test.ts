@@ -8,68 +8,24 @@ import {
 import { SSHSession } from '../../src/worker/ssh-session';
 
 describe('parseDetectedOS', () => {
-  it('解析 Ubuntu 的 /etc/os-release', () => {
-    const output = `NAME="Ubuntu"
-VERSION="22.04.3 LTS (Jammy Jellyfish)"
-ID=ubuntu
-ID_LIKE=debian
-PRETTY_NAME="Ubuntu 22.04.3 LTS"
-VERSION_ID="22.04"`;
-    expect(parseDetectedOS(output)).toBe('ubuntu');
-  });
-
-  it('解析带引号的 ID（CentOS）', () => {
-    const output = `NAME="CentOS Linux"
-VERSION="7 (Core)"
-ID="centos"
-ID_LIKE="rhel fedora"`;
-    expect(parseDetectedOS(output)).toBe('centos');
-  });
-
-  it('解析 Debian', () => {
-    const output = `PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
-ID=debian`;
-    expect(parseDetectedOS(output)).toBe('debian');
-  });
-
-  it('解析 Alpine', () => {
-    const output = `NAME="Alpine Linux"
-ID=alpine
-VERSION_ID=3.19.1`;
-    expect(parseDetectedOS(output)).toBe('alpine');
-  });
-
-  it('ID 未知时回退到 ID_LIKE（ID 为欧拉等自研发行版）', () => {
-    const output = `ID=myos
-ID_LIKE="debian"
-PRETTY_NAME="My OS"`;
-    expect(parseDetectedOS(output)).toBe('debian');
-  });
-
-  it('旧式 /etc/redhat-release 按名称扫描识别 CentOS', () => {
-    const output = 'CentOS Linux release 7.9.2009 (Core)';
-    expect(parseDetectedOS(output)).toBe('centos');
-  });
-
-  it('按 uname -s 归类 macOS (Darwin)', () => {
-    expect(parseDetectedOS('Darwin\n')).toBe('macos');
-  });
-
-  it('按 uname -s 归类 FreeBSD', () => {
-    expect(parseDetectedOS('FreeBSD')).toBe('freebsd');
-  });
-
-  it('按 uname -s 归类通用 Linux', () => {
-    expect(parseDetectedOS('Linux')).toBe('linux');
-  });
-
-  it('识别 Windows OpenSSH 的 %OS% 输出', () => {
-    expect(parseDetectedOS('Windows_NT\r\n')).toBe('windows');
-  });
-
-  it('空输出返回 unknown', () => {
-    expect(parseDetectedOS('')).toBe('unknown');
-    expect(parseDetectedOS(undefined as unknown as string)).toBe('unknown');
+  it('parses os-release, ID_LIKE fallback, legacy redhat-release, uname, Windows_NT, and empty inputs', () => {
+    const cases: Array<[unknown, string]> = [
+      ['NAME="Ubuntu"\nID=ubuntu\nID_LIKE=debian', 'ubuntu'],
+      ['NAME="CentOS Linux"\nID="centos"\nID_LIKE="rhel fedora"', 'centos'],
+      ['PRETTY_NAME="Debian GNU/Linux 12"\nID=debian', 'debian'],
+      ['NAME="Alpine Linux"\nID=alpine', 'alpine'],
+      ['ID=myos\nID_LIKE="debian"\nPRETTY_NAME="My OS"', 'debian'],
+      ['CentOS Linux release 7.9.2009 (Core)', 'centos'],
+      ['Darwin\n', 'macos'],
+      ['FreeBSD', 'freebsd'],
+      ['Linux', 'linux'],
+      ['Windows_NT\r\n', 'windows'],
+      ['', 'unknown'],
+      [undefined, 'unknown'],
+    ];
+    for (const [input, expected] of cases) {
+      expect(parseDetectedOS(input as string)).toBe(expected);
+    }
   });
 
   it('DETECT_OS_COMMAND 优先 os-release，回退 uname', () => {

@@ -59,7 +59,91 @@ jobs:
       - name: Unit and integration tests
         run: pnpm test
 
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            tools/rdp-peer/go.sum
+            tools/cloudssh-local/go.sum
+
+      - name: Test CloudSSH Local security and build offline workspace
+        run: |
+          (cd tools/cloudssh-local && go vet ./... && go test -race ./...)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            node scripts/build-local.mjs
+          else
+            node scripts/build-local.mjs --web
+          fi
+
+      - name: Package CloudSSH Local (darwin-arm64)
+        id: local0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cloudssh-local-darwin-arm64
+          path: dist/local/cloudssh-local-darwin-arm64/
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+      - name: Package CloudSSH Local (darwin-amd64)
+        id: local1
+        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cloudssh-local-darwin-amd64
+          path: dist/local/cloudssh-local-darwin-amd64/
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+      - name: Package CloudSSH Local (windows-amd64)
+        id: local2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cloudssh-local-windows-amd64
+          path: dist/local/cloudssh-local-windows-amd64/
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+      - name: Package CloudSSH Local (windows-arm64)
+        id: local3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cloudssh-local-windows-arm64
+          path: dist/local/cloudssh-local-windows-arm64/
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+      - name: Package CloudSSH Local (linux-amd64)
+        id: local4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cloudssh-local-linux-amd64
+          path: dist/local/cloudssh-local-linux-amd64/
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+      - name: Package CloudSSH Local (linux-arm64)
+        id: local5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cloudssh-local-linux-arm64
+          path: dist/local/cloudssh-local-linux-arm64/
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
       - name: Build frontend
+        env:
+          CLOUDSSH_LOCAL_ARTIFACTS: "${{ github.run_id }},${{ steps.local0.outputs.artifact-id }},${{ steps.local1.outputs.artifact-id }},${{ steps.local2.outputs.artifact-id }},${{ steps.local3.outputs.artifact-id }},${{ steps.local4.outputs.artifact-id }},${{ steps.local5.outputs.artifact-id }}"
         run: pnpm run build:frontend
 
       - name: Select browser test profile
@@ -74,6 +158,20 @@ jobs:
       - name: Install Playwright Chromium (reduced test profile)
         if: steps.e2e-profile.outputs.profile == 'chromium'
         run: pnpm exec playwright install --with-deps chromium
+
+      - name: Verify loopback UI, SSH and SFTP with temporary OpenSSH
+        if: steps.e2e-profile.outputs.profile != 'skip'
+        run: |
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo apt-get install -y openssh-server
+          fi
+          sudo mkdir -p /run/sshd
+          if [ "${{ steps.e2e-profile.outputs.profile }}" = chromium ]; then
+            node tests/local-ssh.mjs
+          else
+            node tests/local-ssh.mjs --webkit
+          fi
 
       - name: Browser E2E and accessibility tests
         id: e2e
@@ -95,12 +193,6 @@ jobs:
             test-results/
           retention-days: 7
           if-no-files-found: warn
-
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
-        with:
-          go-version: '1.26.x'
-          cache-dependency-path: tools/rdp-peer/go.sum
 
       - name: Build Windows connector preview (test only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/test'
@@ -126,6 +218,7 @@ jobs:
       contents: read
     outputs:
       tested_sha: ${{ steps.proof.outputs.tested_sha }}
+      tested_run_number: ${{ steps.proof.outputs.tested_run_number }}
     steps:
       # On PRs this is the prospective merge tree, not just the PR's head.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -164,6 +257,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build verified source
+        env:
+          CLOUDSSH_LOCAL_TEST_RUN_NUMBER: ${{ needs.verify-production.outputs.tested_run_number }}
         run: pnpm run build:frontend
       - name: Deploy verified artifact (production)
         env:

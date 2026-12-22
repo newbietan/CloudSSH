@@ -17,10 +17,14 @@ import { CredentialManager } from './credential-manager';
 import { notifyServerRemoved, serverOwnerKey } from './server-removal';
 import { agentSessionDraftKey } from './agent/session-draft';
 import { type AppConfig, isInitialUser } from './app-bootstrap';
-import { copyTextToClipboard } from './clipboard';
+import { bindHostCopy } from './device-card';
+import type { SavedDevice } from './local-vault';
 import { isValidTunnelHostname, maskIPAddress } from './host-display';
 import { getLocale, onLocaleChange, t } from './i18n';
-import { osDisplayName, osIconSvg } from './os-icons';
+import { confirmLocalClose, type LocalDeviceMount, mountLocalDevice } from './local-setup';
+import { supportsLocalDevice } from './local-platform';
+import { BrowserDevices } from './browser-devices';
+import { serverOSIcon } from './os-icons';
 import { parsePort } from './port';
 import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
 import { requestCloudflareSshCertificate } from './cf-ssh-ca';
@@ -214,13 +218,17 @@ export function sortServers<T extends SortableServer>(
  */
 export class ServerList {
   private user: UserInfo;
+  private browserDevices: BrowserDevices;
   private servers: ServerConfig[] = [];
   private rdpProfiles: RdpCard[] = [];
+  private listView: 'all' | 'ssh-picker' = 'all';
   private readonly rdp?: RdpManager;
   private readonly rdpConnector?: RdpConnectorSetup;
   private readonly modalEvents = new AbortController();
   private disposed = false;
   private modalKind: 'ssh' | 'rdp' = 'ssh';
+  private localMount: LocalDeviceMount | null = null;
+  private localModeActive = false;
   private rdpSaving = false;
   private sshSaving = false;
   private savedSshForm: string | null = null;
@@ -269,9 +277,14 @@ export class ServerList {
     onLogout: () => void,
     onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void,
     config: AppConfig,
+    onBrowserConnect: (row: SavedDevice, signal: AbortSignal) => Promise<void>,
     private readonly openRdp?: (id: string) => void,
   ) {
     this.user = user;
+    this.browserDevices = new BrowserDevices(this.modalEvents.signal, () => {
+      this.currentPage = 1;
+      this.renderServerGrid();
+    }, row => onBrowserConnect(row, this.modalEvents.signal));
     this.onLogout = onLogout;
     this.onConnect = onConnect;
     this.sharingEnabled = config.sshSharingEnabled === true;
@@ -283,7 +296,8 @@ export class ServerList {
     const fields = document.querySelector<HTMLFieldSetElement>('#server-rdp-fields');
     if (config.rdpEnabled === true && fields) {
       if (config.rdpConnectorEnabled === true) this.rdpConnector = new RdpConnectorSetup(
-        id => { if (!this.disposed) this.openRdp?.(id); }, () => { void this.fetchRdpProfiles(); }, config.rdpConnectorPreview === true);
+        id => { if (!this.disposed && this.allowWindows) this.openRdp?.(id); },
+        () => { void this.fetchRdpProfiles(); }, config.rdpConnectorPreview === true);
       this.rdp = new RdpManager(fields, () => this.syncModalSubmit(), !!this.rdpConnector,
         row => { if (!this.disposed) this.rdpConnector?.open(row, false); });
     }
@@ -321,6 +335,7 @@ export class ServerList {
     this.shareManager.dispose();
     this.rdp?.dispose();
     this.rdpConnector?.dispose();
+    this.closeLocalDevice(true);
     this.hideModal();
   }
 
@@ -372,7 +387,9 @@ export class ServerList {
   }
 
   /** 用户切回主页或重新展示时调用：先使用内存状态即时重排，再静默拉取后台最新数据同步 */
-  async refresh(): Promise<void> {
+  async refresh(view: 'all' | 'ssh-picker' = 'all'): Promise<void> {
+    this.listView = view;
+    void this.browserDevices.refresh();
     this.renderServerGrid();
     await this.fetchServers();
   }
@@ -519,23 +536,35 @@ export class ServerList {
     }, events);
 
     // Modal 关闭
-    document.getElementById('modal-close-btn')?.addEventListener('click', () => this.hideModal(), events);
-    document.getElementById('modal-backdrop')?.addEventListener('click', () => this.hideModal(), events);
+    const dismiss = async () => {
+      const generation = this.modalGeneration;
+      if (document.getElementById('server-modal')?.classList.contains('local-device-session') &&
+          !await confirmLocalClose()) return;
+      if (this.modalGeneration === generation) this.hideModal();
+    };
+    document.getElementById('modal-close-btn')?.addEventListener('click', dismiss, events);
+    document.getElementById('modal-backdrop')?.addEventListener('click', dismiss, events);
     document.getElementById('server-modal')?.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        this.hideModal();
+        void dismiss();
       }
     }, events);
 
     // Modal 提交与当前表单状态。RDP 字段由 RdpManager 同步。
     const form = document.getElementById('server-form');
     for (const event of ['input', 'change']) form?.addEventListener(event, () => {
+      if (this.localModeActive) {
+        const name = (document.getElementById('server-name') as HTMLInputElement | null)?.value ?? '';
+        const tags = (document.getElementById('server-tags') as HTMLInputElement | null)?.value ?? '';
+        this.localMount?.syncDetails(name, tags);
+        return;
+      }
       if (this.modalKind === 'ssh') this.syncModalSubmit();
     }, events);
     form?.addEventListener('submit', (event) => {
       event.preventDefault();
-      if (this.disposed) return;
+      if (this.disposed || this.localModeActive) return;
       if (this.modalKind === 'rdp') void this.saveRdp();
       else void this.handleSubmit();
     }, events);
@@ -543,7 +572,9 @@ export class ServerList {
       const button = document.getElementById(id);
       button?.addEventListener('click', () => {
         const submit = document.querySelector<HTMLButtonElement>('#server-submit-btn');
-        if (this.rdp && !submit?.disabled && !this.disposed) this.setModalKind(kind);
+        if (this.allowWindows && (!submit?.disabled || this.localModeActive) && !this.disposed && this.modalKind !== kind) {
+          this.setModalKind(kind);
+        }
       }, events);
     }
 
@@ -595,6 +626,9 @@ export class ServerList {
     document
       .getElementById('modal-transport-tab-tunnel')
       ?.addEventListener('click', () => this.setModalTransportMode('cf_tunnel'), events);
+    document.getElementById('modal-transport-tab-local')?.addEventListener('click', () => {
+      this.openLocalDevice();
+    }, events);
     document
       .getElementById('server-jump-host')
       ?.addEventListener('change', () => this.updateRegionControls(), events);
@@ -721,6 +755,12 @@ export class ServerList {
     }
   }
 
+  // Only the terminal's + picker excludes desktops. Background tabs alone must
+  // not change normal User Space. Apply the view before filtering and pagination.
+  private get allowWindows(): boolean {
+    return !!this.rdp && this.listView === 'all';
+  }
+
   private async fetchServers(onList?: () => boolean): Promise<void> {
     await Promise.all([this.fetchList('ssh', onList), this.fetchList('rdp', onList)]);
   }
@@ -728,7 +768,7 @@ export class ServerList {
   fetchRdpProfiles(): Promise<void> { return this.fetchList('rdp'); }
 
   private async fetchList(kind: 'ssh' | 'rdp', onList?: () => boolean): Promise<void> {
-    if (this.disposed || this.listAccessDenied || (kind === 'rdp' && !this.rdp)) return;
+    if (this.disposed || this.listAccessDenied || (kind === 'rdp' && !this.allowWindows)) return;
     if (this.retryOwnerCheck) return this.refreshOnResume('retry');
     const state = this.listState[kind];
     const generation = ++state.generation;
@@ -770,7 +810,9 @@ export class ServerList {
   }
 
   private renderListNotice(): void {
-    const failed = (['ssh', 'rdp'] as const).filter(kind => this.listState[kind].failed);
+    const failed = (['ssh', 'rdp'] as const).filter(kind =>
+      (kind === 'ssh' || this.allowWindows) && this.listState[kind].failed
+    );
     const status = document.getElementById('server-list-status');
     if (!status) return;
     const message = this.listAccessDenied ? t('server.listSessionChanged') : failed.map(kind =>
@@ -804,9 +846,23 @@ export class ServerList {
     this.renderListNotice();
     grid.removeAttribute('aria-busy');
 
-    if (this.servers.length === 0 && this.rdpProfiles.length === 0) {
+    // The device switch must be reachable even with no cloud servers.
+    searchWrapper.classList.toggle('hidden', this.listAccessDenied);
+    const query = this.searchQuery.trim().toLocaleLowerCase();
+    const profiles = this.allowWindows ? this.rdpProfiles : [];
+    const allTags = [...new Set([
+      ...this.servers.flatMap((server) => server.tags || []),
+      ...profiles.flatMap((profile) => profile.tags || []),
+      ...(this.listAccessDenied ? [] : this.browserDevices.tags()),
+    ])].sort((a, b) => a.localeCompare(b));
+    if (this.selectedTag && !allTags.includes(this.selectedTag)) this.selectedTag = '';
+    const devices = this.browserDevices.entries(query, this.selectedTag, this.expiryFilterOnly || this.listAccessDenied);
+    const hasAnyItem = this.servers.length > 0 || profiles.length > 0 || this.browserDevices.hasAny;
+    if (!hasAnyItem && !query) {
       grid.innerHTML = '';
-      searchWrapper.classList.add('hidden');
+      document.getElementById('server-device-filter')?.classList.remove('hidden');
+      clearSearchButton?.classList.add('hidden');
+      tagFilterWrapper?.classList.add('hidden');
       document.getElementById('server-expiry-banner')?.classList.add('hidden');
       this.expiryFilterOnly = false;
       pagination?.classList.add('hidden');
@@ -814,23 +870,18 @@ export class ServerList {
       searchEmptyState.classList.add('hidden');
       searchEmptyState.classList.remove('flex');
       const listed = (s: typeof this.listState.ssh) => s.loaded && !s.failed;
-      const confirmedEmpty = !this.listAccessDenied && listed(this.listState.ssh) && (!this.rdp || listed(this.listState.rdp));
+      const confirmedEmpty = !this.listAccessDenied && !this.browserDevices.hasLocalHost && listed(this.listState.ssh) && (!this.allowWindows || listed(this.listState.rdp));
       emptyState.classList.toggle('hidden', !confirmedEmpty);
       emptyState.classList.toggle('flex', confirmedEmpty);
       return;
     }
 
-    searchWrapper.classList.remove('hidden');
     emptyState.classList.add('hidden');
     emptyState.classList.remove('flex');
     clearSearchButton?.classList.toggle('hidden', this.searchQuery.length === 0);
 
-    const allTags = [...new Set([...this.servers, ...this.rdpProfiles].flatMap((server) => server.tags || []))].sort((a, b) =>
-      a.localeCompare(b)
-    );
     tagFilterWrapper?.classList.toggle('hidden', allTags.length === 0);
     if (tagFilter) {
-      if (this.selectedTag && !allTags.includes(this.selectedTag)) this.selectedTag = '';
       tagFilter.replaceChildren(
         new Option(t('server.allTags'), ''),
         ...allTags.map((tag) => new Option(tag, tag))
@@ -844,22 +895,22 @@ export class ServerList {
     }
 
     const todayIso = localTodayIso();
-    const attentionCount = [...this.servers, ...this.rdpProfiles].filter(
+    const attentionCount = [...this.servers, ...profiles].filter(
       (item) => evaluateExpiryStatus(item.expiry, todayIso, this.remindDaysBefore)?.needsAttention
     ).length;
     this.renderExpiryBanner(attentionCount);
 
     const filteredServers = filterServers(this.servers, this.searchQuery, this.selectedTag);
-    const query = this.searchQuery.trim().toLocaleLowerCase();
-    const windows = this.rdpProfiles.filter((row) =>
+    const windows = profiles.filter((row) =>
       (!this.selectedTag || (row.tags ?? []).includes(this.selectedTag)) &&
       (!query || [row.name, row.host, row.username ?? '', 'Windows Server', 'RDP', ...(row.tags ?? [])].some((value) => value.toLocaleLowerCase().includes(query)))
     );
     const combined = [...filteredServers, ...windows].filter(
       (row) => !this.expiryFilterOnly || evaluateExpiryStatus(row.expiry, todayIso, this.remindDaysBefore)?.needsAttention
     );
-    const entries = sortServers<ServerConfig | RdpCard>(combined, this.sortMode, todayIso)
-      .map(row => 'route' in row ? { kind: 'rdp' as const, row } : { kind: 'ssh' as const, row });
+    const entries = sortServers([...combined, ...devices], this.sortMode, todayIso)
+      .map(row => 'device' in row ? { kind: 'browser' as const, row: row.device }
+        : 'route' in row ? { kind: 'rdp' as const, row } : { kind: 'ssh' as const, row });
     if (entries.length === 0) {
       grid.innerHTML = '';
       pagination?.classList.add('hidden');
@@ -874,13 +925,16 @@ export class ServerList {
 
     const page = paginateServers(entries, this.currentPage, this.pageSize);
     this.currentPage = page.currentPage;
-    grid.innerHTML = page.items.map((entry, index) => entry.kind === 'ssh'
-      ? this.renderServerCard(entry.row, index, this.searchQuery === '', todayIso)
-      : this.renderRdpCard(entry.row, todayIso)).join('');
-
-    // Keep RDP out of all SSH-only card actions, sharing, and jump choices.
-    for (const entry of page.items) {
-      this.bindHostCopy(entry.row.id, entry.row.host);
+    grid.replaceChildren();
+    for (const [index, entry] of page.items.entries()) {
+      if (entry.kind === 'browser') {
+        grid.append(this.browserDevices.card(entry.row));
+        continue;
+      }
+      grid.insertAdjacentHTML('beforeend', entry.kind === 'ssh'
+        ? this.renderServerCard(entry.row, index, this.searchQuery === '', todayIso)
+        : this.renderRdpCard(entry.row, todayIso));
+      bindHostCopy(document.getElementById(`host-badge-${entry.row.id}`), entry.row.host);
       if (entry.kind === 'rdp') {
         const { row } = entry;
         const open = document.querySelector<HTMLButtonElement>(`#rdp-open-${row.id}`);
@@ -943,30 +997,6 @@ export class ServerList {
     grid.innerHTML = Array.from({ length: this.pageSize }, () => skeletonCard).join('');
   }
 
-  /** 渲染服务器名称前的图标：已识别操作系统 → 品牌 SVG，否则回退到默认 dns 图标 */
-  private renderOSIconMarkup(os: string | null | undefined): string {
-    const svg = osIconSvg(os);
-    if (svg) {
-      const label = osDisplayName(os) ?? t('os.linux');
-      return `<span class="server-os-icon shrink-0" title="${this.escapeAttr(label)}">${svg}</span>`;
-    }
-    return `<span class="material-symbols-outlined text-primary shrink-0" style="font-size: 20px; font-variation-settings: 'FILL' 0;">dns</span>`;
-  }
-
-  private bindHostCopy(id: number | string, host: string): void {
-    const badge = document.getElementById(`host-badge-${id}`);
-    badge?.addEventListener('click', async () => {
-      const ok = await copyTextToClipboard(host); // Copy the actual host, never the mask or display port.
-      if (this.disposed) return;
-      const ip = maskIPAddress(host) !== null;
-      if (ok) {
-        badge.classList.add('host-ip-copied');
-        setTimeout(() => badge.classList.remove('host-ip-copied'), 800);
-        notify(t(ip ? 'server.ipCopied' : 'server.hostCopied'), { variant: 'success', duration: 1500 });
-      } else notify(t(ip ? 'server.ipCopyFailed' : 'server.hostCopyFailed'), { variant: 'danger' });
-    });
-  }
-
   private renderHostRow(id: string | number, host: string, port: number | null): string {
     const masked = maskIPAddress(host);
     const display = Number.isInteger(port) && masked && host.includes(':') ? `[${masked}]` : masked ?? host;
@@ -978,7 +1008,7 @@ export class ServerList {
   }
 
   private async openWindowsCard(row: RdpCard, button: HTMLButtonElement): Promise<void> {
-    if (this.disposed || button.disabled) return;
+    if (this.disposed || !this.allowWindows || button.disabled) return;
     if (!row.hasLogin) return this.editRdp(row);
     if (row.route === 'connector' && this.rdpConnector && (!row.connector || ['unbound', 'waiting', 'other_origin'].includes(row.connector.state))) {
       // The user may have closed the installer guide before Windows came online. A stale card must not
@@ -988,7 +1018,7 @@ export class ServerList {
         signal: AbortSignal.any([this.modalEvents.signal, AbortSignal.timeout(4000)]),
       }).then(res => res.ok ? res.json() as Promise<RdpConnector> : undefined).catch(() => undefined);
       button.disabled = false;
-      if (this.disposed || !button.isConnected) return;
+      if (this.disposed || !this.allowWindows || !button.isConnected) return;
       if (connector?.state !== 'online' && connector?.state !== 'offline') {
         this.rdpConnector.open({ ...row, connector: connector ?? row.connector });
         return;
@@ -1099,7 +1129,7 @@ export class ServerList {
     const expiryMarkup = this.renderExpiryMetaRow(row.expiry, todayIso);
     return `<div class="server-card p-5 relative group${expiryMod}" id="rdp-card-${row.id}">
       <div class="flex items-center gap-2 mb-3 min-w-0">
-        ${this.renderOSIconMarkup('windows')}
+        ${serverOSIcon('windows')}
         <h3 class="server-card-title text-sm font-bold text-primary truncate min-w-0 flex-1" title="${this.escapeAttr(row.name)}">${this.escapeHtml(row.name)}</h3>
         <span class="shrink-0 text-[10px] text-muted border border-dim px-2 py-0.5">RDP</span>
       </div>
@@ -1112,11 +1142,11 @@ export class ServerList {
         ${(row.tags ?? []).length ? `<div class="flex flex-wrap gap-1 mt-3">${row.tags.map(tag => `<span class="text-[9px] text-primary border border-[var(--border-strong)] px-1.5 py-0.5">#${this.escapeHtml(tag)}</span>`).join('')}</div>` : ''}
       </div>
       <div class="server-card-actions flex gap-2 pt-3 border-t border-[var(--border)]">
-        <button type="button" id="rdp-open-${row.id}" class="server-connect-button cyber-button text-primary flex-1 min-w-0 py-1.5 px-3 text-xs flex items-center justify-center">${t(row.hasLogin ? 'rdp.open' : 'rdp.complete')}</button>
-        <button type="button" id="rdp-edit-${row.id}" class="cyber-button text-primary px-3" aria-label="${this.escapeAttr(t('rdp.edit'))}">
+        <button type="button" id="rdp-open-${row.id}" class="server-connect-button cyber-button text-primary flex-1 min-w-0 py-1.5 px-3 text-[10px] font-bold tracking-[0.1em] uppercase flex items-center justify-center gap-1">${t(row.hasLogin ? 'rdp.open' : 'rdp.complete')}</button>
+        <button type="button" id="rdp-edit-${row.id}" class="cyber-button text-primary py-1.5 px-3 text-[10px] font-bold tracking-[0.1em] flex items-center justify-center" aria-label="${this.escapeAttr(t('rdp.edit'))}">
           <span class="material-symbols-outlined" aria-hidden="true" style="font-size:14px">edit</span>
         </button>
-        <button type="button" id="rdp-delete-${row.id}" class="cyber-button text-error px-3" aria-label="${this.escapeAttr(t('rdp.remove'))}">
+        <button type="button" id="rdp-delete-${row.id}" class="cyber-button py-1.5 px-3 text-[10px] font-bold tracking-[0.1em] flex items-center justify-center text-error border-[var(--error)] hover:bg-[var(--error)] hover:text-[var(--bg)]" aria-label="${this.escapeAttr(t('rdp.remove'))}">
           <span class="material-symbols-outlined" aria-hidden="true" style="font-size:14px">delete</span>
         </button>
       </div>
@@ -1220,7 +1250,7 @@ export class ServerList {
 
         <div class="flex items-start justify-between gap-2 mb-3">
           <div class="flex items-center gap-2 min-w-0 flex-1">
-            ${this.renderOSIconMarkup(server.os)}
+            ${serverOSIcon(server.os)}
             <h3 class="server-card-title text-sm font-bold text-primary tracking-[0.05em] truncate min-w-0" title="${this.escapeAttr(server.name)}">${this.escapeHtml(server.name)}</h3>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
@@ -1417,6 +1447,7 @@ export class ServerList {
 
   private setModalKind(kind: 'ssh' | 'rdp', focus = true): void {
     this.resetKeyPicker?.();
+    this.closeLocalDevice();
     this.modalKind = kind;
     const ssh = document.querySelector<HTMLFieldSetElement>('#server-ssh-fields');
     const rdp = document.querySelector<HTMLFieldSetElement>('#server-rdp-fields');
@@ -1478,7 +1509,7 @@ export class ServerList {
     const submit = document.querySelector<HTMLButtonElement>('#server-submit-btn');
     if (submit) submit.disabled = this.modalKind === 'rdp'
       ? this.rdpSaving || !this.rdp?.canSubmit
-      : this.sshSaving || !this.hasSshChanges();
+      : this.localModeActive || this.sshSaving || !this.hasSshChanges();
   }
 
   private async saveRdp(): Promise<void> {
@@ -1487,10 +1518,10 @@ export class ServerList {
     const generation = this.modalGeneration;
     this.rdpSaving = submit.disabled = true;
     try {
-      const saved = await this.rdp.save();
+      const { profile, checkConnector } = await this.rdp.save();
       if (!this.disposed && generation === this.modalGeneration) {
         this.hideModal();
-        if (saved.revision === 1) this.rdpConnector?.open(saved);
+        if (checkConnector) this.rdpConnector?.open(profile);
       }
       await this.fetchRdpProfiles();
     } catch (error) {
@@ -1515,7 +1546,9 @@ export class ServerList {
     this.savedSshForm = null;
     this.rdp?.reset();
     this.setModalKind('ssh', false);
-    document.getElementById('server-kind-switch')?.classList.toggle('hidden', !this.rdp || mode !== 'add');
+    document.getElementById('modal-transport-tab-local')?.toggleAttribute('hidden',
+      mode !== 'add' || !supportsLocalDevice());
+    document.getElementById('server-kind-switch')?.classList.toggle('hidden', !this.allowWindows || mode !== 'add');
     this.editingServerId = mode === 'edit' && server ? server.id : null;
     this.editingOriginalAuthMethod = mode === 'edit' && server ? server.auth_method : null;
     this.editingOriginalCredentialId =
@@ -1672,6 +1705,7 @@ export class ServerList {
   }
 
   hideModal(): void {
+    this.closeLocalDevice();
     this.modalGeneration++;
     this.resetKeyPicker?.();
     for (const input of document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
@@ -1696,10 +1730,90 @@ export class ServerList {
     this.modalFallbackCredentialName = null;
   }
 
+  private selectTransportTab(mode: 'direct' | 'cf_tunnel' | 'local'): void {
+    for (const [id, transport] of [['direct', 'direct'], ['tunnel', 'cf_tunnel'], ['local', 'local']]) {
+      const button = document.getElementById('modal-transport-tab-' + id);
+      button?.classList.toggle('auth-tab-active', transport === mode);
+      button?.setAttribute('aria-pressed', String(transport === mode));
+    }
+  }
+
+  private openLocalDevice(): void {
+    const tab = document.getElementById('modal-transport-tab-local');
+    if (!tab || tab.hidden || !supportsLocalDevice() || this.localModeActive || this.disposed || this.sshSaving ||
+        this.modalKind !== 'ssh' || this.editingServerId !== null) return;
+    const modal = document.getElementById('server-modal')!;
+    const ssh = document.querySelector<HTMLFieldSetElement>('#server-ssh-fields')!;
+    const local = document.getElementById('server-local-device')!;
+    // Keep Name & Tags and the transport tab strip in the exact same top position
+    // across Direct, Cloudflare Tunnel and Local Devices.
+    this.resetKeyPicker?.();
+    const identity = ssh.querySelector<HTMLElement>('.server-identity-fields')!;
+    const selector = document.getElementById('server-transport-selector')!;
+    const fields = modal.querySelector<HTMLElement>('.server-modal-fields')!;
+    const panel = modal.querySelector<HTMLElement>('.server-modal-panel')!;
+    const strip = selector.getBoundingClientRect();
+    const reuse = Boolean(this.localMount?.isOnline());
+    modal.style.setProperty('--local-tab-width', `${strip.width}px`);
+    modal.style.setProperty('--local-start-height', `${panel.getBoundingClientRect().height}px`);
+    local.prepend(identity, selector);
+    local.hidden = false;
+    ssh.disabled = true;
+    ssh.classList.add('hidden');
+    modal.classList.add('local-device-mode');
+    if (!reuse) modal.classList.add('local-device-pending');
+    fields.scrollTop = 0;
+    this.localModeActive = true;
+    this.selectTransportTab('local');
+    const name = (document.getElementById('server-name') as HTMLInputElement | null)?.value ?? '';
+    const tags = (document.getElementById('server-tags') as HTMLInputElement | null)?.value ?? '';
+    if (reuse && this.localMount) {
+      this.localMount.resetForm();
+      this.localMount.syncDetails(name, tags);
+    } else {
+      this.localMount?.dispose();
+      this.localMount = mountLocalDevice(document.getElementById('server-local-content')!, modal, 'add', {
+        initialDetails: { name, tags },
+      });
+      this.localMount.onSessionsEmpty(() => {
+        if (!this.localModeActive && !this.localMount?.hasActiveSessions()) {
+          this.localMount?.dispose();
+          this.localMount = null;
+        }
+      });
+    }
+    this.syncModalSubmit();
+    tab.focus({ preventScroll: true });
+  }
+
+  private closeLocalDevice(force = false): void {
+    if (this.localModeActive) {
+      this.localModeActive = false;
+      const ssh = document.querySelector<HTMLFieldSetElement>('#server-ssh-fields')!;
+      const local = document.getElementById('server-local-device')!;
+      const identity = local.querySelector<HTMLElement>('.server-identity-fields');
+      const selector = document.getElementById('server-transport-selector');
+      if (identity) ssh.prepend(identity);
+      if (selector) ssh.querySelector('[aria-labelledby="server-transport-label"]')!.prepend(selector);
+      local.hidden = true;
+      const modal = document.getElementById('server-modal')!;
+      modal.classList.remove('local-device-mode', 'local-device-pending', 'local-device-session', 'local-device-dialog');
+      modal.style.removeProperty('--local-start-height');
+      modal.style.removeProperty('--local-tab-width');
+      ssh.classList.remove('hidden');
+      ssh.disabled = false;
+      this.selectTransportTab(this.modalTransportMode);
+    }
+    if (force || !this.localMount?.hasActiveSessions()) {
+      this.localMount?.dispose();
+      this.localMount = null;
+    }
+  }
+
   private setModalTransportMode(mode: 'direct' | 'cf_tunnel'): void {
+    this.closeLocalDevice();
     this.modalTransportMode = mode;
-    const directTab = document.getElementById('modal-transport-tab-direct');
-    const tunnelTab = document.getElementById('modal-transport-tab-tunnel');
+    this.selectTransportTab(mode);
     const jumpSection = document.getElementById('server-jump-host-section');
     const regionSection = document.getElementById('server-region-section');
     const cfAccessSection = document.getElementById('server-cf-access-section');
@@ -1708,9 +1822,6 @@ export class ServerList {
     const hostField = document.getElementById('server-host-field');
     const portField = document.getElementById('server-port-field');
     const portInput = document.getElementById('server-port') as HTMLInputElement | null;
-
-    directTab?.classList.toggle('auth-tab-active', mode === 'direct');
-    tunnelTab?.classList.toggle('auth-tab-active', mode === 'cf_tunnel');
 
     const isTunnel = mode === 'cf_tunnel';
     if (isTunnel) {
@@ -2036,6 +2147,7 @@ export class ServerList {
   }
 
   private async handleSubmit(): Promise<void> {
+    if (this.localModeActive) return;
     if (this.listAccessDenied) return;
     const generation = this.modalGeneration;
     const editingServerId = this.editingServerId;

@@ -4,6 +4,8 @@
  * 通用 Linux 回退图标为自定义终端符号。
  */
 
+import { isDetectedOS } from '../../src/os-key';
+
 interface OSIcon {
   path: string;
   hex: string;
@@ -137,7 +139,7 @@ const OS_DISPLAY_NAMES: Record<string, string> = {
  * 返回操作系统品牌原色 SVG 图标字符串；未识别时返回 null（由调用方回退到默认图标）。
  */
 export function osIconSvg(os: string | null | undefined): string | null {
-  if (!os) return null;
+  if (!isDetectedOS(os)) return null;
   const key = OS_ICON_ALIASES[os] ?? os;
   const icon = OS_ICONS[key];
   if (!icon) return null;
@@ -146,6 +148,16 @@ export function osIconSvg(os: string | null | undefined): string | null {
 }
 
 export function osDisplayName(os: string | null | undefined): string | null {
-  if (!os) return null;
+  if (!isDetectedOS(os)) return null;
   return OS_DISPLAY_NAMES[os] ?? null;
+}
+
+/** Only brand SVGs and display names from the bundled allowlist reach card markup. */
+export function serverOSIcon(os: string | null | undefined): string {
+  const svg = osIconSvg(os);
+  const label = osDisplayName(os);
+  if (svg && label) {
+    return `<span class="server-os-icon shrink-0" title="${label}">${svg}</span>`;
+  }
+  return `<span class="material-symbols-outlined text-primary shrink-0" style="font-size: 20px; font-variation-settings: 'FILL' 0;" aria-hidden="true">dns</span>`;
 }

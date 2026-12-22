@@ -4,9 +4,13 @@ import { ExpiryReminderPanel } from './expiry-reminders';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
 import { ConnectionForm } from './auth-form';
+import { loadKnownHost } from './known-hosts';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
+import { initLocalFrame, LOCAL_APP } from './local-session';
+import { savedLogin, showLocalInventory } from './local-device-form';
+import { initLocalSetup, registerLocalSessionHandler } from './local-setup';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
 import { ServerList } from './server-list';
@@ -318,6 +322,9 @@ function showAuthSection(): boolean {
   document.getElementById('server-modal')!.classList.add('hidden');
   document.getElementById('server-modal')!.classList.remove('flex');
 
+  document.getElementById('local-anonymous-btn')?.classList.toggle('hidden',
+    appConfig.githubAuthRequired || (appConfig.authMode === 'password' &&
+      (appConfig.passwordHashInvalid || !appConfig.passwordAuth)));
   // 匿名模式/退出登录：隐藏 AI Agent 按钮（桌面分段条与移动端菜单）
   document.getElementById('agent-toggle-btn')?.classList.add('hidden');
   document.getElementById('mobile-agent-btn')?.classList.add('hidden');
@@ -397,7 +404,23 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
     (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => {
       showTerminalFromServer(wsUrl, serverName, hostInfo);
     },
-    config, id => { void rdpWorkspace?.open(id); }
+    config, async (row, signal) => {
+      const login = await savedLogin(row);
+      if (!login || signal.aborted || !isLoggedIn) return;
+      const { host, port, username, authMethod } = row;
+      let known;
+      try { known = await loadKnownHost(host, port, true); }
+      catch { notify(t('local.storageError'), { variant: 'danger' }); return; }
+      if (signal.aborted || !isLoggedIn) return;
+      const { terminal, tab } = showTerminalWithNewTab(row.name || `${username}@${host}`, { host, port, username });
+      try {
+        await terminal.connect({
+          host, port, username, authMethod, password: login.password, privateKey: login.privateKey,
+          expectedFingerprint: known?.fingerprint, expectedHostKeyType: known?.keyType,
+          locationHint: row.region,
+        });
+      } catch { getTabManager().closeTab(tab.id); }
+    }, id => { void rdpWorkspace?.open(id); }
   );
 }
 
@@ -415,7 +438,7 @@ function showConnectionPageConfirmed(): void {
     requestAnimationFrame(() => {
       userThemeSegmentedControl?.refresh();
     });
-    void serverList?.refresh();
+    void serverList?.refresh(tabManager?.hasAnyTab() ? 'ssh-picker' : 'all');
   } else {
     showAuthSection();
   }
@@ -1010,6 +1033,12 @@ function finishAppLoading(): void {
 }
 
 async function init(): Promise<void> {
+  if (LOCAL_APP && location.pathname === '/saved') {
+    initI18n();
+    restoreTheme();
+    await showLocalInventory();
+    return;
+  }
   if (!window.crossOriginIsolated && location.search === '?signin') history.replaceState(null, '', '/' + location.hash);
   if (rdpEntryId()) {
     // The Worker already authenticated this page and checked profile ownership. The iframe,
@@ -1061,6 +1090,10 @@ async function init(): Promise<void> {
   initMobileDrawerButtons();
 
   document.addEventListener('cloudssh:active-terminal-change', () => {
+    const host = tabManager?.getActiveTab()?.hostInfo;
+    // Browser-only cards have no cloud server ID. An unbound terminal still
+    // uses the ordinary account menu until it has a concrete connection target.
+    mcpManager.setTerminalAvailable(!host || (!!host.serverId && !host.isLocal));
     snippetManager.close();
     syncDrawerSegmentedControl();
   });
@@ -1090,6 +1123,20 @@ async function init(): Promise<void> {
     copyrightYearSpan.textContent = new Date().getFullYear().toString();
   }
 
+  if (LOCAL_APP) {
+    // No cloud auth, route parsing, service worker, deep links or credential import on loopback.
+    initLocalFrame();
+    appConfig = { authMode: 'anonymous', githubAuthEnabled: false,
+      githubAuthRequired: false, turnstileEnabled: false };
+    showAuthSection();
+    const title = document.querySelector<HTMLElement>('.auth-connection-title')!;
+    title.dataset.i18n = 'local.title';
+    title.textContent = t('local.title');
+    document.title = 'CloudSSH Local';
+    finishAppLoading();
+    return;
+  }
+
   const shareToken = takeShareTokenFromLocation();
   if (shareToken) {
     renderShareLanding(shareToken, showSharedTerminal);
@@ -1116,6 +1163,19 @@ async function init(): Promise<void> {
   consumeAdminSetupRoute();
   window.addEventListener('hashchange', consumeAdminSetupRoute);
 
+  registerLocalSessionHandler(session => {
+    const hostInfo: SSHHostInfo = {
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      isLocal: true,
+    };
+    const { terminal } = showTerminalWithNewTab(session.label, hostInfo);
+    terminal.mount();
+    terminal.connectWithWebSocket(session.socket, hostInfo);
+  });
+
+  initLocalSetup();
   const loadingStatus = document.getElementById('app-loading-status')!;
   const loadingError = document.getElementById('app-loading-error')!;
   const retryButton = document.getElementById('app-loading-retry') as HTMLButtonElement;

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { normalizeAIBaseUrl } from '../../../src/ai-endpoint';
 import { APP_VERSION } from '../../../src/version';
-import { getAIRequestHeaders } from '../../../src/worker/agent/ai-request-headers';
+import { distillMemory } from '../../../src/worker/agent/memory';
+import { MEMORY_FORMAT } from '../../../src/worker/agent/prompt';
 import { ResponsesClient } from '../../../src/worker/agent/responses-client';
+import { retryAfterMs } from '../../../src/worker/agent/responses-errors';
 import { AGENT_TOOLS, parseToolArguments } from '../../../src/worker/agent/tools';
 import { aiConfig, functionCall, responseObject, sse } from './responses-fixtures';
 
@@ -12,14 +14,6 @@ const request = { input: [{ role: 'user' as const, content: 'Inspect' }], instru
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('Responses protocol and execution boundary', () => {
-  it('returns fresh default AI request headers with the current app version', () => {
-    const first = getAIRequestHeaders();
-    const second = getAIRequestHeaders();
-    expect(first).toEqual({ 'User-Agent': `CloudSSH/${APP_VERSION}` });
-    expect(second).toEqual(first);
-    expect(second).not.toBe(first);
-  });
-
   it.each(['checkpoint', 'memory'] as const)('identifies CloudSSH on %s requests', async purpose => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(responseObject('ok')));
     await new ResponsesClient(aiConfig).create(
@@ -173,13 +167,6 @@ describe('Responses protocol and execution boundary', () => {
     await expect(new ResponsesClient(aiConfig).create(request, new AbortController().signal)).rejects.toMatchObject({ code: 'responses_invalid' });
   });
 
-  it('rejects incomplete function items and legacy payloads', async () => {
-    const mock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response: responseObject('resp_1', '', [{ ...functionCall(), status: 'in_progress' } as any]) }]));
-    await expect(new ResponsesClient(aiConfig).create(request, new AbortController().signal)).rejects.toThrow();
-    mock.mockResolvedValue(sse([{ choices: [{ delta: { content: 'old format' } }] }]));
-    await expect(new ResponsesClient(aiConfig).create(request, new AbortController().signal)).rejects.toThrow();
-  });
-
   it('blocks redirects and never exposes upstream error bodies/keys', async () => {
     const mock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(aiConfig.api_key, { status: 302 }));
     await expect(new ResponsesClient(aiConfig).create(request, new AbortController().signal)).rejects.toMatchObject({ code: 'responses_redirect' });
@@ -219,31 +206,6 @@ describe('Responses protocol and execution boundary', () => {
     expect(sent).not.toHaveProperty('previous_response_id');
   });
 
-  it('treats HTTP failures uniformly without exposing provider bodies', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('SECRET_PROVIDER_BODY', { status: 400 }));
-    await expect(new ResponsesClient(aiConfig).create(request, new AbortController().signal)).rejects.toMatchObject({ code: 'responses_http', message: 'responses_http' });
-  });
-
-  it('preserves complete native reasoning and messages for replay without exposing reasoning as text', async () => {
-    const body = responseObject('resp_1', 'Visible', [functionCall()]);
-    (body.output as any[]).unshift({ type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'PRIVATE' }] });
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response: body }]));
-    const onText = vi.fn();
-    const result = await new ResponsesClient(aiConfig).create(request, new AbortController().signal, onText);
-    expect(result.output).toEqual(body.output);
-    expect(result.text).toBe('Visible');
-    expect(onText).not.toHaveBeenCalled();
-  });
-
-  it('accepts reasoning items with empty or optional summary from compatible providers without breaking tool flow', async () => {
-    const body = responseObject('resp_1', 'Ready', [functionCall()]);
-    (body.output as any[]).unshift({ type: 'reasoning', id: 'rs_openrouter', summary: [] });
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response: body }]));
-    const result = await new ResponsesClient(aiConfig).create(request, new AbortController().signal);
-    expect(result.calls).toHaveLength(1);
-    expect(result.output.some(item => item.type === 'reasoning')).toBe(true);
-  });
-
   it('handles terminal data: [DONE] frame and unknown proxy SSE events gracefully', async () => {
     const body = responseObject('resp_1', '服务器硬件正常。');
     // 模拟网关在 completed 之后甚至粘包发来 data: [DONE]
@@ -262,30 +224,6 @@ describe('Responses protocol and execution boundary', () => {
     const result = await new ResponsesClient(aiConfig).create(request, new AbortController().signal, onText);
     expect(result.text).toBe('服务器硬件正常。');
     expect(onText).toHaveBeenCalledWith('服务器硬件正常。');
-  });
-
-  it('normalizes tool call identifier across call_id, callId, and id formats and accepts omitted item status', async () => {
-    const body = {
-      id: 'resp_call_id',
-      status: 'completed',
-      output: [
-        {
-          type: 'function_call',
-          callId: 'call_camel_case',
-          name: 'execute_command',
-          arguments: '{"command":"df -h","timeout_ms":null}',
-          // 故意不传 item.status，模拟 OpenRouter / 第三方服务商常见返回
-        },
-      ],
-      usage: { input_tokens: 100.5, output_tokens: 20.2, total_tokens: 120.7,
-        output_tokens_details: { reasoning_tokens: 30 } }, // 浮点数与倒挂元数据容错
-    };
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response: body }]));
-    const result = await new ResponsesClient(aiConfig).create(request, new AbortController().signal);
-    expect(result.calls).toHaveLength(1);
-    expect(result.calls[0].call_id).toBe('call_camel_case');
-    expect(result.calls[0].status).toBe('completed');
-    expect(result.usage?.input_tokens).toBe(101);
   });
 
   it('does not execute calls alongside a model refusal', async () => {
@@ -336,5 +274,338 @@ describe('Responses protocol and execution boundary', () => {
     }
     expect(() => parseToolArguments('unknown', '{}')).toThrow();
     expect(() => parseToolArguments('docker_manage', '{"action":"logs","target":null,"options":null}')).toThrow();
+  });
+});
+
+describe('Native stateless Responses compatibility & capability fallback', () => {
+  const compatReq = { ...request, instructions: 'Stable instructions', prompt_cache_key: 'cache-example' };
+  const signal = () => new AbortController().signal;
+  const complete = () => sse([{ type: 'response.completed', response: responseObject('resp_done') }]);
+  const unsupported = (param: string, message = `Unsupported parameter: ${param}`) =>
+    new Response(JSON.stringify({ error: { code: 'unsupported_parameter', param, message } }), { status: 400 });
+
+  it('preserves standard opaque reasoning, content, status and assistant phase without exposing reasoning', async () => {
+    const body: any = responseObject('resp_native', 'Visible only');
+    body.output[0].phase = 'final_answer';
+    body.output.unshift({ type: 'reasoning', id: 'rs_native', summary: [], status: 'completed',
+      encrypted_content: 'OPAQUE_REASONING', content: [{ type: 'reasoning_text', text: 'PRIVATE_REASONING' }] });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response: body }]));
+    const text = vi.fn();
+    const result = await new ResponsesClient(aiConfig).create(compatReq, signal(), text);
+    expect(result.output).toEqual(body.output);
+    expect(result.text).toBe('Visible only');
+    expect(text).not.toHaveBeenCalled();
+  });
+
+  it('does not fabricate item IDs, keeps callId alias with completed status, and rejects malformed items', async () => {
+    const body: any = responseObject('resp_no_item_ids', 'Done');
+    delete body.output[0].id;
+    body.output.unshift({ type: 'reasoning', summary: [], encrypted_content: 'opaque' },
+      { type: 'function_call', callId: 'actual-call', name: 'list_processes', arguments: '{}' });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response: body }]));
+    const result = await new ResponsesClient(aiConfig).create(compatReq, signal());
+    expect(result.output.every(item => !('id' in item))).toBe(true);
+    expect(result.calls[0].call_id).toBe('actual-call');
+    expect(result.calls[0].status).toBe('completed');
+
+    for (const item of [
+      { ...functionCall(), call_id: undefined },
+      { ...functionCall(), status: 'failed' },
+      { ...functionCall(), status: 'in_progress' },
+      { type: 'reasoning', id: 'rs_bad', summary: [], encrypted_content: { unsafe: true } },
+    ]) {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed',
+        response: responseObject('resp_bad', '', [item as any]) }]));
+      await expect(new ResponsesClient(aiConfig).create(compatReq, signal())).rejects.toMatchObject({ code: 'responses_invalid' });
+    }
+  });
+
+  it('permits bounded continuation of opaque reasoning at token limit and accepts JSON/SSE MIME types while rejecting legacy payloads', async () => {
+    const body: any = responseObject('resp_limit', '', [functionCall()]);
+    body.status = 'incomplete';
+    body.incomplete_details = { reason: 'max_output_tokens' };
+    body.output.unshift({ type: 'reasoning', id: 'rs_limit', summary: [], encrypted_content: 'opaque' });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.incomplete', response: body }]));
+    const partial = await new ResponsesClient(aiConfig).create({ ...compatReq, allowIncomplete: true }, signal());
+    expect(partial.status).toBe('incomplete');
+    expect(partial.calls).toEqual([]);
+    expect(partial.output).toHaveLength(1);
+
+    fetch.mockResolvedValue(new Response(JSON.stringify(responseObject('resp_json')),
+      { headers: { 'Content-Type': 'Application/JSON; charset=utf-8' } }));
+    expect((await new ResponsesClient(aiConfig).create(compatReq, signal())).text).toBe('Complete.');
+    const streamed = complete();
+    streamed.headers.set('Content-Type', 'Text/Event-Stream; charset=utf-8');
+    fetch.mockResolvedValue(streamed);
+    expect((await new ResponsesClient(aiConfig).create(compatReq, signal())).text).toBe('Complete.');
+
+    fetch.mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: 'legacy' } }] }),
+      { headers: { 'Content-Type': 'application/json' } }));
+    await expect(new ResponsesClient(aiConfig).create(compatReq, signal())).rejects.toThrow();
+    fetch.mockResolvedValue(sse([{ choices: [{ delta: { content: 'legacy' } }] }]));
+    await expect(new ResponsesClient(aiConfig).create(compatReq, signal())).rejects.toThrow();
+  });
+
+  it('returns format error without retrying a rejected leading instruction and ignores unrelated role failures', async () => {
+    for (const { status, body } of [
+      { status: 400, body: { error: { code: 'unsupported_value', param: 'input[0].role' } } },
+      { status: 422, body: { error: { code: 'invalid_value', param: 'input.0.role', message: "Invalid value: 'developer'. Supported values are user and assistant." } } },
+      { status: 400, body: { error: { message: 'Unsupported role: developer' } } },
+      { status: 400, body: { detail: 'Unsupported role: developer. The gateway does not store prompts.' } },
+      { status: 400, body: { error: { type: 'unsupported_value', param: 'input[0].role' } } },
+      { status: 400, body: { error: { code: 'missing_required_parameter', param: 'instructions' } } },
+      { status: 422, body: { detail: 'Instructions are required.' } },
+    ]) {
+      const fetch = vi.spyOn(globalThis, 'fetch');
+      fetch.mockReset().mockResolvedValue(Response.json(body, { status }));
+      await expect(new ResponsesClient(aiConfig).create(compatReq, signal())).rejects.toMatchObject({
+        code: 'responses_instruction_format', status,
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const initial = JSON.parse(fetch.mock.calls[0][1]!.body as string);
+      expect(initial.input).toEqual([{ role: 'developer', content: compatReq.instructions }, ...compatReq.input]);
+      expect(initial).not.toHaveProperty('instructions');
+    }
+
+    for (const { status, ...error } of [
+      { status: 400, code: 'unsupported_value', param: 'input[1].role', message: 'Unsupported role: developer' },
+      { status: 400, code: 'unsupported_parameter', param: 'instructions', message: 'Unknown parameter: instructions' },
+      { status: 400, code: 'context_length_exceeded', param: 'input[0].role', message: 'Unsupported role: developer' },
+      { status: 401, code: 'unsupported_value', param: 'input[0].role', message: 'Unsupported role: developer' },
+      { status: 400, code: 'invalid_request_error', param: 'input', message: 'example text: Instructions are required.' },
+    ]) {
+      const fetch = vi.spyOn(globalThis, 'fetch');
+      fetch.mockReset().mockResolvedValue(Response.json({ error }, { status }));
+      await expect(new ResponsesClient(aiConfig).create(compatReq, signal())).rejects.toMatchObject({ code: 'responses_http', status });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('does not learn optional parameters from unrelated prose, and omits only explicitly named options', async () => {
+    for (const error of [
+      { detail: 'Unsupported file type in the vector store.' },
+      { message: 'The vector store is not supported.' },
+      { message: 'invalid_request_error: The vector store is not supported.' },
+      { message: 'json: unknown field "store-metadata"' },
+      { message: 'Unknown parameter: store.metadata' },
+      { message: 'invalid_request_error: store-metadata is not supported' },
+      { type: 'unsupported_parameter', param: 'store' },
+      { param: 'input[1].role', message: 'Unsupported role. Do not include extra messages.' },
+    ]) {
+      const fetch = vi.spyOn(globalThis, 'fetch');
+      fetch.mockReset()
+        .mockResolvedValueOnce(Response.json(error, { status: 400 }))
+        .mockResolvedValueOnce(complete());
+      const client = new ResponsesClient(aiConfig);
+      await expect(client.create(compatReq, signal())).rejects.toMatchObject({ code: 'responses_http' });
+      expect(fetch).toHaveBeenCalledOnce();
+      await client.create(compatReq, signal());
+      expect(fetch.mock.calls[1][1]?.body).toBe(fetch.mock.calls[0][1]?.body);
+    }
+
+    for (const message of [
+      "Unknown parameter: 'include'. See instructions for supported parameters.",
+      "The parameter 'include' is not supported.",
+      "This endpoint does not support the 'include' parameter.",
+      'invalid_request_error: invalid_request_error: include is not supported',
+      'json: unknown field "include"',
+    ]) {
+      const fetch = vi.spyOn(globalThis, 'fetch');
+      fetch.mockReset()
+        .mockResolvedValueOnce(Response.json({ error: { message } }, { status: 422 }))
+        .mockResolvedValueOnce(complete());
+      await new ResponsesClient(aiConfig).create(compatReq, signal());
+      const [original, retry] = fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+      expect(original).toHaveProperty('include');
+      delete original.include;
+      expect(retry).toEqual(original);
+    }
+  });
+
+  it('keeps streaming failures unretried, keeps auxiliary prompts distinct, and isolates committed omissions by purpose', async () => {
+    const streamFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([
+      { type: 'response.output_text.delta', delta: 'Partial' },
+      { type: 'error', error: { code: 'unsupported_value', param: 'input[0].role' } },
+    ]));
+    const onText = vi.fn();
+    await expect(new ResponsesClient(aiConfig).create(compatReq, signal(), onText)).rejects.toMatchObject({
+      code: 'responses_failed', diagnostics: { stage: 'stream' },
+    });
+    expect(streamFetch).toHaveBeenCalledTimes(1);
+    expect(onText).toHaveBeenCalledExactlyOnceWith('Partial');
+
+    const auxFetch = vi.spyOn(globalThis, 'fetch');
+    auxFetch.mockReset()
+      .mockResolvedValueOnce(Response.json({ detail: 'Instructions are required' }, { status: 400 }))
+      .mockResolvedValueOnce(complete());
+    const auxClient = new ResponsesClient(aiConfig);
+    await expect(auxClient.create({ ...compatReq, purpose: 'checkpoint', stream: false }, signal()))
+      .rejects.toMatchObject({ code: 'responses_http' });
+    await auxClient.create(compatReq, signal());
+    const [checkpoint, main] = auxFetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+    expect(checkpoint.instructions).toBe(compatReq.instructions);
+    expect(main.input[0]).toEqual({ role: 'developer', content: compatReq.instructions });
+
+    const bodies: any[] = [];
+    let call = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(JSON.parse(init!.body as string));
+      call++;
+      if (call === 1) return unsupported('prompt_cache_key');
+      if (call === 2) return Response.json({ error: { code: 'invalid_request_error', message: 'other failure' } }, { status: 400 });
+      if (call === 3) return complete();
+      if (call === 4) return unsupported('include');
+      if (call === 5) return Response.json(responseObject('resp_cp', 'summary'));
+      return complete();
+    });
+    const client = new ResponsesClient(aiConfig);
+    await expect(client.create(compatReq, signal())).rejects.toMatchObject({ code: 'responses_http', status: 400 });
+    await client.create(compatReq, signal());
+    expect(bodies[0]).toHaveProperty('prompt_cache_key');
+    expect(bodies[1]).not.toHaveProperty('prompt_cache_key');
+    expect(bodies[2]).toHaveProperty('prompt_cache_key');
+    await client.create({ ...compatReq, purpose: 'checkpoint', stream: false, tools: undefined }, signal());
+    expect(bodies[3]).toHaveProperty('include');
+    expect(bodies[4]).not.toHaveProperty('include');
+    await client.create(compatReq, signal());
+    expect(bodies[5]).toHaveProperty('include');
+  });
+
+  it('learns unsupported options per client with fresh idempotency keys, bounds corrections to 6, and handles schema/store fallbacks', async () => {
+    const bodies: any[] = [];
+    const keys: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(JSON.parse(init!.body as string));
+      keys.push((init!.headers as Record<string, string>)['Idempotency-Key']);
+      if (bodies.length === 1) return unsupported('prompt_cache_key');
+      if (bodies.length === 2) return unsupported('tools[0].strict');
+      return complete();
+    });
+    const client = new ResponsesClient(aiConfig);
+    await client.create(compatReq, signal());
+    await client.create(compatReq, signal());
+    expect(bodies[0].tools[0].strict).toBe(true);
+    expect(bodies[3]).not.toHaveProperty('prompt_cache_key');
+    expect(bodies[3].tools.every((tool: any) => !('strict' in tool))).toBe(true);
+    expect(new Set(keys.slice(0, 3)).size).toBe(3);
+    expect(AGENT_TOOLS.every(tool => tool.strict)).toBe(true);
+    await new ResponsesClient(aiConfig).create(compatReq, signal());
+    expect(bodies[4]).toHaveProperty('prompt_cache_key');
+
+    // Six distinct unsupported options (incl. store -> omitted, never flipped true)
+    const options = ['store', 'prompt_cache_key', 'include', 'parallel_tool_calls', 'tool_choice', 'tools[0].strict'];
+    let idx = 0;
+    const seqFetch = vi.spyOn(globalThis, 'fetch');
+    seqFetch.mockReset().mockImplementation(async () =>
+      idx < options.length ? unsupported(options[idx++]) : complete());
+    await new ResponsesClient(aiConfig).create(compatReq, signal());
+    expect(seqFetch).toHaveBeenCalledTimes(7);
+    const final = JSON.parse(seqFetch.mock.calls[6][1]!.body as string);
+    expect(final).not.toHaveProperty('store');
+    expect(final.tools[0]).not.toHaveProperty('strict');
+
+    // Already-absent option stops after 2 attempts
+    const loopFetch = vi.spyOn(globalThis, 'fetch');
+    loopFetch.mockReset().mockImplementation(async () => unsupported('prompt_cache_key'));
+    await expect(new ResponsesClient(aiConfig).create(compatReq, signal())).rejects.toMatchObject({ status: 400 });
+    expect(loopFetch).toHaveBeenCalledTimes(2);
+
+    // Essential fields / unrelated errors never downgrade
+    for (const [code, param, message] of [
+      ['invalid_request_error', 'model', 'invalid request'],
+      ['context_length_exceeded', 'prompt_cache_key', 'unsupported prompt_cache_key'],
+      ['unsupported_parameter', 'tools', 'tools not supported'],
+      ['invalid_api_key', 'prompt_cache_key', 'unsupported prompt_cache_key'],
+      ['unsupported_value', 'max_output_tokens', 'maximum is 4096'],
+    ]) {
+      const f = vi.spyOn(globalThis, 'fetch');
+      f.mockReset().mockResolvedValue(Response.json({ error: { code, param, message } }, { status: 400 }));
+      await expect(new ResponsesClient(aiConfig).create(compatReq, signal())).rejects.toMatchObject({ code: 'responses_http', status: 400 });
+      expect(f).toHaveBeenCalledTimes(1);
+    }
+
+    // JSON schema fallback for auxiliary memory
+    const output = JSON.stringify({
+      workLog: { mode: 'create', title: 'Inspect Linux', summary: 'Linux inspected' },
+      knowledge: [{ action: 'set', category: 'config', key: 'os_name', value: 'Linux' }],
+    });
+    const memFetch = vi.spyOn(globalThis, 'fetch');
+    memFetch.mockReset().mockResolvedValueOnce(unsupported('text.format'))
+      .mockImplementation(async () => Response.json(responseObject('memory', output)));
+    const memRes = await distillMemory({ ...aiConfig, max_output_tokens: 1024 },
+      { taskId: 'task-1', goal: 'Inspect Linux', conversation: 'Linux inspected', locale: 'en-US', timezone: 'UTC' },
+      { workLogs: [], knowledge: [], revision: 4 }, signal());
+    expect(memRes).toMatchObject({ expectedRevision: 4, knowledge: [{ key: 'os_name', value: 'Linux' }] });
+    const retryMem = JSON.parse(memFetch.mock.calls[1][1]!.body as string);
+    expect(retryMem).not.toHaveProperty('text');
+    expect(retryMem.instructions).toContain(JSON.stringify(MEMORY_FORMAT.schema));
+    expect(retryMem.max_output_tokens).toBe(1024);
+  });
+
+  it('honors bounded Retry-After, redacts diagnostics, bounds stalled error bodies, and caps max_output_tokens', async () => {
+    vi.useFakeTimers();
+    const retryFetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('', { status: 503, headers: { 'Retry-After': '2' } }))
+      .mockResolvedValueOnce(complete());
+    const pending = new ResponsesClient(aiConfig).create(compatReq, signal());
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(retryFetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    const keys = retryFetch.mock.calls.map(([, init]) => (init!.headers as Record<string, string>)['Idempotency-Key']);
+    expect(keys[0]).toBe(keys[1]);
+    expect(retryAfterMs('999999')).toBe(30_000);
+    expect(retryAfterMs('bad')).toBeUndefined();
+    vi.useRealTimers();
+
+    // Redacted HTTP & SSE diagnostics
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ error: {
+      code: 'context_length_exceeded', param: 'input', message: 'SECRET_INPUT test-key Bearer SECRET',
+      request_id: 'SECRET_REQUEST_ID', extra: '<script>SECRET</script>',
+    } }), { status: 400, headers: { 'x-request-id': 'SECRET_PROVIDER_HEADER' } }));
+    const httpErr = await new ResponsesClient(aiConfig).create({ ...compatReq, purpose: 'checkpoint' }, signal()).catch(e => e);
+    expect(httpErr.diagnostics).toMatchObject({ purpose: 'checkpoint', stage: 'http',
+      providerCode: 'context_length_exceeded', parameter: 'input', requestId: expect.any(String) });
+    expect(JSON.stringify(httpErr)).not.toMatch(/SECRET|test-key|Bearer/);
+
+    const sseErrFetch = vi.spyOn(globalThis, 'fetch');
+    sseErrFetch.mockReset().mockResolvedValue(sse([
+      { type: 'response.output_text.delta', delta: 'partial' },
+      { type: 'response.failed', response: { error: { code: 'server_error', message: 'SECRET' } } },
+    ]));
+    const sseErr = await new ResponsesClient(aiConfig).create(compatReq, signal()).catch(e => e);
+    expect(sseErr).toMatchObject({ code: 'responses_failed', diagnostics: { stage: 'stream', providerCode: 'server_error' } });
+    expect(sseErrFetch).toHaveBeenCalledOnce();
+    expect(JSON.stringify(sseErr)).not.toContain('SECRET');
+
+    // Oversized & stalled error body handling + abort
+    const errFetch = vi.spyOn(globalThis, 'fetch');
+    errFetch.mockReset().mockResolvedValueOnce(new Response('x'.repeat(40_000), { status: 400 }));
+    await expect(new ResponsesClient(aiConfig).create(compatReq, signal())).rejects.toMatchObject({ code: 'responses_http' });
+    const controller = new AbortController();
+    errFetch.mockResolvedValueOnce(new Response(new ReadableStream({ start() {} }), { status: 400 }));
+    const aborted = new ResponsesClient(aiConfig).create(compatReq, controller.signal);
+    await vi.waitFor(() => expect(errFetch).toHaveBeenCalledTimes(2));
+    controller.abort(new Error('stopped'));
+    await expect(aborted).rejects.toThrow('stopped');
+
+    const deadline = new AbortController();
+    const cancel = vi.fn();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(new ReadableStream({ start() {}, cancel }), { status: 400 }));
+    const stalled = new ResponsesClient(aiConfig).create(compatReq, signal());
+    await vi.waitFor(() => expect(timeout).toHaveBeenCalledWith(2000));
+    deadline.abort(new Error('diagnostic_timeout'));
+    await expect(stalled).rejects.toMatchObject({ code: 'responses_http', status: 400 });
+    expect(cancel).toHaveBeenCalled();
+
+    // Output token caps across purposes
+    for (const purpose of ['main', 'checkpoint', 'memory'] as const) {
+      const capFetch = vi.spyOn(globalThis, 'fetch');
+      capFetch.mockReset().mockResolvedValue(complete());
+      await new ResponsesClient({ ...aiConfig, context_window: 32_768, max_output_tokens: 1024 })
+        .create({ ...compatReq, purpose }, signal());
+      expect(JSON.parse(capFetch.mock.calls[0][1]!.body as string).max_output_tokens).toBe(1024);
+    }
   });
 });

@@ -1,5 +1,4 @@
 import { expect, test } from './fixtures';
-import { blockOptionalThirdPartyAssets } from './helpers';
 
 const servers = Array.from({ length: 30 }, (_, index) => ({
   id: index + 1,
@@ -19,10 +18,6 @@ const servers = Array.from({ length: 30 }, (_, index) => ({
 }));
 
 test.beforeEach(async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
-  await page.route('**/api/user/theme', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: '{"theme":null}' })
-  );
   await page.route('**/api/auth/me', (route) =>
     route.fulfill({
       status: 200,
@@ -33,6 +28,75 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/api/servers', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(servers) })
   );
+});
+
+test('SSH new-tab picker excludes Windows without losing the first shell or changing normal User Space', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const windows = {
+    id: '12345678-1234-1234-1234-123456789abc', revision: 1, name: 'A Windows desk', host: 'win.example',
+    route: 'direct', tags: ['desktop-only'], hasLogin: true, hasAccessToken: false, fingerprint: null,
+    expiry: { expires_at: '2025-01-01', auto_renew: false, renew_cycle: null, anchor_day: 1 },
+  };
+  let profileReads = 0;
+  await page.route('**/api/config', route => route.fulfill({ json: {
+    authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true, turnstileEnabled: false, rdpEnabled: true,
+  } }));
+  await page.route('**/api/servers', route => route.fulfill({ json: servers.slice(0, 6) }));
+  await page.route('**/api/rdp/profiles', route => {
+    profileReads++;
+    return route.fulfill({ json: { profiles: [windows] } });
+  });
+  await page.route('**/api/servers/*/connect', route => route.fulfill({
+    json: { wsUrl: new URL('/api/ssh?token=test', page.url()).toString().replace(/^http/, 'ws') },
+  }));
+  await page.routeWebSocket('**/api/ssh*', socket => {
+    socket.onMessage(data => {
+      if (typeof data !== 'string') return;
+      const msg = JSON.parse(data);
+      if (msg.type === 'ping') socket.send(JSON.stringify({ type: 'pong', id: msg.id }));
+    });
+    socket.send(JSON.stringify({ type: 'status', event: 'shell_ready', message: '' }));
+  });
+  await page.goto('/?lang=en-US');
+  await page.selectOption('#server-sort', 'name');
+  const desktop = page.locator('#rdp-card-' + windows.id);
+  const desktopTag = page.locator('#server-tag-filter option[value="desktop-only"]');
+  const tabs = page.locator('#tab-bar .tab-item');
+  await expect(desktop).toBeVisible();
+  await expect(desktopTag).toHaveCount(1);
+  await expect(page.locator('#server-expiry-banner')).toBeVisible();
+  await expect(page.locator('#server-pagination')).toBeVisible();
+  await page.click('#card-1 .server-connect-button');
+  await expect(tabs.first().locator('.tab-dot-connected')).toBeAttached();
+  const original = await tabs.first().getAttribute('data-tab-id');
+  const initialReads = profileReads;
+  await page.click('#new-tab-btn');
+  await expect(desktop).toHaveCount(0);
+  await expect(desktopTag).toHaveCount(0);
+  await expect(page.locator('#server-expiry-banner')).toBeHidden();
+  await expect(page.locator('#server-pagination')).toBeHidden();
+  await expect(page.locator('#card-6')).toBeVisible();
+  await page.fill('#server-search', 'Windows');
+  await expect(page.locator('#server-search-empty')).toBeVisible();
+  await page.fill('#server-search', '');
+  await page.click('#add-server-btn');
+  await expect(page.locator('#server-kind-windows')).toBeHidden();
+  await page.click('#modal-close-btn');
+  await page.click('#back-to-terminal-btn');
+  await expect(tabs.first()).toHaveAttribute('data-tab-id', original!);
+  await page.click('#new-tab-btn');
+  await page.click('#card-2 .server-connect-button');
+  await expect(tabs.locator('.tab-dot-connected')).toHaveCount(2);
+  expect(profileReads).toBe(initialReads);
+  await tabs.last().locator('.tab-close').click();
+  await expect(tabs).toHaveCount(1);
+  await expect(tabs).toHaveAttribute('data-tab-id', original!);
+  await tabs.locator('.tab-close').click();
+  await expect(desktop).toBeVisible();
+  await expect(desktopTag).toHaveCount(1);
+  await expect(page.locator('#server-expiry-banner')).toBeVisible();
+  await page.click('#add-server-btn');
+  await expect(page.locator('#server-kind-windows')).toBeVisible();
 });
 
 test('list retries distinguish missing and stale data; authorization failure clears both card types', async ({ page }) => {
@@ -204,42 +268,89 @@ test('none 与空密码可保存，编辑留空保留旧密码，显式勾选才
   expect(added[2]).toMatchObject({ auth_method: 'password', credential: '' });
 });
 
-test('paginates after filtering and resets to the first page', async ({ page }) => {
-  await page.goto('/');
+test('服务器网格：OS 图标、按钮底对齐、键盘复制掩码 IP、克隆预填以及筛选分页', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => { (window as any).__copiedServerIP = text; } },
+    });
+  });
+  await page.goto('/?lang=zh-CN');
 
-  await expect(page.locator('.server-card')).toHaveCount(6);
+  // 1. Paginated count + row action alignment across tagged and untagged cards.
+  const visibleCards = page.locator('.server-card').filter({ visible: true });
+  await expect(visibleCards).toHaveCount(6);
   await expect(page.locator('#server-page-info')).toContainText('30');
+  const positions = await page
+    .locator('.server-card:nth-child(-n+3) .server-card-actions')
+    .evaluateAll(async (elements) => {
+      await document.fonts.ready;
+      await Promise.all(elements.flatMap((el) => el.closest('.server-card')!.getAnimations().map((a) => a.finished.catch(() => {}))));
+      return elements.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { top: Math.round(r.top), bottom: Math.round(r.bottom) };
+      });
+    });
+  expect(new Set(positions.map(({ top }) => top)).size).toBe(1);
+  expect(new Set(positions.map(({ bottom }) => bottom)).size).toBe(1);
 
+  // 2. OS icon vs fallback icon.
+  await expect(page.locator('.server-card').nth(0).locator('.server-os-icon')).toHaveAttribute('title', 'Ubuntu');
+  await expect(page.locator('.server-card').nth(0).locator('.server-os-icon svg')).toHaveAttribute('aria-label', 'Ubuntu');
+  await expect(page.locator('.server-card').nth(1).locator('.server-os-icon')).toHaveCount(0);
+  await expect(page.locator('.server-card').nth(1).locator('.material-symbols-outlined').first()).toHaveText('dns');
+
+  // 3. Keyboard copy full IP from masked button.
+  const badge = page.locator('#host-badge-1');
+  await expect(badge).toHaveJSProperty('tagName', 'BUTTON');
+  await expect(badge).toHaveText('203.0.*.*:22');
+  await badge.focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => page.evaluate(() => (window as any).__copiedServerIP)).toBe('203.0.113.42');
+  await expect(page.locator('.app-toast')).toContainText('已复制服务器 IP');
+
+  // 4. Clone prefills form with copy suffix.
+  await page.locator('#clone-1').click();
+  await expect(page.locator('#modal-title')).toContainText('克隆服务器');
+  await expect(page.locator('#server-name')).toHaveValue('Server 01 (复制)');
+  await expect(page.locator('#server-host')).toHaveValue('203.0.113.42');
+  await expect(page.locator('#server-port')).toHaveValue('22');
+  await expect(page.locator('#server-username')).toHaveValue('deploy');
+  await page.locator('#modal-close-btn').click();
+
+  // 5. Pagination + tag/search filtering resets page cleanly.
   await page.locator('#server-page-next').click();
-  await expect(page.locator('.server-card')).toHaveCount(6);
   await expect(page.locator('#server-page-info')).toContainText('2');
-
   await page.locator('#server-tag-filter').selectOption('production');
   await expect(page.locator('.server-card')).toHaveCount(6);
-  await expect(page.locator('#server-pagination')).toBeVisible();
-
   await page.locator('#server-search').fill('Server 01');
   await expect(page.locator('.server-card')).toHaveCount(1);
   await expect(page.locator('.server-card')).toContainText('#production');
-
   await page.locator('#server-search').clear();
   await page.locator('#server-tag-filter').selectOption('Canary "Blue"');
   await expect(page.locator('.server-card')).toHaveCount(1);
   await expect(page.locator('.server-card')).toContainText('Canary "Blue"');
 });
 
-test('关闭或切换服务器后清除上一次创建的分享链接', async ({ page }) => {
+test('分享弹窗：关闭或切换服务器清除旧链接，且转义危险分享 ID 防止模板注入', async ({ page }) => {
   await page.route('**/api/config', (route) => route.fulfill({ json: {
     authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true,
     turnstileEnabled: false, sshSharingEnabled: true,
   } }));
   const url = 'https://example.test/#fixture';
+  const weirdId = 'id" onclick="window.__shareXss=1" data-x=\'1';
   await page.route('**/api/servers/*/shares', (route) => route.fulfill({
-    json: route.request().method() === 'POST' ? { url } : [],
+    json: route.request().method() === 'POST'
+      ? { url }
+      : [{ id: weirdId, status: 'active', createdAt: Date.now(), expiresAt: Date.now() + 60_000, maxDurationSeconds: 3600 }],
   }));
 
   await page.goto('/?lang=en-US');
   await page.locator('#share-1').click();
+  const row = page.locator('#share-list [data-share-id]');
+  await expect(row).toHaveAttribute('data-share-id', weirdId);
+  expect(await row.evaluate(el => el.hasAttribute('onclick'))).toBe(false);
+  expect(await page.evaluate(() => (window as any).__shareXss)).toBeUndefined();
   await page.locator('#share-create-btn').click();
   await expect(page.locator('#share-created-url')).toHaveValue(url);
   await page.keyboard.press('Escape');
@@ -247,72 +358,6 @@ test('关闭或切换服务器后清除上一次创建的分享链接', async ({
   await page.locator('#share-2').click();
   await expect(page.locator('#share-manager-server')).toHaveText('Server 02');
   await expect(page.locator('#share-created-link')).toBeHidden();
-});
-
-test('有无标签的同排服务器卡片将操作按钮对齐到底部', async ({ page }) => {
-  await page.goto('/');
-
-  const visibleCards = page.locator('.server-card').filter({ visible: true });
-  await expect(visibleCards).toHaveCount(6);
-
-  const positions = await page
-    .locator('.server-card:nth-child(-n+3) .server-card-actions')
-    .evaluateAll(async (elements) => {
-      // Visibility does not imply that staggered transform animations have settled.
-      await document.fonts.ready;
-      await Promise.all(elements.flatMap((element) =>
-        element.closest('.server-card')!.getAnimations().map((animation) =>
-          animation.finished.catch(() => {})
-        )
-      ));
-      return elements.map((element) => {
-        const rect = element.getBoundingClientRect();
-        return {
-          top: Math.round(rect.top),
-          bottom: Math.round(rect.bottom),
-        };
-      });
-    });
-
-  expect(new Set(positions.map(({ top }) => top)).size).toBe(1);
-  expect(new Set(positions.map(({ bottom }) => bottom)).size).toBe(1);
-});
-
-test('IP 掩码按钮支持键盘复制完整地址', async ({ page }) => {
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: {
-        writeText: async (text: string) => {
-          (window as any).__copiedServerIP = text;
-        },
-      },
-    });
-  });
-  await page.goto('/?lang=zh-CN');
-
-  const badge = page.locator('#host-badge-1');
-  await expect(badge).toHaveJSProperty('tagName', 'BUTTON');
-  await expect(badge).toHaveText('203.0.*.*:22');
-  await badge.focus();
-  await page.keyboard.press('Enter');
-
-  await expect
-    .poll(() => page.evaluate(() => (window as any).__copiedServerIP))
-    .toBe('203.0.113.42');
-  await expect(page.locator('.app-toast')).toContainText('已复制服务器 IP');
-});
-
-test('已识别服务器显示系统图标，未识别服务器保留默认图标', async ({ page }) => {
-  await page.goto('/?lang=zh-CN');
-
-  const firstCard = page.locator('.server-card').nth(0);
-  await expect(firstCard.locator('.server-os-icon')).toHaveAttribute('title', 'Ubuntu');
-  await expect(firstCard.locator('.server-os-icon svg')).toHaveAttribute('aria-label', 'Ubuntu');
-
-  const secondCard = page.locator('.server-card').nth(1);
-  await expect(secondCard.locator('.server-os-icon')).toHaveCount(0);
-  await expect(secondCard.locator('.material-symbols-outlined').first()).toHaveText('dns');
 });
 
 test('展示多级跳转路径并在编辑时排除自身跳板', async ({ page }) => {
@@ -345,22 +390,6 @@ test('展示多级跳转路径并在编辑时排除自身跳板', async ({ page 
   await jumpSelect.selectOption('');
   await expect(regionSelect).toBeEnabled();
   await expect(regionSelect).toHaveValue('');
-});
-
-test('点击克隆服务器按钮打开预填表单并附带复制后缀', async ({ page }) => {
-  await page.goto('/?lang=zh-CN');
-
-  const cloneBtn = page.locator('#clone-1');
-  await expect(cloneBtn).toBeVisible();
-  await cloneBtn.click();
-
-  const modal = page.locator('#server-modal');
-  await expect(modal).toBeVisible();
-  await expect(page.locator('#modal-title')).toContainText('克隆服务器');
-  await expect(page.locator('#server-name')).toHaveValue('Server 01 (复制)');
-  await expect(page.locator('#server-host')).toHaveValue('203.0.113.42');
-  await expect(page.locator('#server-port')).toHaveValue('22');
-  await expect(page.locator('#server-username')).toHaveValue('deploy');
 });
 
 test('CF 隧道模式：表单隐藏端口字段、卡片仅展示域名、保存回落端口 22', async ({ page }) => {

@@ -202,23 +202,16 @@ describe('SFTP 同名上传保护', () => {
     expect(sendJSON).toHaveBeenCalledWith({ type: 'sftp_upload_complete', path: '/tmp/upload.txt', size: 2 });
   });
 
-  it('隧道流水线允许 16 个写请求，完整 2MiB 队列仍受并发上限及逐块 ACK 约束', async () => {
+  it.each([
+    ['隧道', true, 32 * 1024, 64],
+    ['直连', false, 128 * 1024, 17],
+  ])('%s流水线受 16 个在途写并发上限及逐块 ACK 约束', async (_label, isTunnel, chunkSize, totalChunks) => {
     let pendingWritesCount = 0;
     let maxObservedInFlight = 0;
     const writeResolvers: Array<() => void> = [];
 
     const sendJSON = vi.fn();
-    const handler = new SFTPHandler(
-      1,
-      new SSHChannel(),
-      vi.fn(),
-      sendJSON,
-      vi.fn(),
-      vi.fn(),
-      false,
-      undefined,
-      true
-    );
+    const handler = new SFTPHandler(1, new SSHChannel(), vi.fn(), sendJSON, vi.fn(), vi.fn(), false, undefined, isTunnel);
     const sftp = {
       openFile: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_HANDLE])),
       parseHandleResponse: vi.fn(() => new Uint8Array([1])),
@@ -233,102 +226,34 @@ describe('SFTP 同名上传保护', () => {
     };
     Object.assign(handler as unknown as Record<string, unknown>, { ready: true, sftp });
 
+    const maxInFlight = getSFTPUploadPolicy(isTunnel).maxInFlightWrites;
+    expect(maxInFlight).toBe(16);
     await handler.uploadStart('/test.bin', 10 * 1024 * 1024, true);
 
-    expect(getSFTPUploadPolicy(true).maxInFlightWrites).toBe(16);
-    const totalChunks = 64; // The browser's maximum 2MiB window, not an unbounded queue.
-    const promises: Array<Promise<void>> = [];
-    for (let i = 0; i < totalChunks; i++) {
-      promises.push(handler.onUploadChunk(new Uint8Array(32 * 1024)));
-    }
-
-    expect(maxObservedInFlight).toBe(16);
-    expect(sftp.writeFile).toHaveBeenCalledTimes(16);
-    expect(sendJSON.mock.calls.some(([frame]) => frame.type === 'sftp_upload_progress')).toBe(false);
+    const promises = Array.from({ length: totalChunks }, () => handler.onUploadChunk(new Uint8Array(chunkSize)));
+    expect(maxObservedInFlight).toBe(maxInFlight);
+    expect(sftp.writeFile).toHaveBeenCalledTimes(maxInFlight);
 
     writeResolvers.shift()!();
-    await vi.waitFor(() => expect(sftp.writeFile).toHaveBeenCalledTimes(17));
-    expect(sendJSON).toHaveBeenCalledWith({
-      type: 'sftp_upload_progress',
-      loaded: 32 * 1024,
-      total: 10 * 1024 * 1024,
-    });
-
-    // Release successive batches, including writes admitted by those releases.
-    for (let pass = 0; pass < totalChunks && pendingWritesCount > 0; pass++) {
-      while (writeResolvers.length > 0) writeResolvers.shift()!();
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    await vi.waitFor(() => expect(sftp.writeFile).toHaveBeenCalledTimes(maxInFlight + 1));
+    if (isTunnel) {
+      expect(sendJSON).toHaveBeenCalledWith({
+        type: 'sftp_upload_progress',
+        loaded: chunkSize,
+        total: 10 * 1024 * 1024,
+      });
     }
+
+    const drain = (async () => {
+      while (sftp.writeFile.mock.calls.length < totalChunks || writeResolvers.length > 0 || pendingWritesCount > 0) {
+        while (writeResolvers.length > 0) writeResolvers.shift()!();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    })();
+    await Promise.all([...promises, drain]);
     expect(sftp.writeFile).toHaveBeenCalledTimes(totalChunks);
     expect(pendingWritesCount).toBe(0);
-    await Promise.all(promises);
-    expect(maxObservedInFlight).toBe(16);
-    const progressFrames = sendJSON.mock.calls.filter(
-      ([frame]) => frame.type === 'sftp_upload_progress'
-    );
-    expect(progressFrames).toHaveLength(totalChunks);
-    expect(sendJSON).toHaveBeenCalledWith({
-      type: 'sftp_upload_progress',
-      loaded: 2 * 1024 * 1024,
-      total: 10 * 1024 * 1024,
-    });
-  });
-
-  it('直连模式在途上限为 16 个分片 (2MB)', async () => {
-    const directMaxInFlight = getSFTPUploadPolicy(false).maxInFlightWrites;
-    let pendingWritesCount = 0;
-    let maxObservedInFlight = 0;
-    const writeResolvers: Array<() => void> = [];
-
-    const sendJSON = vi.fn();
-    const handler = new SFTPHandler(
-      1,
-      new SSHChannel(),
-      vi.fn(),
-      sendJSON,
-      vi.fn(),
-      vi.fn(),
-      false,
-      undefined,
-      false
-    );
-    const sftp = {
-      openFile: vi.fn().mockResolvedValue(new Uint8Array([SSH_FXP_HANDLE])),
-      parseHandleResponse: vi.fn(() => new Uint8Array([1])),
-      writeFile: vi.fn(async () => {
-        pendingWritesCount++;
-        maxObservedInFlight = Math.max(maxObservedInFlight, pendingWritesCount);
-        await new Promise<void>((resolve) => writeResolvers.push(resolve));
-        pendingWritesCount--;
-        return new Uint8Array([SSH_FXP_STATUS, 0, 0, 0, 0, 0, 0, 0, 0]);
-      }),
-      parseStatusResponse: vi.fn(() => ({ code: 0, message: 'OK' })),
-    };
-    Object.assign(handler as unknown as Record<string, unknown>, { ready: true, sftp });
-
-    await handler.uploadStart('/test.bin', 10 * 1024 * 1024, true);
-
-    // 连续抛送 17 个分片（directMaxInFlight + 1）
-    const promises: Array<Promise<void>> = [];
-    for (let i = 0; i < directMaxInFlight + 1; i++) {
-      promises.push(handler.onUploadChunk(new Uint8Array(128 * 1024)));
-    }
-
-    await new Promise((r) => setTimeout(r, 10));
-    expect(maxObservedInFlight).toBe(directMaxInFlight);
-    expect(sftp.writeFile).toHaveBeenCalledTimes(directMaxInFlight);
-
-    // 释放第 1 个分片
-    writeResolvers[0]();
-    await new Promise((r) => setTimeout(r, 10));
-
-    expect(sftp.writeFile).toHaveBeenCalledTimes(directMaxInFlight + 1);
-
-    while (writeResolvers.length > 0) {
-      writeResolvers.shift()!();
-    }
-    await Promise.all(promises);
-    expect(pendingWritesCount).toBe(0);
+    expect(maxObservedInFlight).toBe(maxInFlight);
   });
 });
 

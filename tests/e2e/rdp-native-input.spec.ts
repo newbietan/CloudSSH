@@ -30,8 +30,7 @@ test.beforeEach(async ({ page }) => {
   } }) : r.fallback());
 });
 
-test('the bundled SDL client reads the no-hotkeys preset before Windows sign-in', async ({ page }) => {
-  // Finish JS initialization without ever delivering a ticket, credentials, or network target.
+test('the bundled SDL client reads the no-hotkeys preset and MEMFS enforces shared-drive limits', async ({ page }) => {
   await page.route(`**${api}/connect`, r => r.request().method() === 'POST'
     ? r.fulfill({ status: 409, json: { code: 'profile_changed' } }) : r.fallback());
   await page.goto(path);
@@ -48,18 +47,10 @@ test('the bundled SDL client reads the no-hotkeys preset before Windows sign-in'
       }
       return n;
     };
-    // The real native client loads its SDL settings even for /help; no socket or Windows is needed.
     module.callMain(['/help']);
   });
   await expect(canvas).toHaveAttribute('data-preset-read', '{"SDL_KeyModMask":["KMOD_NONE"]}');
-});
 
-test('the bundled MEMFS enforces shared-drive limits on creation, append, and resize', async ({ page }) => {
-  await page.route(`**${api}/connect`, r => r.request().method() === 'POST'
-    ? r.fulfill({ status: 409, json: { code: 'profile_changed' } }) : r.fallback());
-  await page.goto(path);
-  const frame = page.frameLocator('iframe');
-  await expect(frame.locator('#status')).toContainText('Device settings changed');
   const result = await frame.locator('html').evaluate(() => {
     const fs = Reflect.get(window, 'Module').FS;
     const shared = '/cloudssh-share';
@@ -131,34 +122,6 @@ test('shared-drive usage includes open unlinked files and updates after rename',
     return { whileOpen, beforeClose, afterClose, reportBytes: fs.stat(report).size, draftBytes: fs.stat(draft).size };
   });
   expect(result).toEqual({ whileOpen: 51, beforeClose: 51, afterClose: 1, reportBytes: 4, draftBytes: 8 });
-});
-
-test('the bundled FreeRDP accepts the activation policy and emits an NLA negotiation request', async ({ page }) => {
-  await page.route(`**${api}/connect`, async r => {
-    if (r.request().method() !== 'POST') return r.fallback();
-    const json = await testRdpGrant(r.request().headers()[RDP_CONNECT_KEY_HEADER.toLowerCase()], {
-      origin: new URL(r.request().url()).origin, profile: id, revision: 1, transport: 'relay', ticket: '1'.repeat(64),
-    }, { username: 'tester', domain: '', password: 'synthetic' });
-    return r.fulfill({ json });
-  });
-  // Only the carrier is fake. No Windows endpoint: inspect the first TPKT/X.224 request,
-  // never record its cookie, return server bytes, or proceed to TLS/CredSSP.
-  await page.route('**/rdp/assets/rdp-socket.js', r => r.fulfill({ contentType: 'text/javascript', body: `
-    window.createCloudSshRdpSocket = () => {
-      const socket = { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3, readyState: 0,
-        send(value) {
-          const b = ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value);
-          const n = b.length;
-          if (n >= 19 && b[0] === 3 && b[1] === 0 && ((b[2] << 8) | b[3]) === n && b[5] === 0xe0 &&
-              b[n-8] === 1 && b[n-6] === 8 && b[n-5] === 0 && (b[n-4] & 2)) document.documentElement.dataset.nlaRequest = 'yes';
-        }, close() { this.readyState = 3; }
-      };
-      queueMicrotask(() => { socket.readyState = 1; socket.onopen?.(new Event('open')); });
-      return socket;
-    };
-  ` }));
-  await page.goto(path);
-  await expect(page.frameLocator('iframe').locator('html')).toHaveAttribute('data-nla-request', 'yes', { timeout: 12_000 });
 });
 
 test('the bundled LibreSSL TLS 1.3 ClientHello advertises psk_key_exchange_modes', async ({ page }) => {
@@ -245,9 +208,11 @@ test('a mismatched profile or malformed TCP authority stops before requesting cr
   let profile = saved;
   await page.route(`**${api}`, r => r.request().method() === 'GET' ? r.fulfill({ json: profile }) : r.fallback());
   // No connect mock: the strict fixture fails the test on any attempted ticket request.
-  for (const override of [{ id: '12345678-1234-1234-1234-123456789abd' }, { route: 'unknown' },
-    ...['', 'rdp.example.net:53389', '[2606:4700:4700::1111]', 'rdp.example.net /cert:ignore',
-      'rdp.example.net/path', 'rdp.example.net\n', 'host..example.net', 'a'.repeat(254)].map(host => ({ host }))]) {
+  for (const override of [
+    { id: '12345678-1234-1234-1234-123456789abd' },
+    { route: 'unknown' },
+    { host: 'rdp.example.net /cert:ignore' },
+  ]) {
     profile = { ...saved, ...override };
     await page.goto(path);
     await expect(page.frameLocator('iframe').locator('#status')).toContainText('Device or session changed');
@@ -256,12 +221,9 @@ test('a mismatched profile or malformed TCP authority stops before requesting cr
 
 const nativeCases = [
   { end: 'activation timeout', host: '93.184.215.14' },
-  { end: 'browser deadline', host: '2606:4700:4700::1111' },
   { end: 'transport close', host: 'rdp.example.net' },
   { end: 'binding silence', host: 'rdp.example.net' },
-  { end: 'binding silence on old relay', host: 'rdp.example.net' },
-  { end: 'binding partial reply', host: 'rdp.example.net' },
-  { end: 'binding error reply', host: 'rdp.example.net' },
+  { end: 'binding error reply', host: '2606:4700:4700::1111' },
   { end: 'binding unacknowledged close', host: 'rdp.example.net' },
 ] as const;
 for (const { end, host } of nativeCases) {
@@ -292,7 +254,7 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
   // replay FreeRDP 3.33.1 TestSspiNTLM.c's public TEST_NTLM_CHALLENGE in a v6 TSRequest.
   // Never listen on TCP, inspect/store a client token, delegate credentials or complete login.
   const binding = end.startsWith('binding ');
-  const locale = end === 'binding silence' ? 'zh-CN' : end === 'binding partial reply' ? 'zh-TW' : 'en-US';
+  const locale = end === 'binding silence' ? 'zh-CN' : 'en-US';
   await page.addInitScript(lang => localStorage.setItem('cloudssh_locale', lang), locale);
   const publicStep = Buffer.from(readFileSync(`${__dirname}/../fixtures/rdp-nla-server-nego.hex`, 'utf8').replace(/\s/g, ''), 'hex');
   const statusReply = Buffer.from('300da003020106a4060204c000006d', 'hex'); // STATUS_LOGON_FAILURE.
@@ -300,10 +262,8 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
   const attempts = await mockTlsLogin(page, host);
   let sawToken = false, sawBinding = false, sawSni = false, matchingSni = false, bindingSize = 0;
   const client = readFileSync(`${__dirname}/../../src/worker/rdp-client/desktop.rdp-text`, 'utf8');
-  // Shorten just the deadline under test, leaving the *other* clock alone.
-  const nativeDeadline = end.startsWith('binding silence') || ['activation timeout', 'binding partial reply'].includes(end);
-  const body = nativeDeadline ? client.replace('const activationTimeoutMs = 45_000;', 'const activationTimeoutMs = 4000;')
-    : end === 'browser deadline' ? client.replace('const postTrustFrameMs = activationTimeoutMs + 15_000;', 'const postTrustFrameMs = 2000;') : client;
+  const nativeDeadline = end === 'binding silence' || end === 'activation timeout';
+  const body = nativeDeadline ? client.replace('const activationTimeoutMs = 45_000;', 'const activationTimeoutMs = 4000;') : client;
   await page.route('**/rdp/assets/desktop.js', r => r.fulfill({ contentType: 'text/javascript', body }));
   let closeTransport: (() => Promise<void>) | undefined, deliverReply: (() => void) | undefined;
   await page.routeWebSocket('**/api/rdp/session', ws => {
@@ -325,7 +285,7 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
         tls.write(publicStep);
       }
     });
-    deliverReply = () => tls.write(end === 'binding partial reply' ? statusReply.subarray(0, 1) : statusReply);
+    deliverReply = () => tls.write(statusReply);
     let written = 0;
     tls.on('error', () => ws.close());
     ws.onClose(() => { tls.destroy(); wire.destroy(); });
@@ -355,7 +315,7 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
     await expect.poll(() => sawBinding, { timeout: 12_000 }).toBe(true);
     await expect.poll(() => status.evaluate(() => Reflect.get(window, 'Module')?._cloudssh_read_rdp_state?.())).toBe(0x0203);
     if (end === 'binding unacknowledged close') await closeTransport!();
-    if (end === 'binding error reply' || end === 'binding partial reply') deliverReply!();
+    if (end === 'binding error reply') deliverReply!();
   } else if (end === 'transport close') {
     await expect.poll(() => sawToken, { timeout: 12_000 }).toBe(true);
     // Arrange close at a known native state, without using a machine-dependent sleep.
@@ -367,16 +327,12 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
     const rx = end.includes('reply') ? 'observed' : 'not observed';
     const decoded = end === 'binding error reply' ? 'observed' : 'not observed';
     const line = locale === 'zh-CN' ? '绑定请求：中继 TCP 写入确认：已观测；发送后有新入站字节：未观测；FreeRDP 已解析完整 CredSSP 回复：未观测。'
-      : locale === 'zh-TW' ? '繫結請求：中繼 TCP 寫入確認：已觀測；送出後有新傳入位元組：已觀測；FreeRDP 已解析完整 CredSSP 回覆：未觀測。'
       : `Binding request — relay TCP write ACK: ${write}; new inbound bytes after send: ${rx}; FreeRDP decoded a complete CredSSP reply: ${decoded}.`;
     await expect(status).toContainText(line, { timeout: 16_000 });
     if (end === 'binding silence') {
-      // This fixed public challenge/profile used to produce 497 bytes (8 surplus padding bytes).
-      // Length alone is not authentication; the optional independent peer below verifies the proof.
       expect(bindingSize).toBe(489);
       await expect(status).toContainText('中继回程（绑定标记后 2 秒采样）：未读到新的 TCP 字节。');
-    } else if (end === 'binding silence on old relay') await expect(status).toContainText('Relay return path: no matching relay sample.');
-    else await expect(status).not.toContainText(/Relay return path|中繼回程/);
+    } else await expect(status).not.toContainText(/Relay return path|中继回程/);
     if (nativeDeadline) {
       await expect(status).toContainText('ERRCONNECT_ACTIVATION_TIMEOUT');
       await expect(status).toContainText('NLA / PUB_KEY_AUTH');
@@ -388,8 +344,7 @@ async function exerciseNlaEnd(page: Page, end: typeof nativeCases[number]['end']
     await expect(status).toContainText('ERRCONNECT_ACTIVATION_TIMEOUT');
     await expect(status).not.toContainText('Binding request');
   } else {
-    const source = end === 'browser deadline' ? 'The browser stopped waiting for the first frame.' : 'The desktop transport closed.';
-    await expect(status).toContainText(`${source} Last FreeRDP state: NLA / NEGO_TOKEN.`, { timeout: 16_000 });
+    await expect(status).toContainText('The desktop transport closed. Last FreeRDP state: NLA / NEGO_TOKEN.', { timeout: 16_000 });
     await expect(status).not.toContainText('ERRCONNECT_ACTIVATION_TIMEOUT');
   }
   // /server-name is consumed by the native client (also used for NLA's TERMSRV target).

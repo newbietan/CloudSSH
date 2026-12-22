@@ -241,22 +241,4 @@ describe('/api/user/mobile-shortcuts 路由鉴权与同步', () => {
     expect(delRes.status).toBe(200);
     expect(stub.getStoredData()).toBeNull();
   });
-
-  it('跨源 Origin 的 PUT/DELETE 请求返回 403 Forbidden', async () => {
-    const worker = await loadWorker();
-    const stub = makeShortcutsStub({ sessionToken: SESSION_TOKEN });
-    const env = makeEnv(stub);
-    const cookies = { session: SESSION_TOKEN };
-
-    const putRes = await worker.fetch(
-      makeRequest('/api/user/mobile-shortcuts', {
-        method: 'PUT',
-        cookies,
-        origin: 'https://evil.example.com',
-        body: { shortcuts: [{ id: 'escape' }] },
-      }),
-      env
-    );
-    expect(putRes.status).toBe(403);
-  });
 });

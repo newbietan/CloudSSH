@@ -31,6 +31,10 @@
   color: var(--on-surface-variant);
   cursor: pointer;
 }
+.assistant-panel-header .assistant-icon-action[hidden],
+.assistant-panel-header .assistant-icon-action.hidden {
+  display: none;
+}
 /* The Agent's labelled mobile back button keeps its responsive sizing from style.css. */
 .assistant-panel-header .assistant-icon-action:not(.agent-close-button) {
   width: 28px;

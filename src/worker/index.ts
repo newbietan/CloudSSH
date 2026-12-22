@@ -353,6 +353,10 @@ export default {
 
       // ==================== SSH WebSocket ====================
 
+      if (url.pathname === '/api/agent/local') {
+        return await handleLocalAgentConnection(request, env);
+      }
+
       if (url.pathname === '/api/ssh/sftp') {
         return await handleSFTPAttachConnection(request, env);
       }
@@ -388,7 +392,8 @@ export default {
           return await handleShareSSHConnection(request, env, shareRef, shareTicket);
         }
 
-        // Verify Turnstile if secret is configured
+        // Verify Turnstile if secret is configured (authenticated same-origin users already passed login)
+        let verifiedUser: Awaited<ReturnType<typeof getAuthenticatedUser>> | undefined;
         if (env.TURNSTILE_SECRET) {
           // Check if user has a valid verification cookie
           const cookies = request.headers.get('Cookie') || '';
@@ -401,23 +406,28 @@ export default {
             !verifiedToken ||
             !(await isVerifiedTokenValid(verifiedToken, env.TURNSTILE_SECRET))
           ) {
-            // No valid cookie, check Turnstile token
-            const turnstileToken = url.searchParams.get('turnstile_token');
-            if (!turnstileToken) {
-              return Response.json({ error: 'Missing Turnstile token' }, { status: 403 });
+            if (hasSameWebSocketOrigin(request, url)) {
+              verifiedUser = await getAuthenticatedUser(request, env);
             }
-            const isValid = await verifyTurnstile(
-              turnstileToken,
-              env.TURNSTILE_SECRET,
-              clientIP || ''
-            );
-            if (!isValid) {
-              return Response.json({ error: 'Turnstile verification failed' }, { status: 403 });
+            if (!verifiedUser) {
+              // No valid cookie or user session, check Turnstile token
+              const turnstileToken = url.searchParams.get('turnstile_token');
+              if (!turnstileToken) {
+                return Response.json({ error: 'Missing Turnstile token' }, { status: 403 });
+              }
+              const isValid = await verifyTurnstile(
+                turnstileToken,
+                env.TURNSTILE_SECRET,
+                clientIP || ''
+              );
+              if (!isValid) {
+                return Response.json({ error: 'Turnstile verification failed' }, { status: 403 });
+              }
             }
           }
         }
 
-        return await handleSSHConnection(request, env);
+        return await handleSSHConnection(request, env, verifiedUser);
       }
 
       if (url.pathname === '/api/health') {
@@ -1432,7 +1442,11 @@ function hasSameWebSocketOrigin(request: Request, url: URL): boolean {
   return request.headers.get('Origin') === url.origin;
 }
 
-async function handleSSHConnection(request: Request, env: Env): Promise<Response> {
+async function handleSSHConnection(
+  request: Request,
+  env: Env,
+  authenticatedUser?: Awaited<ReturnType<typeof getAuthenticatedUser>>
+): Promise<Response> {
   const upgradeHeader = request.headers.get('Upgrade');
   if (upgradeHeader !== 'websocket') {
     return Response.json({ error: 'Expected WebSocket upgrade' }, { status: 426 });
@@ -1447,7 +1461,7 @@ async function handleSSHConnection(request: Request, env: Env): Promise<Response
   }
 
   if ((isAuthRequired(env) || resolveAuthMode(env, request) === 'cf_access') &&
-      !(await getAuthenticatedUser(request, env))) {
+      !(authenticatedUser ?? await getAuthenticatedUser(request, env))) {
     return Response.json({ error: 'Authentication required' }, { status: 401 });
   }
 
@@ -1785,6 +1799,39 @@ async function handleTokenSSHConnection(
 const sessionUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const sessionUuidPattern = new RegExp(`^${sessionUuid}$`);
 const sshSessionNamePattern = new RegExp(`^(?:session:\\d{1,16}:|share-session:)${sessionUuid}$`);
+
+async function handleLocalAgentConnection(request: Request, env: Env): Promise<Response> {
+  const upgradeHeader = request.headers.get('Upgrade');
+  if (upgradeHeader !== 'websocket') {
+    return Response.json({ error: 'Expected WebSocket upgrade' }, { status: 426 });
+  }
+  const url = parseRequestUrl(request.url);
+  if (!url) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
+  if (!hasSameWebSocketOrigin(request, url)) {
+    return new Response('Forbidden', { status: 403 });
+  }
+  const clientIP = request.headers.get('CF-Connecting-IP');
+  const retryAfter = getRateLimitRetryAfter(clientIP);
+  if (retryAfter !== null) {
+    return new Response('Too Many Requests', {
+      status: 429,
+      headers: { 'Retry-After': String(retryAfter) },
+    });
+  }
+  const user = await getAuthenticatedUser(request, env);
+  if (!user) {
+    return Response.json({ error: 'Authentication required' }, { status: 401 });
+  }
+  const routeKey = await userDbRouteKey(user);
+  const doId = env.SSH_SESSION.idFromName(`local-agent:${Date.now()}:${crypto.randomUUID()}`);
+  const doStub = env.SSH_SESSION.get(doId);
+  const headers = new Headers(request.headers);
+  headers.delete('x-ssh-config');
+  headers.delete('x-share-device-key');
+  headers.set('x-agent-user-id', String(user.id));
+  headers.set('x-agent-route-key', routeKey);
+  return doStub.fetch(new Request(url.toString(), { headers }));
+}
 
 async function handleSFTPAttachConnection(request: Request, env: Env): Promise<Response> {
   const upgradeHeader = request.headers.get('Upgrade');

@@ -15,7 +15,6 @@ interop/
 ├── gateway.test.ts        # 编译、启动网关并验证 TypeScript SSHSession
 ├── go.work                # 测试目录内的 Go 工作区，仅引用 ./gateway
 ├── go.work.sum            # 工作区层面的额外依赖完整性校验
-├── layout.test.ts         # 目录布局与 CI 路径回归，无需启动 Go/OpenSSH
 ├── README.md
 └── sshd.test.ts           # 使用临时配置运行本机 OpenSSH 的互操作测试
 ```
@@ -35,12 +34,7 @@ pnpm run test:interop
 ```
 
 该命令同时启用 OpenSSH 和 Go 网关测试；缺少依赖或服务启动失败应按失败处理。
-默认 `pnpm test` 仍执行目录布局回归，但跳过启动这两个服务的用例；`pnpm run verify` 不启用进程级互操作测试。
-仅验证目录布局可以执行：
-
-```sh
-pnpm exec vitest run tests/interop/layout.test.ts
-```
+默认 `pnpm test` 跳过启动这两个服务的用例；`pnpm run verify` 不启用进程级互操作测试。
 
 Go 测试在 `gateway/` 目录执行只读依赖构建，自动发现上级 `tests/interop/go.work`，
 二进制输出至系统临时目录并在测试结束后清理。无需在项目根目录放置 `go.work` 或设置全局 `GOWORK`。

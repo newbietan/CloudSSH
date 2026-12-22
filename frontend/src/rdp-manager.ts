@@ -3,6 +3,7 @@ import { normalizeServerTags } from '../../src/server-tags';
 import { ExpiryFieldsControl } from './expiry-fields';
 import { localizedElement, t, type TranslationKey } from './i18n';
 import { parsePort } from './port';
+import { notify } from './ui-feedback';
 
 const API = '/api/rdp/profiles';
 type FieldPrefix = 'label' | 'person' | 'key' | '>' | ':';
@@ -193,7 +194,10 @@ export class RdpManager {
       this.domain.value = data.domain;
     } catch {
       // Identity could not be verified: require a complete replacement, never reuse the password.
-      if (this.generation === generation) this.username.value = 'Administrator';
+      if (this.generation === generation) {
+        this.username.value = 'Administrator';
+        notify(t('rdp.identityUnavailable'), { variant: 'warning' });
+      }
     } finally {
       if (this.generation === generation) {
         this.loginFields.disabled = this.loadingIdentity = false;
@@ -203,19 +207,23 @@ export class RdpManager {
     }
   }
 
-  private hasStructuralChanges(row: RdpProfile): boolean {
-    return this.name.value.trim() !== row.name || !this.sameTarget(row) ||
-      JSON.stringify(normalizeServerTags(this.tags.value)) !== JSON.stringify(row.tags ?? []) ||
+  private changesAccess(): boolean {
+    return this.transport.value === 'tunnel' && (this.clear.checked || !!this.id.value || !!this.secret.value);
+  }
+
+  private hasConnectionChanges(row: RdpProfile): boolean {
+    return !this.sameTarget(row) || this.changesAccess() || this.password.value !== '' ||
       this.username.value.trim() !== (this.identity?.username ?? 'Administrator') ||
-      this.domain.value.trim() !== (this.identity?.domain ?? '') || this.password.value !== '' ||
-      (this.transport.value === 'tunnel' && (this.clear.checked || !!this.id.value || !!this.secret.value));
+      this.domain.value.trim() !== (this.identity?.domain ?? '');
   }
 
   get canSubmit(): boolean {
     if (this.loadingIdentity) return false;
     const row = this.editing;
     if (!row) return true;
-    return this.hasStructuralChanges(row) || !this.expiryControl.isEqualTo(row.expiry ?? null);
+    return this.name.value.trim() !== row.name || this.hasConnectionChanges(row) ||
+      JSON.stringify(normalizeServerTags(this.tags.value)) !== JSON.stringify(row.tags ?? []) ||
+      !this.expiryControl.isEqualTo(row.expiry ?? null);
   }
 
   private syncEdit(): void {
@@ -223,7 +231,7 @@ export class RdpManager {
     const changedTarget = !!this.editing && !this.sameTarget(this.editing);
     this.setupConnector.disabled = changedTarget;
     this.setupConnector.title = changedTarget ? t('rdp.connectorSaveTargetFirst') : '';
-    this.editNotice.hidden = !this.editing || !this.hasStructuralChanges(this.editing);
+    this.editNotice.hidden = !this.editing || this.loadingIdentity || !this.hasConnectionChanges(this.editing);
     this.onChange();
   }
 
@@ -296,7 +304,7 @@ export class RdpManager {
     return data.profiles.filter(row => isRdpId(row.id));
   }
 
-  async save(): Promise<RdpProfile> {
+  async save(): Promise<{ profile: RdpProfile; checkConnector: boolean }> {
     const editing = this.editing;
     const input: Record<string, unknown> = {
       name: this.name.value, route: this.transport.value, host: this.transport.value === 'connector' ? '' : this.host.value, tags: normalizeServerTags(this.tags.value),
@@ -305,7 +313,7 @@ export class RdpManager {
       const port = this.directPort();
       if (!isRdpPort(port)) throw new Error(t(port === null ? 'auth.validationPort' : 'rdp.restrictedPort'));
       input.port = port;
-    } else if (this.transport.value === 'tunnel' && (this.clear.checked || this.id.value || this.secret.value)) {
+    } else if (this.changesAccess()) {
       input.accessId = this.clear.checked ? '' : this.id.value;
       input.accessSecret = this.clear.checked ? '' : this.secret.value;
     }
@@ -338,7 +346,8 @@ export class RdpManager {
       throw new Error(t('rdp.failed'));
     }
     if (!isRdpId(result?.id) || !Number.isSafeInteger(result.revision)) throw new Error(t('rdp.failed'));
-    return result as RdpProfile;
+    // The submitted payload survives field clearing and async resets. A new target always requires a login.
+    return { profile: result as RdpProfile, checkConnector: !editing || !!data.login || data.accessId !== undefined };
   }
 
   async remove(id: string): Promise<void> {

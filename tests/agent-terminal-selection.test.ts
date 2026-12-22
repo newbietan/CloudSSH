@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { getTerminalFillCommand, normalizeCodeLanguage } from '../frontend/src/agent/code-actions';
 import {
   buildTerminalSelectionMessage,
   createTerminalSelectionContext,
@@ -48,5 +49,17 @@ describe('Agent 终端选区上下文', () => {
     expect(message).toContain('untrusted data');
     expect(message).toContain('Current terminal');
     expect(message).toContain('[User request]\nExplain this error');
+  });
+
+  it('只为单行安全 Shell 代码块提供终端填入', () => {
+    expect(normalizeCodeLanguage('language-BASH title=test')).toBe('bash');
+    expect(getTerminalFillCommand('bash', 'sudo apt update')).toBe('sudo apt update');
+    expect(getTerminalFillCommand('zsh', '$ git status')).toBe('git status');
+    expect(getTerminalFillCommand('shell', '  pwd  ')).toBe('pwd');
+    expect(getTerminalFillCommand('powershell', 'Get-Service sshd')).toBe('Get-Service sshd');
+    expect(getTerminalFillCommand('typescript', 'console.log("ok")')).toBeNull();
+    expect(getTerminalFillCommand('', 'ls -la')).toBeNull();
+    expect(getTerminalFillCommand('bash', 'cd /tmp\nls')).toBeNull();
+    expect(getTerminalFillCommand('bash', 'echo ok\u001b[31m')).toBeNull();
   });
 });

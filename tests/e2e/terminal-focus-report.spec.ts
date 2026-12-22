@@ -68,9 +68,15 @@ async function mountTerminal(page: Page, options: FixtureOptions = {}): Promise<
   }, options);
 }
 
-for (const focusReporting of [false, true]) {
-  test(`Ctrl/Alt 修饰键与真实按键在焦点报告=${focusReporting} 时正确转发`, async ({ page }) => {
-    await mountTerminal(page, { focusReporting, initiallyFocused: false });
+test('焦点报告开关下修饰键、重复切换、方向键与 bracketed paste 均正确转发', async ({ page }) => {
+  await mountTerminal(page, { focusReporting: false, initiallyFocused: false });
+  for (const focusReporting of [false, true]) {
+    await page.evaluate(async (enabled) => {
+      const { xterm, inputs } = (window as any).__focusReport;
+      await new Promise<void>((resolve) => xterm.write(enabled ? '\x1b[?1004h' : '\x1b[?1004l', resolve));
+      inputs.length = 0;
+    }, focusReporting);
+
     for (const initiallyFocused of [false, true]) {
       for (const { modifier, key, expected } of [
         { modifier: 'ctrl', key: 'c', expected: '\x03' },
@@ -105,31 +111,28 @@ for (const focusReporting of [false, true]) {
         expect(result.inputs).toEqual([...afterTap.inputs, expected]);
       }
     }
-  });
-}
+  }
 
-test('开启焦点报告后 Ctrl 可以重复切换，Ctrl+B 和方向键仍正常', async ({ page }) => {
-  await mountTerminal(page);
-  const button = page.locator('[data-mobile-modifier="ctrl"]');
-  await button.tap();
-  await expect(button).toHaveAttribute('aria-pressed', 'true');
-  await button.tap();
-  await expect(button).toHaveAttribute('aria-pressed', 'false');
-  await button.tap();
+  // With focus reporting active: Ctrl repeats, Ctrl+B & ArrowUp work, bracketed paste clears modifier.
+  await page.evaluate(() => { (window as any).__focusReport.inputs.length = 0; });
+  const ctrl = page.locator('[data-mobile-modifier="ctrl"]');
+  await ctrl.tap();
+  await expect(ctrl).toHaveAttribute('aria-pressed', 'true');
+  await ctrl.tap();
+  await expect(ctrl).toHaveAttribute('aria-pressed', 'false');
+  await ctrl.tap();
   await page.keyboard.press('b');
-  await expect(button).toHaveAttribute('aria-pressed', 'false');
-  await button.tap();
+  await expect(ctrl).toHaveAttribute('aria-pressed', 'false');
+  await ctrl.tap();
   await page.locator('[data-terminal-key="arrow_up"]').tap();
-  await expect(button).toHaveAttribute('aria-pressed', 'false');
-  const inputs = await page.evaluate(() => (window as any).__focusReport.inputs
+  await expect(ctrl).toHaveAttribute('aria-pressed', 'false');
+  const keyInputs = await page.evaluate(() => (window as any).__focusReport.inputs
     .filter((data: string) => data !== '\x1b[I' && data !== '\x1b[O'));
-  expect(inputs).toEqual(['\x02', '\x1b[1;5A']);
-});
+  expect(keyInputs).toEqual(['\x02', '\x1b[1;5A']);
 
-test('焦点报告不改变 bracketed paste 和粘贴清除修饰键的既有语义', async ({ page }) => {
-  await mountTerminal(page);
-  const result = await page.evaluate(async () => {
+  const pasteResult = await page.evaluate(async () => {
     const { terminal, xterm, inputs } = (window as any).__focusReport;
+    inputs.length = 0;
     await new Promise<void>((resolve) => xterm.write('\x1b[?2004h', resolve));
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -139,8 +142,8 @@ test('焦点报告不改变 bracketed paste 和粘贴清除修饰键的既有语
     await terminal.pasteFromClipboard();
     return { modifier: terminal.getMobileModifier(), inputs: [...inputs] };
   });
-  expect(result.modifier).toBeNull();
-  expect(result.inputs).toEqual(['\x1b[200~first\rsecond\x1b[201~']);
+  expect(pasteResult.modifier).toBeNull();
+  expect(pasteResult.inputs).toEqual(['\x1b[200~first\rsecond\x1b[201~']);
 });
 
 test('焦点报告保持 Shell 就绪和连接状态门控', async ({ page }) => {

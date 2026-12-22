@@ -3,8 +3,13 @@ import type { AppConfig } from './app-bootstrap';
 import { onLocaleChange, t, translateDocument } from './i18n';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { loadKnownHost } from './known-hosts';
+import { type FirstShellReady, isUnifiedLocalSession, LOCAL_APP, startBridgedLocalSession } from './local-session';
+import { BrowserDeviceForm } from './local-device-form';
+import { credentialTooLarge, type LocalTarget, validDeviceHost } from './local-vault';
+import { localAddress } from '../../src/local-protocol';
+import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
 import { parsePort } from './port';
-import { bindPrivateKeyFile, preparePrivateKey } from './private-key-import';
+import { bindPrivateKeyFile } from './private-key-import';
 import { stretchAdminPassword } from './password-stretch';
 import { populateRegionSelect } from './regions';
 import { requestCloudflareSshCertificate } from './cf-ssh-ca';
@@ -12,59 +17,6 @@ import type { TabInfo } from './tab-manager';
 import type { SSHHostInfo } from './terminal';
 import { type ColorScheme, getActiveColorScheme, onColorSchemeChange } from './theme';
 import { notify } from './ui-feedback';
-
-// --- Credential encryption helpers ---
-async function deriveKey(salt: Uint8Array): Promise<CryptoKey> {
-  const raw = new TextEncoder().encode(window.location.origin + ':cloudssh');
-  const baseKey = await crypto.subtle.importKey('raw', raw, 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: salt as any, iterations: 100000, hash: 'SHA-256' },
-    baseKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-async function encryptCredentials(data: Record<string, unknown>): Promise<string> {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(salt);
-  const encoded = new TextEncoder().encode(JSON.stringify(data));
-  const encrypted = new Uint8Array(
-    await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded)
-  );
-  const combined = new Uint8Array(salt.length + iv.length + encrypted.length);
-  combined.set(salt, 0);
-  combined.set(iv, salt.length);
-  combined.set(encrypted, salt.length + iv.length);
-  let binary = '';
-  for (let i = 0; i < combined.length; i++) binary += String.fromCharCode(combined[i]);
-  return btoa(binary);
-}
-
-async function decryptCredentials(
-  stored: string
-): Promise<{
-  host: string;
-  port: string;
-  username: string;
-  password: string;
-  privateKey?: string;
-  authMethod?: string;
-} | null> {
-  try {
-    const raw = Uint8Array.from(atob(stored), (c) => c.charCodeAt(0));
-    const salt = raw.slice(0, 16);
-    const iv = raw.slice(16, 28);
-    const data = raw.slice(28);
-    const key = await deriveKey(salt);
-    const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
-    return JSON.parse(new TextDecoder().decode(decrypted));
-  } catch {
-    return null;
-  }
-}
 
 export interface ConnectionFormOptions {
   /** 首屏已经确认的运行时配置，禁止先渲染匿名表单再异步替换。 */
@@ -75,6 +27,7 @@ export interface ConnectionFormOptions {
 
 export class ConnectionForm {
   private options: ConnectionFormOptions;
+  private devices?: BrowserDeviceForm;
   private turnstileEnabled = false;
   private turnstileVerified = false;
   private turnstileWidgetId: string | null = null;
@@ -100,7 +53,7 @@ export class ConnectionForm {
     onLocaleChange(() => {
       const select = document.getElementById('anon-region') as HTMLSelectElement | null;
       if (select) populateRegionSelect(select, select.value);
-      this.renderRecentConnections();
+      void this.devices?.refresh();
     });
   }
 
@@ -128,8 +81,13 @@ export class ConnectionForm {
     }
 
     this.render();
+    if (LOCAL_APP) {
+      document.getElementById('anon-region')?.parentElement?.remove();
+      document.getElementById('status-text')?.parentElement?.remove();
+      (document.getElementById('host') as HTMLInputElement).placeholder = '192.168.1.10 / fd00::10';
+    }
+    this.devices = new BrowserDeviceForm(row => this.fillConnection(row));
     this.applyCfSshCaAvailability();
-    void this.loadSavedCredentials();
     if (this.cfSshCaEnabled && config.cfAccessEmail) {
       const badge = document.getElementById('cf-ca-access-badge');
       const emailSpan = document.getElementById('cf-ca-access-email');
@@ -140,7 +98,7 @@ export class ConnectionForm {
     }
 
     // Access owns its external login flow; preserve the existing SSH CA form behavior.
-    if (config.authMode === 'cf_access') return;
+    if (LOCAL_APP || config.authMode === 'cf_access') return;
     if (this.turnstileEnabled && this.turnstileSitekey) this.renderTurnstile();
     this.renderLoginButtons(config.githubAuthEnabled);
     // GitHub deployments keep the existing #password-setup-only generator entry.
@@ -596,7 +554,7 @@ export class ConnectionForm {
         </div>
         <div class="flex items-center gap-2 mt-2">
           <input type="checkbox" id="remember-me" class="accent-[var(--accent)] w-4 h-4 cursor-pointer">
-          <label for="remember-me" class="text-xs text-muted cursor-pointer select-none" data-i18n="auth.remember">记住连接信息</label>
+          <label for="remember-me" class="text-xs text-muted cursor-pointer select-none" data-i18n="local.rememberDevice"></label>
         </div>
         <div class="pt-4">
           <button id="connect-btn" class="connect-btn w-full py-3 px-4 text-xs font-bold tracking-[0.1em] uppercase flex items-center justify-center gap-2" type="submit">
@@ -610,18 +568,19 @@ export class ConnectionForm {
           </span>
           <span id="github-login-placeholder"></span>
         </div>
-        <!-- Recent Connections Section -->
-        <div id="recent-connections-section" class="mt-6 pt-4 border-t border-dim hidden">
-          <label class="block text-xs font-bold tracking-[0.1em] text-[var(--accent-secondary)] mb-3" data-i18n="auth.recent">最近连接</label>
-          <div id="recent-connections-list" class="space-y-2 max-h-[160px] overflow-y-auto custom-scrollbar pr-1"></div>
-        </div>
+
       </form>
     `;
     translateDocument(container);
 
-    document.getElementById('connection-form')!.addEventListener('submit', (event) => {
+    const form = document.getElementById('connection-form')!;
+    form.addEventListener('reset', () => this.setAuthMode('password'));
+    form.addEventListener('submit', (event) => {
       event.preventDefault();
-      void this.handleConnect();
+      // The embedding site cannot submit this form via postMessage or initiate an SSH connection.
+      if (LOCAL_APP && (!event.isTrusted || document.hidden ||
+          (navigator.userActivation && !navigator.userActivation.isActive))) return;
+      void this.devices?.submit(() => this.handleConnect());
     });
 
     // 填充区域下拉选项（自动选项已存在于 HTML，populateRegionSelect 会完整替换）
@@ -666,6 +625,8 @@ export class ConnectionForm {
     this.connectionGeneration++;
     this.resetKeyPicker?.();
     this.authMode = mode;
+    document.getElementById('remember-me')!.parentElement!.hidden = mode === 'cf_ca';
+    this.devices?.reset();
     for (const value of ['password', 'key', 'none', 'cf_ca'] as const) {
       const tabId = value === 'cf_ca' ? 'auth-tab-cf-ca' : `auth-tab-${value}`;
       const tab = document.getElementById(tabId)!;
@@ -676,211 +637,59 @@ export class ConnectionForm {
     }
   }
 
-  private renderRecentConnections(): void {
-    const section = document.getElementById('recent-connections-section');
-    const list = document.getElementById('recent-connections-list');
-    if (!section || !list) return;
-
-    const raw = localStorage.getItem('cloudssh_recent_connections');
-    let recent: any[] = [];
-    try {
-      recent = raw ? JSON.parse(raw) : [];
-      if (!Array.isArray(recent)) recent = [];
-    } catch {
-      recent = [];
-    }
-
-    if (recent.length === 0) {
-      section.classList.add('hidden');
-      return;
-    }
-
-    section.classList.remove('hidden');
-    list.innerHTML = '';
-
-    recent.forEach((item, index) => {
-      const itemEl = document.createElement('div');
-      itemEl.className =
-        'flex justify-between items-center text-xs p-2 border border-dim bg-surface/50 hover:bg-surface hover:border-[var(--accent)] transition-all cursor-pointer group relative';
-
-      const isCfCa = this.cfSshCaEnabled && (item.authMethod as string) === 'cf_ca';
-      const authLabel =
-        item.authMethod === 'none'
-          ? 'NONE'
-          : isCfCa
-            ? 'CF CA'
-            : item.authMethod === 'publickey'
-              ? 'KEY'
-              : 'PWD';
-      const labelText = `${item.username}@${item.host}:${item.port}`;
-
-      itemEl.innerHTML = `
-        <div class="flex items-center gap-2 overflow-hidden mr-2 select-none flex-1">
-          <span class="material-symbols-outlined text-muted" style="font-size: 14px;">history</span>
-          <span class="recent-connection-label text-on-surface truncate"></span>
-          <span class="text-[9px] font-bold tracking-[0.05em] text-muted border border-dim px-1.5 py-0.2 shrink-0">${authLabel}</span>
-        </div>
-        <button type="button" class="delete-history-btn text-muted hover:text-error flex items-center justify-center p-0.5" title="${t('auth.removeHistory')}">
-          <span class="material-symbols-outlined" style="font-size: 14px;">close</span>
-        </button>
-      `;
-
-      const label = itemEl.querySelector<HTMLElement>('.recent-connection-label')!;
-      label.textContent = labelText;
-      label.title = labelText;
-
-      // 点击填入
-      itemEl.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement).closest('.delete-history-btn')) return;
-        this.fillConnection(item);
-      });
-
-      // 删除单条
-      itemEl.querySelector('.delete-history-btn')!.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.deleteConnection(index);
-      });
-
-      list.appendChild(itemEl);
-    });
-  }
-
-  private async fillConnection(item: {
-    host: string;
-    port: number;
-    username: string;
-    authMethod: 'password' | 'publickey' | 'none';
-    encryptedCred?: string;
-    region?: string;
-  }): Promise<void> {
-    (document.getElementById('host') as HTMLInputElement).value = item.host || '';
-    (document.getElementById('port') as HTMLInputElement).value = (item.port || 22).toString();
-    (document.getElementById('username') as HTMLInputElement).value = item.username || '';
-
-    // 还原区域下拉（从 recent connection 的 region 字段；老条目无此字段则默认 Auto）
-    const anonRegionSelect = document.getElementById('anon-region') as HTMLSelectElement | null;
-    if (anonRegionSelect) {
-      anonRegionSelect.value = item.region || '';
-    }
-
-    if (this.cfSshCaEnabled && (item.authMethod as string) === 'cf_ca') {
-      this.setAuthMode('cf_ca');
-      const teamInput = document.getElementById('cf-ca-team') as HTMLInputElement | null;
-      if (teamInput && (item as any).cfTeamName) {
-        teamInput.value = (item as any).cfTeamName;
-      }
-    } else {
-      this.setAuthMode(
-        item.authMethod === 'publickey' ? 'key' : item.authMethod === 'none' ? 'none' : 'password'
-      );
-    }
-
-    if (item.encryptedCred) {
-      const cred = await decryptCredentials(item.encryptedCred);
-      if (cred) {
-        (document.getElementById('password') as HTMLInputElement).value = cred.password || '';
-        (document.getElementById('private-key') as HTMLTextAreaElement).value =
-          cred.privateKey || '';
-        (document.getElementById('remember-me') as HTMLInputElement).checked = true;
-      } else {
-        (document.getElementById('password') as HTMLInputElement).value = '';
-        (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
-        (document.getElementById('remember-me') as HTMLInputElement).checked = false;
-      }
-    } else {
-      (document.getElementById('password') as HTMLInputElement).value = '';
-      (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
-      (document.getElementById('remember-me') as HTMLInputElement).checked = false;
-    }
-  }
-
-  private deleteConnection(index: number): void {
-    const raw = localStorage.getItem('cloudssh_recent_connections');
-    let recent: any[] = [];
-    try {
-      recent = raw ? JSON.parse(raw) : [];
-    } catch {
-      /* 本地存储损坏时回退为空列表，无需上报 */
-    }
-
-    if (index >= 0 && index < recent.length) {
-      recent.splice(index, 1);
-      localStorage.setItem('cloudssh_recent_connections', JSON.stringify(recent));
-      this.renderRecentConnections();
-    }
-  }
-
-  private async loadSavedCredentials(): Promise<void> {
-    const recentRaw = localStorage.getItem('cloudssh_recent_connections');
-    let recent: any[] = [];
-    try {
-      recent = recentRaw ? JSON.parse(recentRaw) : [];
-      if (!Array.isArray(recent)) recent = [];
-    } catch {
-      recent = [];
-    }
-
-    // 兼容性迁移：如果无 recent_connections 但存在老版单条 cloudssh_cred，则自动将其迁移并存入历史记录
-    const oldCred = localStorage.getItem('cloudssh_cred');
-    if (recent.length === 0 && oldCred) {
-      const cred = await decryptCredentials(oldCred);
-      if (cred) {
-        const item = {
-          id: `${cred.username}@${cred.host}:${cred.port}`,
-          host: cred.host,
-          port: parseInt(cred.port, 10) || 22,
-          username: cred.username,
-          authMethod: cred.authMethod === 'publickey' ? 'publickey' : 'password',
-          timestamp: Date.now(),
-          encryptedCred: oldCred,
-        };
-        recent.push(item);
-        localStorage.setItem('cloudssh_recent_connections', JSON.stringify(recent));
-        // 清理老旧单项
-        localStorage.removeItem('cloudssh_cred');
-      }
-    }
-
-    // 渲染历史列表
-    this.renderRecentConnections();
-
-    // 默认自动填入最近使用的一条（即第一条）
-    if (recent.length > 0) {
-      this.fillConnection(recent[0]);
-    }
+  private fillConnection(item: LocalTarget): void {
+    (document.getElementById('host') as HTMLInputElement).value = item.host;
+    (document.getElementById('port') as HTMLInputElement).value = String(item.port);
+    (document.getElementById('username') as HTMLInputElement).value = item.username;
+    const region = document.getElementById('anon-region') as HTMLSelectElement | null;
+    if (region) region.value = item.region || '';
+    this.setAuthMode(
+      item.authMethod === 'publickey' ? 'key' : item.authMethod === 'none' ? 'none' : 'password'
+    );
+    // Never expose a saved secret through an editable field.
+    (document.getElementById('password') as HTMLInputElement).value = '';
+    (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
   }
 
   private async handleConnect(): Promise<void> {
     const connectButton = document.getElementById('connect-btn') as HTMLButtonElement;
     if (connectButton.disabled) return;
     const hostInput = (document.getElementById('host') as HTMLInputElement).value;
-    const host = hostInput.replace(/^\[|\]$/g, '').trim();
+    const address = hostInput.replace(/^\[|\]$/g, '').trim();
+    const host = LOCAL_APP ? localAddress(address) ?? '' : address;
     const portInput = document.getElementById('port') as HTMLInputElement;
     const port = parsePort(portInput.value);
     const username = (document.getElementById('username') as HTMLInputElement).value;
     const password = (document.getElementById('password') as HTMLInputElement).value;
     const privateKey = (document.getElementById('private-key') as HTMLTextAreaElement).value;
-    const selectedPassword = this.authMode === 'password' ? password : undefined;
+    let selectedPassword = this.authMode === 'password' ? password : undefined;
+    let onFirstShellReady: FirstShellReady | undefined;
     let selectedPrivateKey = this.authMode === 'key' ? privateKey : undefined;
+    let tabLabel = `${username}@${host}`;
     const authMethod = this.authMode === 'password' ? 'password' : this.authMode === 'none' ? 'none' : 'publickey';
     let certificate: string | undefined;
 
-    let remember = (document.getElementById('remember-me') as HTMLInputElement).checked;
+    if (LOCAL_APP && !host) {
+      notify(t('local.target'), { variant: 'warning' });
+      document.getElementById('host')?.focus();
+      return;
+    }
     // 匿名路径区域选择（仅作为 manual override；系统不会对此路径自动推断）
     const anonRegionSelect = document.getElementById('anon-region') as HTMLSelectElement | null;
     const regionValue = anonRegionSelect ? anonRegionSelect.value : '';
 
-    if (!host || !username) {
+    const validHost = validDeviceHost(host);
+    if (!validHost || !username || username.length > 1024) {
       notify(t('auth.validationHostUser'), {
         title: t('auth.incompleteConnection'),
         variant: 'warning',
       });
-      (document.getElementById(host ? 'username' : 'host') as HTMLInputElement)?.focus();
+      document.getElementById(validHost ? 'username' : 'host')?.focus();
       return;
     }
 
-    if (port === null) {
-      notify(t('auth.validationPort'), {
+    if (port === null || isRestrictedTcpPort(port)) {
+      notify(t(port === null ? 'auth.validationPort' : LOCAL_APP ? 'local.target' : 'rdp.restrictedPort'), {
         title: t('auth.incompleteConnection'),
         variant: 'warning',
       });
@@ -888,12 +697,18 @@ export class ConnectionForm {
       return;
     }
 
-    if (this.authMode === 'key' && !privateKey) {
+    if (this.authMode === 'key' && !privateKey && !this.devices?.usingSaved) {
       notify(t('auth.validationPrivateKey'), {
         title: t('auth.incompleteCredentials'),
         variant: 'warning',
       });
       (document.getElementById('private-key') as HTMLTextAreaElement)?.focus();
+      return;
+    }
+
+    if (!this.devices?.usingSaved && credentialTooLarge(selectedPrivateKey ?? selectedPassword ?? '')) {
+      notify(t('credentials.validationTooLarge'), { variant: 'warning' });
+      document.getElementById(this.authMode === 'key' ? 'private-key' : 'password')?.focus();
       return;
     }
 
@@ -909,15 +724,13 @@ export class ConnectionForm {
       return;
     }
 
-    let cfTeamName: string | undefined;
     if (this.authMode === 'cf_ca') {
       if (!this.cfSshCaEnabled) {
         this.setAuthMode('password');
         return;
       }
-      remember = false;
       const teamInput = document.getElementById('cf-ca-team') as HTMLInputElement | null;
-      cfTeamName = teamInput?.value.trim() || '';
+      const cfTeamName = teamInput?.value.trim() || '';
       if (!cfTeamName) {
         notify(t('auth.cfTeamRequired'), {
           title: t('auth.incompleteCredentials'),
@@ -955,90 +768,66 @@ export class ConnectionForm {
           statusTextEl.innerHTML = `<span class="w-2 h-2 bg-surface-dot inline-block"></span> ${t('auth.statusOffline')}`;
         }
       }
-    }
-
-    if (this.authMode === 'key' && selectedPrivateKey) {
+    } else {
+      const devices = this.devices;
+      if (!devices) return;
       connectButton.disabled = true;
+      const generation = this.connectionGeneration;
       try {
-        const prepared = await preparePrivateKey(selectedPrivateKey, false);
-        if (!prepared || this.authMode !== 'key' ||
+        const login = await devices.prepare({ host, port, username, authMethod, region: regionValue },
+          authMethod === 'publickey' ? privateKey : password);
+        if (!login || generation !== this.connectionGeneration || (anonRegionSelect?.value ?? '') !== regionValue ||
             document.getElementById('auth-section')!.classList.contains('hidden') ||
             (document.getElementById('host') as HTMLInputElement).value !== hostInput ||
             (document.getElementById('username') as HTMLInputElement).value !== username ||
+            (document.getElementById('password') as HTMLInputElement).value !== password ||
             (document.getElementById('private-key') as HTMLTextAreaElement).value !== privateKey ||
             parsePort(portInput.value) !== port) return;
-        selectedPrivateKey = prepared.key;
-        if (prepared.unlocked) {
-          remember = false;
-          (document.getElementById('remember-me') as HTMLInputElement).checked = false;
-          notify(t('auth.keyUnlockTransient'), { variant: 'info' });
-        }
+        selectedPassword = login.password;
+        selectedPrivateKey = login.privateKey;
+        if (login.label) tabLabel = login.label;
+        onFirstShellReady = login.onFirstShellReady;
       } finally { connectButton.disabled = false; }
     }
 
-    // 保存连接历史与凭据
-    let encryptedCred: string | undefined;
-    if (remember) {
-      encryptedCred = await encryptCredentials({
-        host,
-        port: port.toString(),
-        username,
-        password: selectedPassword ?? '',
-        privateKey: selectedPrivateKey,
-        authMethod,
-      });
-    }
-
-    // 更新最近连接列表
-    const recentRaw = localStorage.getItem('cloudssh_recent_connections');
-    let recent: any[] = [];
-    try {
-      recent = recentRaw ? JSON.parse(recentRaw) : [];
-      if (!Array.isArray(recent)) recent = [];
-    } catch {
-      /* 本地存储损坏时回退为空列表，无需上报 */
-    }
-
-    const id = `${username}@${host}:${port}`;
-    const newRecord: Record<string, unknown> = {
-      id,
-      host,
-      port,
-      username,
-      authMethod: this.authMode === 'cf_ca' ? 'cf_ca' : authMethod,
-      timestamp: Date.now(),
+    // A failed local dial or declined host-key change leaves the submitted form editable.
+    const clearCredentials = () => {
+      this.devices?.reset();
+      this.resetKeyPicker?.();
+      (document.getElementById('password') as HTMLInputElement).value = '';
+      (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
     };
-    if (this.authMode === 'cf_ca' && cfTeamName) {
-      newRecord.cfTeamName = cfTeamName;
-    }
-    if (regionValue) {
-      newRecord.region = regionValue;
-    }
-    if (encryptedCred) {
-      newRecord.encryptedCred = encryptedCred;
+
+    if (isUnifiedLocalSession()) {
+      connectButton.disabled = true;
+      try {
+        let knownHost;
+        try { knownHost = await loadKnownHost(host, port, true); }
+        catch { notify(t('local.storageError'), { variant: 'danger' }); return; }
+        const started = await startBridgedLocalSession(tabLabel, {
+          host,
+          port,
+          username,
+          password: selectedPassword,
+          authMethod,
+          privateKey: selectedPrivateKey,
+          certificate,
+          expectedFingerprint: knownHost?.fingerprint,
+          expectedHostKeyType: knownHost?.keyType,
+        }, { onFirstShellReady });
+        if (started) clearCredentials();
+      } finally {
+        connectButton.disabled = false;
+      }
+      return;
     }
 
-    // 去重：如果已有相同 id 记录，先删除
-    recent = recent.filter((r) => r.id !== id);
-    // 插入头部
-    recent.unshift(newRecord);
-    // 限制最近 5 条
-    if (recent.length > 5) {
-      recent = recent.slice(0, 5);
-    }
-    localStorage.setItem('cloudssh_recent_connections', JSON.stringify(recent));
-
-    // 重新渲染历史列表
-    this.renderRecentConnections();
-
-    // The active connection owns the submitted credentials after the form is hidden.
-    (document.getElementById('password') as HTMLInputElement).value = '';
-    (document.getElementById('private-key') as HTMLTextAreaElement).value = '';
-    const tab = this.options.openTerminal(`${username}@${host}`, { host, port, username });
+    clearCredentials();
+    const tab = this.options.openTerminal(tabLabel, { host, port, username });
 
     try {
       // 加载已知主机指纹（TOFU 验证）
-      const knownHost = await loadKnownHost(host, port);
+      const knownHost = await loadKnownHost(host, port, LOCAL_APP);
       if (!tab.containerEl.isConnected) return;
 
       await tab.terminal.connect({
@@ -1052,7 +841,7 @@ export class ConnectionForm {
         expectedFingerprint: knownHost?.fingerprint,
         expectedHostKeyType: knownHost?.keyType,
         locationHint: regionValue || undefined,
-      });
+      }, { onFirstShellReady });
     } catch {
       this.options.closeTerminal(tab.id);
     }

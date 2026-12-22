@@ -263,6 +263,34 @@ describe('SSHAuth keyboard-interactive (RFC 4256)', () => {
     });
   });
 
+  describe('buildPasswordAuthRequest & handleResponse', () => {
+    it('encodes password auth requests (including empty password & special characters)', () => {
+      for (const [username, password] of [
+        ['testuser', 'testpass'],
+        ['testuser', ''],
+        ['user@host', 'p@ssw0rd!#$%'],
+      ]) {
+        expect(SSHAuth.buildPasswordAuthRequest(username, password)).toEqual(
+          concat(
+            new Uint8Array([50]),
+            encodeString(username),
+            encodeString('ssh-connection'),
+            encodeString('password'),
+            new Uint8Array([0]),
+            encodeString(password)
+          )
+        );
+      }
+    });
+
+    it('handles USERAUTH_SUCCESS and rejects unexpected auth message types', () => {
+      expect(SSHAuth.handleResponse(new Uint8Array([52]))).toEqual({ success: true });
+      expect(() => SSHAuth.handleResponse(new Uint8Array([99]))).toThrow(
+        'Unexpected auth message type: 99'
+      );
+    });
+  });
+
   describe('USERAUTH_FAILURE partial success', () => {
     it('parses standards-compliant true and false values', () => {
       const partial = concat(

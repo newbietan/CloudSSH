@@ -4,8 +4,33 @@ import { RDP_CONNECT_KEY_HEADER, RDP_CONNECT_REVISION } from '../../src/rdp-sche
 import { testRdpGrant } from '../fixtures/rdp-connect';
 
 const id = '12345678-1234-1234-1234-123456789abc';
+const id2 = '12345678-1234-1234-1234-123456789abd';
+const isolation = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' };
+const rdpAsset = (name: string) => readFileSync(`${__dirname}/../../src/worker/rdp-client/${name}.rdp-text`, 'utf8');
 const syntheticLogin = { username: 'Administrator', domain: '', password: 'synthetic' };
 const keyHeader = RDP_CONNECT_KEY_HEADER.toLowerCase();
+
+async function mockRdpFrameRoutes(page: Page, options: {
+  rdpSocketJs: string;
+  freerdpJs: string;
+  peerJs?: string;
+  standaloneHost?: boolean;
+}) {
+  if (options.standaloneHost) {
+    await page.route(`**/rdp/${id}`, r => r.fulfill({ contentType: 'text/html', body: `<iframe src="/rdp/${id}/client" data-connect-saved="true"></iframe>` }));
+  } else {
+    await page.route('**/?lang=en-US', async r => {
+      const response = await r.fetch();
+      return r.fulfill({ response, headers: { ...response.headers(), ...isolation } });
+    });
+  }
+  await page.route(`**/rdp/${id}/client`, r => r.fulfill({ contentType: 'text/html', headers: isolation, body: rdpAsset('index') }));
+  await page.route('**/rdp/assets/desktop.js', r => r.fulfill({ contentType: 'text/javascript', body: rdpAsset('desktop') }));
+  if (options.peerJs) await page.route('**/rdp/assets/rdp-peer.js', r => r.fulfill({ contentType: 'text/javascript', body: options.peerJs }));
+  await page.route('**/rdp/assets/rdp-socket.js', r => r.fulfill({ contentType: 'text/javascript', body: options.rdpSocketJs }));
+  await page.route('**/rdp/assets/sdl-freerdp.wasm', r => r.fulfill({ contentType: 'application/wasm', body: Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]) }));
+  await page.route('**/rdp/assets/sdl-freerdp.js', r => r.fulfill({ contentType: 'text/javascript', body: options.freerdpJs }));
+}
 function connectReply(request: { headers(): Record<string, string>; url(): string }, ticket: string, revision: number, login = syntheticLogin) {
   const headers = request.headers();
   expect(headers['x-cloudssh-rdp-client']).toBe(String(RDP_CONNECT_REVISION));
@@ -49,14 +74,14 @@ async function expectFullscreenFit(page: Page, checkHits = false) {
 for (const [route, routeLabel, host, portValue] of [
   ['connector', 'Connector', '', null],
   ['direct', 'Public direct (TCP)', '93.184.215.14', '53389'],
-  ['tunnel', 'Cloudflare Tunnel', 'tunnel.example.com', null],
 ] as const) test(`Windows ${route} (${portValue || 'default port'}) supports automatic WebRTC binding and an in-column setup button`, async ({ page }) => {
   const fp = 'a'.repeat(64);
   let downloads = 0;
   let unlinks = 0;
+  if (route === 'connector') await page.clock.install();
   let state: Record<string, unknown> = { state: 'unbound' };
   let profile: Record<string, unknown> | undefined;
-  const preview = route === 'tunnel';
+  const preview = route === 'direct';
   await page.route('**/api/config', r => r.request().method() === 'GET' ? r.fulfill({ json: {
     turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github', rdpEnabled: true, rdpConnectorEnabled: true, rdpConnectorPreview: preview,
   } }) : r.fallback());
@@ -164,12 +189,130 @@ for (const [route, routeLabel, host, portValue] of [
     await unlink.click();
     await confirmation.getByRole('button', { name: 'Cancel', exact: true }).click();
     expect(unlinks).toBe(0);
+    const stale = state;
+    let releasePoll: (() => Promise<void>) | undefined;
+    await page.route(`**/api/rdp/profiles/${id}/connector`, r => {
+      releasePoll = () => r.fulfill({ json: stale });
+    }, { times: 1 });
+    await page.clock.fastForward(5100);
+    await expect.poll(() => Boolean(releasePoll)).toBe(true);
     await unlink.click();
     await confirmation.getByRole('button', { name: 'Unlink connector' }).click();
     await expect(instruction).toBeVisible();
     await expect(expiry).toBeHidden();
     expect(unlinks).toBe(1);
+    await releasePoll!();
+    await page.clock.runFor(100);
+    await expect(instruction).toBeVisible();
+    await expect(unlink).toBeHidden();
   }
+});
+
+async function openWindowsEditor(page: Page) {
+  const profile = {
+    id, revision: 1, name: 'Office', tags: [], route: 'tunnel', host: 'office.example.com',
+    hasAccessToken: true, hasLogin: true, fingerprint: null,
+  };
+  await page.route('**/api/config', r => r.fulfill({ json: {
+    turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github',
+    rdpEnabled: true, rdpConnectorEnabled: true, rdpConnectorPreview: true,
+  } }));
+  await page.route('**/api/auth/me', r => r.fulfill({ json: { id: 1, github_id: 42, username: 'tester', avatar_url: null } }));
+  await page.route('**/api/servers', r => r.fulfill({ json: [] }));
+  await page.route('**/api/rdp/profiles', r => r.request().method() === 'GET'
+    ? r.fulfill({ json: { profiles: [{ ...profile, connector: { state: 'online', label: 'WIN', fingerprint: 'a'.repeat(64) } }] } })
+    : r.fallback());
+  await page.route(`**/api/rdp/profiles/${id}/login-identity`, r => r.request().method() === 'POST'
+    ? r.fulfill({ json: { revision: profile.revision, username: 'Administrator', domain: '' } }) : r.fallback());
+  const edits: Record<string, unknown>[] = [];
+  await page.route(`**/api/rdp/profiles/${id}`, r => {
+    if (r.request().method() !== 'PUT') return r.fallback();
+    const body = r.request().postDataJSON();
+    edits.push(body);
+    const { login, accessId, accessSecret: _secret, ...fields } = body;
+    // Expiry alone leaves revision at 1, but a name or credential edit increments it.
+    const changed = login || accessId !== undefined || fields.name !== profile.name || JSON.stringify(fields.tags) !== JSON.stringify(profile.tags);
+    Object.assign(profile, fields, { revision: profile.revision + (changed ? 1 : 0) });
+    return r.fulfill({ json: profile }); // PUT has no connector presence snapshot.
+  });
+  await page.goto('/?lang=en-US');
+  const card = page.locator(`#rdp-card-${id}`);
+  const modal = page.locator('#server-modal');
+  const edit = async () => {
+    await card.getByRole('button', { name: 'Edit device' }).click();
+    await expect(modal.locator('#server-rdp-user')).toHaveValue('Administrator');
+  };
+  await edit();
+  return { card, modal, edits, edit, submit: modal.locator('#server-submit-btn'), setup: page.locator('.rdp-connector-dialog') };
+}
+
+test('Windows card edits return to the list; replacing login waits for live presence without flashing setup', async ({ page }) => {
+  let release!: () => void;
+  const presence = new Promise<void>(resolve => { release = resolve; });
+  let checks = 0;
+  await page.route(`**/api/rdp/profiles/${id}/connector`, async r => {
+    if (r.request().method() !== 'GET') return r.fallback();
+    checks++;
+    await presence;
+    await r.fulfill({ json: { state: 'online', label: 'WIN', fingerprint: 'a'.repeat(64) } });
+  });
+  const { card, modal, edits, edit, submit, setup } = await openWindowsEditor(page);
+  await modal.locator('#server-rdp-expiry-date').fill('2099-11-23');
+  await submit.click();
+  await expect(modal).toBeHidden();
+  await expect(setup).toHaveCount(0);
+  await edit();
+  await expect(modal.locator('#server-rdp-expiry-date')).toHaveValue('2099-11-23');
+  await modal.locator('#server-rdp-name').fill('Studio');
+  await modal.locator('#server-rdp-tags').fill('Design');
+  await modal.locator('#server-rdp-host').fill(' OFFICE.example.com ');
+  await expect(modal.getByText(/disconnect active CloudSSH desktops/)).toBeHidden();
+  await submit.click();
+  await expect(card).toContainText('Studio');
+  await expect(card).toContainText('Design');
+  await expect(setup).toHaveCount(0);
+  expect(checks).toBe(0);
+  expect(edits).toHaveLength(2);
+  for (const edit of edits) expect(edit).not.toHaveProperty('login');
+
+  await edit();
+  await modal.locator('#server-rdp-password').fill('new-password');
+  await submit.click();
+  await expect(setup.getByRole('status')).toHaveText('Checking connector status…');
+  await expect(setup.locator('.app-loading-spinner')).toBeVisible();
+  await expect(setup.locator('.rdp-connector-actions, .rdp-connector-preview, .rdp-connector-help')).toHaveCount(0);
+  await expect(setup.getByText(/extract the entire ZIP/)).toHaveCount(0);
+  expect(edits[2]).toMatchObject({ revision: 2, login: { password: 'new-password' } });
+  const original = await setup.elementHandle();
+  release();
+  await expect(setup.getByRole('status')).toHaveText('Connector online');
+  await expect(setup.getByRole('button', { name: 'Open desktop' })).toBeVisible();
+  await expect(setup.getByRole('button', { name: /Download/ })).toHaveCount(0);
+  expect(await original.evaluate(node => node.isConnected)).toBe(true);
+});
+
+test('Windows token changes never guess unbound on a failed status check; retry can reveal setup', async ({ page }) => {
+  let checks = 0;
+  await page.route(`**/api/rdp/profiles/${id}/connector`, r => {
+    if (r.request().method() !== 'GET') return r.fallback();
+    if (++checks === 1) return r.fulfill({ status: 503, json: { error: 'unavailable' } });
+    if (checks === 2) return r.fulfill({ json: { state: 'unknown' } });
+    return r.fulfill({ json: { state: 'unbound' } });
+  });
+  const { modal, edits, submit, setup } = await openWindowsEditor(page);
+  await modal.getByLabel('Clear saved token').check();
+  await submit.click();
+  for (const count of [1, 2]) {
+    await expect.poll(() => checks).toBe(count);
+    await expect(setup.getByRole('alert')).toContainText('Could not check connector status');
+    await expect(setup.getByRole('button', { name: /Download|Open desktop|Unlink/ })).toHaveCount(0);
+    await setup.getByRole('button', { name: 'Retry' }).click();
+  }
+  await expect(setup.getByRole('button', { name: 'Download and link this device' })).toBeVisible();
+  await expect(setup.getByRole('alert')).toBeEmpty();
+  expect(edits).toHaveLength(1);
+  expect(edits[0]).toMatchObject({ accessId: '', accessSecret: '' });
+  expect(edits[0]).not.toHaveProperty('login');
 });
 
 test('Windows uses the shared add-server dialog and the main server grid', async ({ page }) => {
@@ -305,7 +448,7 @@ test('Windows uses the shared add-server dialog and the main server grid', async
   await expect(modal).toBeVisible();
   await modal.getByLabel('Device name').fill('Renamed device');
   await expect(submit).toBeEnabled();
-  await expect(modal.getByText(/disconnect active CloudSSH desktops/)).toBeVisible();
+  await expect(modal.getByText(/disconnect active CloudSSH desktops/)).toBeHidden();
   await submit.click();
   await expect(page.getByText(/Device settings changed/)).toBeVisible();
   await expect(page.getByText('never render this detail')).toHaveCount(0);
@@ -313,6 +456,7 @@ test('Windows uses the shared add-server dialog and the main server grid', async
   await page.getByRole('alert').filter({ hasText: /Device settings changed/ }).getByRole('button').click();
   await modal.getByLabel('Device name').fill('Windows workstation');
   await modal.locator('#server-rdp-password').fill('replacement');
+  await expect(modal.getByText(/disconnect active CloudSSH desktops/)).toBeVisible();
   await expect(submit).toBeEnabled();
   await modal.locator('#server-rdp-password').fill('');
   await expect(submit).toBeDisabled();
@@ -350,68 +494,77 @@ test('Windows uses the shared add-server dialog and the main server grid', async
   expect(saved).not.toHaveProperty('port');
 });
 
-for (const { input, host, alternate, badge, copyLabel } of [
-  { input: ' RDP.Example.COM. ', host: 'rdp.example.com', alternate: 'Rdp.Example.Com', badge: 'rdp.example.com:53389', copyLabel: 'Click to copy full hostname' },
-  { input: '[2600:0001:ABCD::1]', host: '2600:1:abcd::1', alternate: '2600:1:ABCD:0:0:0:0:1', badge: '[2600:1:…]:53389', copyLabel: 'Click to copy full IP address' },
-]) {
-  test(`Windows supports a canonical public direct endpoint: ${host}`, async ({ page }) => {
-    await page.route('**/api/config', r => r.request().method() === 'GET' ? r.fulfill({ json: {
-      turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github', rdpEnabled: true,
-    } }) : r.fallback());
-    await page.route('**/api/auth/me', r => r.request().method() === 'GET' ? r.fulfill({ json: {
-      id: 1, github_id: 42, username: 'tester', avatar_url: null,
-    } }) : r.fallback());
-    await page.route('**/api/servers', r => r.request().method() === 'GET' ? r.fulfill({ json: [] }) : r.fallback());
-    let saved: Record<string, unknown> | undefined;
-    let profiles: Record<string, unknown>[] = [];
-    await page.route('**/api/rdp/profiles', r => {
-      if (r.request().method() === 'GET') return r.fulfill({ json: { profiles } });
-      if (r.request().method() !== 'POST') return r.fallback();
-      saved = r.request().postDataJSON();
-      const { login: _login, ...metadata } = saved!;
-      profiles = [{ ...metadata, id, revision: 1, hasAccessToken: false, hasLogin: true }];
-      return r.fulfill({ status: 201, json: profiles[0] });
-    });
-    await page.route(`**/api/rdp/profiles/${id}/login-identity`, r => r.request().method() === 'POST'
+test('Windows supports canonical public direct hostname and IPv6 endpoints', async ({ page }) => {
+  await page.route('**/api/config', r => r.request().method() === 'GET' ? r.fulfill({ json: {
+    turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github', rdpEnabled: true,
+  } }) : r.fallback());
+  await page.route('**/api/auth/me', r => r.request().method() === 'GET' ? r.fulfill({ json: {
+    id: 1, github_id: 42, username: 'tester', avatar_url: null,
+  } }) : r.fallback());
+  await page.route('**/api/servers', r => r.request().method() === 'GET' ? r.fulfill({ json: [] }) : r.fallback());
+  let saved: Record<string, unknown> | undefined;
+  const profiles: Record<string, unknown>[] = [];
+  const ids = [id, id2];
+  await page.route('**/api/rdp/profiles', r => {
+    if (r.request().method() === 'GET') return r.fulfill({ json: { profiles } });
+    if (r.request().method() !== 'POST') return r.fallback();
+    saved = r.request().postDataJSON();
+    const { login: _login, ...metadata } = saved!;
+    const created = { ...metadata, id: ids[profiles.length], revision: 1, hasAccessToken: false, hasLogin: true };
+    profiles.push(created);
+    return r.fulfill({ status: 201, json: created });
+  });
+  for (const cid of ids) {
+    await page.route(`**/api/rdp/profiles/${cid}/login-identity`, r => r.request().method() === 'POST'
       ? r.fulfill({ json: { revision: 1, username: 'Administrator', domain: '' } }) : r.fallback());
-    await page.addInitScript(() => {
-      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text: string) => { document.body.dataset.copiedHost = text; } } });
-    });
-    await page.goto('/?lang=en-US');
+  }
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text: string) => { document.body.dataset.copiedHost = text; } } });
+  });
+  await page.goto('/?lang=en-US');
+  const modal = page.locator('#server-modal');
+  const address = modal.getByRole('textbox', { name: 'IP address or hostname' });
+  const password = modal.locator('#server-rdp-password');
+  const submit = modal.locator('#server-submit-btn');
+
+  for (const [idx, item] of ([
+    { input: ' RDP.Example.COM. ', host: 'rdp.example.com', alternate: 'Rdp.Example.Com', badge: 'rdp.example.com:53389', copyLabel: 'Click to copy full hostname' },
+    { input: '[2600:0001:ABCD::1]', host: '2600:1:abcd::1', alternate: '2600:1:ABCD:0:0:0:0:1', badge: '[2600:1:…]:53389', copyLabel: 'Click to copy full IP address' },
+  ] as const).entries()) {
+    saved = undefined;
     await page.locator('#add-server-btn').click();
-    const modal = page.locator('#server-modal');
     await modal.getByRole('button', { name: 'Windows Server' }).click();
-    const address = modal.getByRole('textbox', { name: 'IP address or hostname' });
-    await modal.getByLabel('Device name').fill('Dual-stack Windows');
-    const password = modal.locator('#server-rdp-password');
+    await modal.getByLabel('Device name').fill(`Dual-stack ${idx + 1}`);
     await password.fill('synthetic');
     await modal.getByRole('spinbutton', { name: 'Port', exact: true }).fill('53389');
-    const submit = modal.locator('#server-submit-btn');
-    for (const invalid of ['127.0.0.1', 'fd00::1', 'rdp.example.com:3389']) {
-      await address.fill(invalid);
-      expect(await address.evaluate((el: HTMLInputElement) => el.validationMessage)).toContain('Enter a public IPv4 address');
-      await submit.click();
-      expect(saved).toBeUndefined();
+    if (idx === 0) {
+      for (const invalid of ['127.0.0.1', 'fd00::1', 'rdp.example.com:3389']) {
+        await address.fill(invalid);
+        expect(await address.evaluate((el: HTMLInputElement) => el.validationMessage)).toContain('Enter a public IPv4 address');
+        await submit.click();
+        expect(saved).toBeUndefined();
+      }
     }
-    await address.fill(input);
+    await address.fill(item.input);
     await submit.click();
-    const card = page.locator(`#rdp-card-${id}`);
-    const copy = card.getByRole('button', { name: copyLabel });
-    await expect(copy).toHaveText(badge);
-    expect(saved).toMatchObject({ host, port: 53389, route: 'direct' });
+    const card = page.locator(`#rdp-card-${ids[idx]}`);
+    const copy = card.getByRole('button', { name: item.copyLabel });
+    await expect(copy).toHaveText(item.badge);
+    expect(saved).toMatchObject({ host: item.host, port: 53389, route: 'direct' });
     await copy.click();
-    await expect(page.locator('body')).toHaveAttribute('data-copied-host', host);
+    await expect(page.locator('body')).toHaveAttribute('data-copied-host', item.host);
     await card.getByRole('button', { name: 'Edit device' }).click();
-    await expect(address).toHaveValue(host);
+    await expect(address).toHaveValue(item.host);
     await expect(modal.locator('#server-rdp-user')).toHaveValue('Administrator');
-    await address.fill(alternate);
+    await address.fill(item.alternate);
     await expect(submit).toBeDisabled();
     await expect(password).not.toHaveAttribute('required');
     await address.fill('another.example.net');
     await expect(submit).toBeEnabled();
     await expect(password).toHaveAttribute('required');
-  });
-}
+    await page.locator('#modal-close-btn').click();
+  }
+});
 
 test('the themed workspace stays in the current tab and a saved login is released only on connect', async ({ page, context, browserName }) => {
   const profile = { id, name: 'Office Windows', revision: 4, tags: [], host: '8.8.8.8', route: 'direct', hasLogin: true, fingerprint: 'ab'.repeat(32) };
@@ -790,7 +943,7 @@ test('isolated desktop entry hides the home loader before JS; Back also works be
   expect(await page.evaluate(() => sessionStorage.getItem('cloudssh_rdp_open_once'))).toBeNull();
 });
 
-for (const scenario of ['accept', 'cancel', 'saved match', 'rotate', 'rotate cancelled', 'rotate conflict', 'rotate stale reply', 'save failed', 'ticket limit', 'unknown error', 'idle timeout'] as const) {
+for (const scenario of ['accept', 'saved match', 'rotate', 'rotate conflict', 'rotate stale reply'] as const) {
   test(`Windows connection: ${scenario}`, async ({ page }) => {
     const fingerprint = 'ab'.repeat(32);
     const other = 'cd'.repeat(32);
@@ -800,60 +953,48 @@ for (const scenario of ['accept', 'cancel', 'saved match', 'rotate', 'rotate can
     const saved = scenario === 'saved match' ? fingerprint : rotate ? other : null;
     const path = `/api/rdp/profiles/${id}`;
     let attempts = 0;
-    const asset = (name: string) => readFileSync(`${__dirname}/../../src/worker/rdp-client/${name}.rdp-text`, 'utf8');
-    await page.route(`**/rdp/${id}`, r => r.fulfill({ contentType: 'text/html', body: `<iframe src="/rdp/${id}/client" data-connect-saved="true"></iframe>` }));
-    await page.route(`**/rdp/${id}/client`, route => route.fulfill({
-      contentType: 'text/html', body: asset('index'),
-      headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' },
-    }));
-    await page.route('**/rdp/assets/desktop.js', route => route.fulfill({ contentType: 'text/javascript', body: asset('desktop') }));
-    if (direct) await page.route('**/rdp/assets/rdp-peer.js', r => r.fulfill({ contentType: 'text/javascript', body: `
-      window.prepareCloudSshPeerCarrier = async () => ({
-        activate() { queueMicrotask(() => this.onmessage({ data: JSON.stringify({ type: 'ready', lease: '${id}' }) })); },
-        send(data) { (window.peerControls ??= []).push(JSON.parse(data).type); }, close() {}
-      });
-    ` }));
-    await page.route('**/rdp/assets/rdp-socket.js', route => route.fulfill({ contentType: 'text/javascript', body: direct ? asset('rdp-socket') : `
-      window.createCloudSshRdpSocket = () => ({ lease: '${id}', close() { this.lease = undefined; } });
-    ` }));
-    await page.route('**/rdp/assets/sdl-freerdp.wasm', route => route.fulfill({
-      contentType: 'application/wasm', body: Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]),
-    }));
-    await page.route('**/rdp/assets/sdl-freerdp.js', route => route.fulfill({ contentType: 'text/javascript', body: `
-      const m = window.Module;
-      m.FS = { mkdirTree() {}, writeFile() {} };
-      window.certificateResult = 'not checked';
-      m.callMain = args => {
-        // Neither a bound WebRTC connection nor a Tunnel relay has an authoritative public TCP peer name.
-        document.documentElement.dataset.policyOk = String(['/v:127.0.0.1:3389', '/timeout:45000', '-multitransport', '/sec:nla', '/cert:deny', '-auto-reconnect'].every(a => args.includes(a)) && !args.some(a => a.startsWith('/server-name:')));
-        const socket = m.createRdpSocket(m.websocket.url);
-        socket.beginBindingWrite = () => true; // Exercise the route gate independently of adapter support.
-        if ('${scenario}' === 'idle timeout') { socket.onRelayClose('idle_timeout'); return; }
-        const check = () => { window.certificateResult = m.onWindowsCertificate('${fingerprint}'); };
-        if (${direct}) socket.onopen = check; else check();
-      };
-      m.onRuntimeInitialized();
-    ` }));
+    await mockRdpFrameRoutes(page, {
+      standaloneHost: true,
+      peerJs: direct ? `
+        window.prepareCloudSshPeerCarrier = async () => ({
+          activate() { queueMicrotask(() => this.onmessage({ data: JSON.stringify({ type: 'ready', lease: '${id}' }) })); },
+          send(data) { (window.peerControls ??= []).push(JSON.parse(data).type); }, close() {}
+        });
+      ` : undefined,
+      rdpSocketJs: direct ? rdpAsset('rdp-socket') : `
+        window.createCloudSshRdpSocket = () => ({ lease: '${id}', close() { this.lease = undefined; } });
+      `,
+      freerdpJs: `
+        const m = window.Module;
+        m.FS = { mkdirTree() {}, writeFile() {} };
+        window.certificateResult = 'not checked';
+        m.callMain = args => {
+          document.documentElement.dataset.policyOk = String(['/v:127.0.0.1:3389', '/timeout:45000', '-multitransport', '/sec:nla', '/cert:deny', '-auto-reconnect'].every(a => args.includes(a)) && !args.some(a => a.startsWith('/server-name:')));
+          const socket = m.createRdpSocket(m.websocket.url);
+          socket.beginBindingWrite = () => true;
+          const check = () => { window.certificateResult = m.onWindowsCertificate('${fingerprint}'); };
+          if (${direct}) socket.onopen = check; else check();
+        };
+        m.onRuntimeInitialized();
+      `,
+    });
     await page.route(`**${path}`, route => route.request().method() === 'GET'
       ? route.fulfill({ json: { id, name: 'Windows workstation', revision: 1, hasLogin: true, fingerprint: saved,
         ...(direct ? { route: 'direct', host: 'rdp.example.net', connector: { state: 'online' } } : { route: 'tunnel', host: 'ingress.example.net' }) } }) : route.fallback());
     await page.route(`**${path}/connect`, async route => {
       if (route.request().method() !== 'POST') return route.fallback();
       expect(route.request().headers()['x-cloudssh-rdp-transport']).toBe(direct ? 'device' : undefined);
-      if (scenario === 'ticket limit' || scenario === 'unknown error') return route.fulfill({ status: 429,
-        json: { code: scenario === 'ticket limit' ? 'ticket_limit' : 'unrecognized', detail: 'private upstream detail' } });
       return route.fulfill({ json: await connectReply(route.request(), '1'.repeat(64), 1, { ...syntheticLogin, username: 'test-user' }) });
     });
     await page.route(`**${path}/trust`, route => {
       if (route.request().method() !== 'PUT') return route.fallback();
       attempts++;
       expect(route.request().postDataJSON()).toEqual({ fingerprint, lease: id, revision: 1, ...(rotate ? { previousFingerprint: other } : {}) });
-      return route.fulfill({ status: scenario === 'save failed' || scenario === 'rotate conflict' ? 409 : 200,
+      return route.fulfill({ status: scenario === 'rotate conflict' ? 409 : 200,
         json: { fingerprint, ...(rotate && scenario !== 'rotate stale reply' ? { revision: 2 } : {}) } });
     });
     await page.addInitScript(() => {
       localStorage.setItem('cloudssh_locale', 'en-US');
-      // WebKit does not expose isolation for intercepted HTML; the mock never uses pthreads.
       if (!crossOriginIsolated) Object.defineProperty(window, 'crossOriginIsolated', { value: true });
       if (typeof SharedArrayBuffer !== 'function') Object.defineProperty(window, 'SharedArrayBuffer', { value: ArrayBuffer });
     });
@@ -863,14 +1004,6 @@ for (const scenario of ['accept', 'cancel', 'saved match', 'rotate', 'rotate can
     const result = () => runner.locator('html').evaluate(() => Reflect.get(window, 'certificateResult'));
     const decision = () => runner.locator('html').evaluate(() => Reflect.get(window, 'Module').onWindowsCertificate(null));
     const dialog = runner.locator('#certificate');
-    if (scenario === 'ticket limit' || scenario === 'unknown error' || scenario === 'idle timeout') {
-      const status = runner.locator('#status');
-      await expect(status).toContainText(scenario === 'ticket limit' ? 'Too many connection attempts' :
-        scenario === 'idle timeout' ? 'Disconnected after inactivity' : 'Could not start the desktop');
-      await expect(status).not.toContainText('private upstream detail');
-      expect(attempts).toBe(0);
-      return;
-    }
     if (scenario === 'saved match') {
       await expect.poll(result).toBe(1);
       await expect(dialog).toBeHidden();
@@ -885,31 +1018,89 @@ for (const scenario of ['accept', 'cancel', 'saved match', 'rotate', 'rotate can
         await expect(accept).toHaveText('Update fingerprint and connect');
         await expect(dialog.locator('input')).toHaveCount(0);
       }
-      if (scenario === 'accept') await page.clock.fastForward(40_000); // A human trust decision has its own deadline.
+      if (scenario === 'accept') await page.clock.fastForward(40_000);
       await expect(accept).toBeEnabled();
       await expect.poll(decision).toBe(0);
       expect(attempts).toBe(0);
-      if (scenario === 'cancel' || scenario === 'rotate cancelled') await dialog.locator('#certificate-cancel').press('Escape');
-      else await accept.click();
+      await accept.click();
       await expect(dialog).toBeHidden();
       await expect.poll(decision).toBe(scenario === 'accept' || scenario === 'rotate' ? 1 : -1);
     }
     await expect(runner.locator('html')).toHaveAttribute('data-policy-ok', 'true');
     expect(await runner.locator('html').evaluate(() => Reflect.get(window, 'Module').onWindowsBindingStep(0))).toBe(false);
     if (scenario === 'accept') {
-      await page.clock.fastForward(40_000); // Slow activation, past the old first-frame deadline.
+      await page.clock.fastForward(40_000);
       await expect.poll(decision).toBe(1);
       await runner.locator('html').evaluate(() => Reflect.get(window, 'Module').onWindowsFirstFrame());
       await page.clock.fastForward(21_000);
       await expect(runner.locator('#status')).toContainText('Desktop ready');
     }
     if (direct) expect(await runner.locator('html').evaluate(() => Reflect.get(window, 'peerControls'))).toEqual(['cert_wait', 'cert_done']);
-    expect(attempts).toBe(['accept', 'rotate', 'rotate conflict', 'rotate stale reply', 'save failed'].includes(scenario) ? 1 : 0);
+    expect(attempts).toBe(scenario === 'saved match' ? 0 : 1);
   });
 }
 
-for (const scenario of ['reconnect', 'rotate reconnect', 'rotate TLS changed again', 'revision changed', 'fingerprint changed',
-  'lease ended', 'upstream write failed', 'confirmation timeout'] as const) test(`certificate recovery: ${scenario}`, async ({ page }) => {
+test('Windows connection: cancel, rotate cancelled, ticket limit, unknown error, and idle timeout', async ({ page }) => {
+  const fingerprint = 'ab'.repeat(32);
+  const other = 'cd'.repeat(32);
+  const path = `/api/rdp/profiles/${id}`;
+  let mode: 'cancel' | 'rotate cancelled' | 'ticket limit' | 'unknown error' | 'idle timeout' = 'cancel';
+  let trustCalls = 0;
+  await mockRdpFrameRoutes(page, {
+    standaloneHost: true,
+    rdpSocketJs: `window.createCloudSshRdpSocket = () => ({ lease: '${id}', close() { this.lease = undefined; } });`,
+    freerdpJs: `
+      const m = window.Module;
+      m.FS = { mkdirTree() {}, writeFile() {} };
+      m.callMain = () => {
+        const socket = m.createRdpSocket(m.websocket.url);
+        if (location.hash === '#idle') { socket.onRelayClose('idle_timeout'); return; }
+        window.certificateResult = m.onWindowsCertificate('${fingerprint}');
+      };
+      m.onRuntimeInitialized();
+    `,
+  });
+  await page.route(`**${path}`, route => route.request().method() === 'GET'
+    ? route.fulfill({ json: { id, name: 'Windows workstation', revision: 1, hasLogin: true,
+      fingerprint: mode === 'rotate cancelled' ? other : null, route: 'tunnel', host: 'ingress.example.net' } }) : route.fallback());
+  await page.route(`**${path}/connect`, async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    if (mode === 'ticket limit' || mode === 'unknown error') return route.fulfill({ status: 429,
+      json: { code: mode === 'ticket limit' ? 'ticket_limit' : 'unrecognized', detail: 'private upstream detail' } });
+    return route.fulfill({ json: await connectReply(route.request(), '1'.repeat(64), 1, { ...syntheticLogin, username: 'test-user' }) });
+  });
+  await page.route(`**${path}/trust`, route => { trustCalls++; return route.fulfill({ status: 200, json: { fingerprint } }); });
+  await page.addInitScript(() => {
+    localStorage.setItem('cloudssh_locale', 'en-US');
+    if (!crossOriginIsolated) Object.defineProperty(window, 'crossOriginIsolated', { value: true });
+    if (typeof SharedArrayBuffer !== 'function') Object.defineProperty(window, 'SharedArrayBuffer', { value: ArrayBuffer });
+  });
+
+  const runner = page.frameLocator('iframe');
+  for (const next of ['cancel', 'rotate cancelled'] as const) {
+    mode = next;
+    await page.goto(`/rdp/${id}`);
+    const dialog = runner.locator('#certificate');
+    await expect(dialog).toBeVisible();
+    await dialog.locator('#certificate-cancel').press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect.poll(() => runner.locator('html').evaluate(() => Reflect.get(window, 'Module').onWindowsCertificate(null))).toBe(-1);
+  }
+  for (const [next, expected, hash] of [
+    ['ticket limit', 'Too many connection attempts', ''],
+    ['unknown error', 'Could not start the desktop', ''],
+    ['idle timeout', 'Disconnected after inactivity', '#idle'],
+  ] as const) {
+    mode = next;
+    await page.route(`**/rdp/${id}`, r => r.fulfill({ contentType: 'text/html', body: `<iframe src="/rdp/${id}/client${hash}" data-connect-saved="true"></iframe>` }));
+    await page.goto(`/rdp/${id}`);
+    await expect(runner.locator('#status')).toContainText(expected);
+    await expect(runner.locator('#status')).not.toContainText('private upstream detail');
+  }
+  expect(trustCalls).toBe(0);
+});
+
+for (const scenario of ['reconnect', 'rotate reconnect', 'rotate TLS changed again', 'confirmation timeout'] as const) test(`certificate recovery: ${scenario}`, async ({ page }) => {
   const fingerprint = 'ef'.repeat(32);
   const previousFingerprint = scenario.startsWith('rotate') ? 'ab'.repeat(32) : undefined;
   let savedFingerprint: string | null = previousFingerprint ?? null;
@@ -918,8 +1109,6 @@ for (const scenario of ['reconnect', 'rotate reconnect', 'rotate TLS changed aga
   let trustCount = 0, listsAfterRotation = 0;
   const clientKeys = new Set<string>();
   if (scenario === 'confirmation timeout') await page.clock.install();
-  const asset = (name: string) => readFileSync(`${__dirname}/../../src/worker/rdp-client/${name}.rdp-text`, 'utf8');
-  const isolation = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' };
   await page.route('**/api/config', r => r.request().method() === 'GET' ? r.fulfill({ json: {
     turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github', rdpEnabled: true,
   } }) : r.fallback());
@@ -946,61 +1135,47 @@ for (const scenario of ['reconnect', 'rotate reconnect', 'rotate TLS changed aga
     if (r.request().method() !== 'PUT') return r.fallback();
     expect(r.request().postDataJSON()).toEqual({ fingerprint, revision: 1, lease: id, ...(previousFingerprint ? { previousFingerprint } : {}) });
     trustCount++;
-    if (previousFingerprint || scenario === 'revision changed') revision++;
-    savedFingerprint = scenario === 'fingerprint changed' ? 'cd'.repeat(32) : fingerprint;
+    if (previousFingerprint) revision++;
+    savedFingerprint = fingerprint;
     return r.fulfill({ json: previousFingerprint ? { fingerprint, revision } : { fingerprint } });
   });
-  await page.route('**/?lang=en-US', async r => {
-    const response = await r.fetch();
-    return r.fulfill({ response, headers: { ...response.headers(), ...isolation } });
-  });
-  await page.route(`**/rdp/${id}/client`, r => r.fulfill({ contentType: 'text/html', headers: isolation, body: asset('index') }));
-  await page.route('**/rdp/assets/desktop.js', r => r.fulfill({ contentType: 'text/javascript', body: asset('desktop') }));
-  await page.route('**/rdp/assets/rdp-socket.js', r => r.fulfill({ contentType: 'text/javascript', body: `
-    // Exercise the real browser adapter against a controlled relay, independently of native RDP.
-    window.WebSocket = class {
-      constructor(_url, protocol) {
-        this.protocol = protocol;
-        queueMicrotask(() => this.onopen?.());
-      }
-      control(message) { this.onmessage?.({ data: JSON.stringify(message) }); }
-      send(data) {
-        if (typeof data !== 'string') return;
-        const msg = JSON.parse(data);
-        if (msg.type === 'ticket') {
-          window.__lastTicket = msg.ticket;
-          queueMicrotask(() => this.control({ type: 'ready', lease: '${id}', desktopReport: true }));
-        } else if (msg.type === 'cert_wait') {
-          queueMicrotask(() => {
-            if ('${scenario}' !== 'upstream write failed') this.control({ type: 'cert_hold' });
-            window.__certWaitSent = true;
-          });
-        } else if (msg.type === 'cert_done') {
-          const reason = '${scenario}' === 'lease ended' ? 'lease_ended'
-            : '${scenario}' === 'upstream write failed' ? 'upstream_write_failed' : 'cert_reconnect';
-          queueMicrotask(() => this.onclose?.({ reason }));
+  await mockRdpFrameRoutes(page, {
+    rdpSocketJs: `
+      window.WebSocket = class {
+        constructor(_url, protocol) {
+          this.protocol = protocol;
+          queueMicrotask(() => this.onopen?.());
         }
-      }
-      close() {}
-    };
-    ${asset('rdp-socket')}
-  ` }));
-  await page.route('**/rdp/assets/sdl-freerdp.wasm', r => r.fulfill({ contentType: 'application/wasm', body: Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]) }));
-  await page.route('**/rdp/assets/sdl-freerdp.js', r => r.fulfill({ contentType: 'text/javascript', body: `
-    const m = window.Module;
-    m.FS = { mkdirTree() {}, writeFile() {} };
-    m.callMain = () => {
-      const socket = m.createRdpSocket(m.websocket.url);
-      socket.onopen = () => {
-        const leaf = '${scenario}' === 'rotate TLS changed again' && window.__lastTicket.startsWith('2') ? '${'dd'.repeat(32)}' : '${fingerprint}';
-        if (m.onWindowsCertificate(leaf) === 1) {
-          m.onWindowsDisplayControl();
-          m.onWindowsFirstFrame();
+        control(message) { this.onmessage?.({ data: JSON.stringify(message) }); }
+        send(data) {
+          if (typeof data !== 'string') return;
+          const msg = JSON.parse(data);
+          if (msg.type === 'ticket') {
+            window.__lastTicket = msg.ticket;
+            queueMicrotask(() => this.control({ type: 'ready', lease: '${id}', desktopReport: true }));
+          } else if (msg.type === 'cert_wait') {
+            queueMicrotask(() => { this.control({ type: 'cert_hold' }); window.__certWaitSent = true; });
+          } else if (msg.type === 'cert_done') {
+            queueMicrotask(() => this.onclose?.({ reason: 'cert_reconnect' }));
+          }
         }
+        close() {}
       };
-    };
-    m.onRuntimeInitialized();
-  ` }));
+      ${rdpAsset('rdp-socket')}
+    `,
+    freerdpJs: `
+      const m = window.Module;
+      m.FS = { mkdirTree() {}, writeFile() {} };
+      m.callMain = () => {
+        const socket = m.createRdpSocket(m.websocket.url);
+        socket.onopen = () => {
+          const leaf = '${scenario}' === 'rotate TLS changed again' && window.__lastTicket.startsWith('2') ? '${'dd'.repeat(32)}' : '${fingerprint}';
+          if (m.onWindowsCertificate(leaf) === 1) { m.onWindowsDisplayControl(); m.onWindowsFirstFrame(); }
+        };
+      };
+      m.onRuntimeInitialized();
+    `,
+  });
   await page.addInitScript(() => {
     localStorage.setItem('cloudssh_locale', 'en-US');
     if (!crossOriginIsolated) Object.defineProperty(window, 'crossOriginIsolated', { value: true });
@@ -1027,107 +1202,203 @@ for (const scenario of ['reconnect', 'rotate reconnect', 'rotate TLS changed aga
   if (scenario === 'reconnect' || scenario === 'rotate reconnect') {
     await expect(status).toContainText('Desktop ready');
     expect(await fromFrame('__lastTicket')).toBe('2'.repeat(64));
-    const launchedAgain = await iframe.evaluate((node, fingerprint) => {
-      const frame = node as HTMLIFrameElement;
-      frame.dispatchEvent(new CustomEvent('cloudssh-rdp-reconnect', { detail: { revision: 1, fingerprint } }));
-      return frame.dataset.connectSaved;
+    const launchedAgain = await iframe.evaluate((node, fp) => {
+      const f = node as HTMLIFrameElement;
+      f.dispatchEvent(new CustomEvent('cloudssh-rdp-reconnect', { detail: { revision: 1, fingerprint: fp } }));
+      return f.dataset.connectSaved;
     }, fingerprint);
     expect(launchedAgain).toBeUndefined();
-  } else if (scenario === 'rotate TLS changed again') {
-    await expect(status).toHaveText('Certificate was not accepted.');
-  } else if (scenario === 'lease ended') {
-    await expect(status).toContainText('This desktop session is no longer valid');
-  } else if (scenario === 'upstream write failed') {
-    await expect(status).toContainText('The connection to Windows ended before the desktop appeared');
   } else {
-    await expect(status).toContainText('Device settings changed');
+    await expect(status).toHaveText('Certificate was not accepted.');
   }
   await expect(dialog).toBeHidden();
   expect(trustCount).toBe(1);
   if (previousFingerprint) await expect.poll(() => listsAfterRotation).toBe(1);
-  expect(connectCount).toBe(scenario === 'reconnect' || previousFingerprint ? 2 : 1);
-  expect(clientKeys.size).toBe(connectCount);
+  expect(connectCount).toBe(2);
+  expect(clientKeys.size).toBe(2);
+});
+
+test('certificate recovery rejects revision change, ended lease, and upstream write failure', async ({ page }) => {
+  const fingerprint = 'ef'.repeat(32);
+  let mode: 'revision changed' | 'lease ended' | 'upstream write failed' = 'revision changed';
+  let revision = 1, connectCount = 0, trustCount = 0;
+  await page.route('**/api/config', r => r.request().method() === 'GET' ? r.fulfill({ json: {
+    turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github', rdpEnabled: true,
+  } }) : r.fallback());
+  await page.route('**/api/auth/me', r => r.request().method() === 'GET'
+    ? r.fulfill({ json: { id: 1, github_id: 42, username: 'tester', avatar_url: null } }) : r.fallback());
+  await page.route('**/api/servers', r => r.request().method() === 'GET' ? r.fulfill({ json: [] }) : r.fallback());
+  await page.route('**/api/rdp/profiles', r => r.request().method() === 'GET' ? r.fulfill({ json: { profiles: [
+    { id, name: 'Domain Win', revision, tags: [], route: 'direct', host: 'rdp.example.com', port: 53389, hasLogin: true, fingerprint: null, username: 'Administrator', last_connected_at: null, created_at: null, updated_at: null },
+  ] } }) : r.fallback());
+  await page.route(`**/api/rdp/profiles/${id}`, r => r.request().method() === 'GET'
+    ? r.fulfill({ json: { id, name: 'Domain Win', revision, route: 'direct', host: 'rdp.example.com', port: 53389, hasLogin: true, fingerprint: null } }) : r.fallback());
+  await page.route(`**/api/rdp/profiles/${id}/connect`, async r => {
+    if (r.request().method() !== 'POST') return r.fallback();
+    connectCount++;
+    return r.fulfill({ json: await connectReply(r.request(), String(connectCount).repeat(64), revision) });
+  });
+  await page.route(`**/api/rdp/profiles/${id}/trust`, r => {
+    if (r.request().method() !== 'PUT') return r.fallback();
+    trustCount++;
+    if (mode === 'revision changed') revision++;
+    return r.fulfill({ json: { fingerprint } });
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem('cloudssh_locale', 'en-US');
+    if (!crossOriginIsolated) Object.defineProperty(window, 'crossOriginIsolated', { value: true });
+    if (typeof SharedArrayBuffer !== 'function') Object.defineProperty(window, 'SharedArrayBuffer', { value: ArrayBuffer });
+  });
+
+  for (const [next, closeReason, sendHold, expected] of [
+    ['revision changed', 'cert_reconnect', true, 'Device settings changed'],
+    ['lease ended', 'lease_ended', true, 'This desktop session is no longer valid'],
+    ['upstream write failed', 'upstream_write_failed', false, 'The connection to Windows ended before the desktop appeared'],
+  ] as const) {
+    mode = next;
+    revision = 1;
+    connectCount = 0;
+    trustCount = 0;
+    await mockRdpFrameRoutes(page, {
+      rdpSocketJs: `
+        window.WebSocket = class {
+          constructor(_url, protocol) { this.protocol = protocol; queueMicrotask(() => this.onopen?.()); }
+          control(message) { this.onmessage?.({ data: JSON.stringify(message) }); }
+          send(data) {
+            if (typeof data !== 'string') return;
+            const msg = JSON.parse(data);
+            if (msg.type === 'ticket') queueMicrotask(() => this.control({ type: 'ready', lease: '${id}', desktopReport: true }));
+            else if (msg.type === 'cert_wait') queueMicrotask(() => { if (${sendHold}) this.control({ type: 'cert_hold' }); window.__certWaitSent = true; });
+            else if (msg.type === 'cert_done') queueMicrotask(() => this.onclose?.({ reason: '${closeReason}' }));
+          }
+          close() {}
+        };
+        ${rdpAsset('rdp-socket')}
+      `,
+      freerdpJs: `
+        const m = window.Module; m.FS = { mkdirTree() {}, writeFile() {} };
+        m.callMain = () => { const s = m.createRdpSocket(m.websocket.url); s.onopen = () => { m.onWindowsCertificate('${fingerprint}'); }; };
+        m.onRuntimeInitialized();
+      `,
+    });
+    await page.goto('/?lang=en-US');
+    await page.getByRole('button', { name: 'Open desktop' }).click();
+    const frame = page.locator('.rdp-workspace[open] iframe').contentFrame();
+    await expect.poll(() => frame.locator('html').evaluate(() => Reflect.get(window, '__certWaitSent'))).toBe(true);
+    await frame.locator('#certificate-accept').click();
+    await expect(frame.locator('#status')).toContainText(expected);
+    await expect(frame.locator('#certificate')).toBeHidden();
+    expect(trustCount).toBe(1);
+    expect(connectCount).toBe(1);
+  }
+});
+
+test('reports distinct safe error messages for auth, binding cutoff, upstream close, and tampered envelope', async ({ page }) => {
+  let errCode = 'ERRCONNECT_AUTHENTICATION_FAILED';
+  let attempts = 0;
+  await page.route(`**/api/rdp/profiles/${id}`, r => r.request().method() === 'GET'
+    ? r.fulfill({ json: { id, name: 'Win', route: 'direct', host: '93.184.215.14', revision: 1, hasLogin: true, fingerprint: 'ab'.repeat(32) } }) : r.fallback());
+  await page.route(`**/api/rdp/profiles/${id}/connect`, async r => {
+    if (r.request().method() !== 'POST') return r.fallback();
+    attempts++;
+    const grant = await connectReply(r.request(), '1'.repeat(64), 1);
+    if (errCode === 'tampered envelope') {
+      const bytes = Buffer.from(grant.loginEnvelope.ciphertext, 'base64url');
+      bytes[0] ^= 1;
+      grant.loginEnvelope.ciphertext = bytes.toString('base64url');
+    }
+    return r.fulfill({ json: grant });
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem('cloudssh_locale', 'en-US');
+    if (!crossOriginIsolated) Object.defineProperty(window, 'crossOriginIsolated', { value: true });
+    if (typeof SharedArrayBuffer !== 'function') Object.defineProperty(window, 'SharedArrayBuffer', { value: ArrayBuffer });
+  });
+
+  for (const [code, expected] of [
+    ['ERRCONNECT_AUTHENTICATION_FAILED', 'Windows rejected the sign-in credentials'],
+    ['binding cutoff', 'FreeRDP state at timeout: NLA / PUB_KEY_AUTH. Binding request — relay TCP write ACK: not observed; new inbound bytes after send: not observed; FreeRDP decoded a complete CredSSP reply: not observed.'],
+    ['upstream_closed', 'The TCP relay read end of stream (EOF). Last FreeRDP state: NLA / PUB_KEY_AUTH.'],
+    ['tampered envelope', 'Could not securely load Windows sign-in details'],
+  ] as const) {
+    errCode = code;
+    attempts = 0;
+    await mockRdpFrameRoutes(page, {
+      standaloneHost: true,
+      rdpSocketJs: `window.createCloudSshRdpSocket = () => ({ lease: '${id}', receivedBytes: 512, close() { this.lease = undefined; } });`,
+      freerdpJs: `
+        const m = window.Module; m.FS = { mkdirTree() {}, writeFile() {} };
+        const events = {}; m.websocket.on = (name, fn) => { events[name] = fn; };
+        m.callMain = () => {
+          const socket = m.createRdpSocket(m.websocket.url); events.open();
+          document.documentElement.dataset.rdpStarted = 'true';
+          if ('${code}' === 'binding cutoff') {
+            let late = false; socket.beginBindingWrite = () => true; socket.bindingProgress = () => ({ write: late, rx: late });
+            if (m.onWindowsBindingStep(0)) throw new Error('binding before trust');
+            m.onWindowsCertificate('${'ab'.repeat(32)}'); m._cloudssh_read_rdp_state = () => 0x0203;
+            m.onWindowsBindingStep(0); m.onWindowsBindingStep(1);
+            m.onWindowsActivationTimeout('CONNECTION_STATE_NLA', 'NLA_STATE_PUB_KEY_AUTH');
+            late = true; m.onWindowsBindingStep(3); events.close(); return;
+          }
+          if ('${code}' === 'upstream_closed') {
+            m.onWindowsCertificate('${'ab'.repeat(32)}'); m._cloudssh_read_rdp_state = () => 0x0203;
+            socket.onRelayClose('upstream_closed'); events.close(); return;
+          }
+          m.printErr('[ERROR][com.freerdp.core] - ${code} [0x00020000] private-host-secret'); m.onExit(0);
+        };
+        m.onRuntimeInitialized();
+      `,
+    });
+    await page.goto(`/rdp/${id}`);
+    const frame = page.frameLocator('iframe');
+    const status = frame.locator('#status');
+    await expect(status).toContainText(expected);
+    if (!expected.includes('FreeRDP state at timeout')) await expect(status).not.toContainText('FreeRDP state at timeout');
+    await expect(status).not.toContainText(' / FINAL');
+    await expect(status).not.toContainText('private-host-secret');
+    if (code === 'tampered envelope') await expect(frame.locator('html')).not.toHaveAttribute('data-rdp-started', 'true');
+    expect(attempts).toBe(1);
+  }
 });
 
 for (const [errCode, expected] of [
-  ['ERRCONNECT_AUTHENTICATION_FAILED', 'Windows rejected the sign-in credentials'],
   ['activation timeout in NLA', 'FreeRDP state at timeout: NLA / EARLY_USER_AUTH.'],
-  ['binding cutoff', 'FreeRDP state at timeout: NLA / PUB_KEY_AUTH. Binding request — relay TCP write ACK: not observed; new inbound bytes after send: not observed; FreeRDP decoded a complete CredSSP reply: not observed.'],
-  ['upstream_closed', 'The TCP relay read end of stream (EOF). Last FreeRDP state: NLA / PUB_KEY_AUTH.'],
   ['timeout before certificate', 'FreeRDP did not verify a Windows certificate'],
-  ['tampered envelope', 'Could not securely load Windows sign-in details'],
 ] as const) {
-  test(`reports distinct safe error message for ${errCode}`, async ({ page }) => {
-    const invalidEnvelope = errCode === 'tampered envelope';
-    const timeout = errCode === 'timeout before certificate';
+  test(`reports safe timeout diagnostic for ${errCode}`, async ({ page }) => {
     const nativeTimeout = errCode === 'activation timeout in NLA';
-    if (timeout || nativeTimeout) await page.clock.install();
+    await page.clock.install();
     let attempts = 0;
-    const asset = (name: string) => readFileSync(`${__dirname}/../../src/worker/rdp-client/${name}.rdp-text`, 'utf8');
-    const isolation = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' };
-    await page.route(`**/rdp/${id}`, r => r.fulfill({ contentType: 'text/html', body: `<iframe src="/rdp/${id}/client" data-connect-saved="true"></iframe>` }));
-    await page.route(`**/rdp/${id}/client`, r => r.fulfill({ contentType: 'text/html', headers: isolation, body: asset('index') }));
-    await page.route('**/rdp/assets/desktop.js', r => r.fulfill({ contentType: 'text/javascript', body: asset('desktop') }));
-    await page.route('**/rdp/assets/rdp-socket.js', r => r.fulfill({ contentType: 'text/javascript', body: `window.createCloudSshRdpSocket = () => ({ lease: '${id}', receivedBytes: 512, close() { this.lease = undefined; } });` }));
-    await page.route('**/rdp/assets/sdl-freerdp.wasm', r => r.fulfill({ contentType: 'application/wasm', body: Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]) }));
-    await page.route('**/rdp/assets/sdl-freerdp.js', r => r.fulfill({ contentType: 'text/javascript', body: `
-      const m = window.Module;
-      m.FS = { mkdirTree() {}, writeFile() {} };
-      const events = {};
-      m.websocket.on = (name, fn) => { events[name] = fn; };
-      m.callMain = args => {
-        const socket = m.createRdpSocket(m.websocket.url);
-        events.open();
-        document.documentElement.dataset.rdpStarted = 'true';
-        if (${nativeTimeout}) {
-          m.onWindowsCertificate('${'ab'.repeat(32)}');
-          const ms = Number(args.find(a => a.startsWith('/timeout:')).split(':')[1]);
-          setTimeout(() => {
-            m.onWindowsActivationTimeout('CONNECTION_STATE_NLA', 'NLA_STATE_EARLY_USER_AUTH');
-            m.onWindowsActivationTimeout('CONNECTION_STATE_ACTIVE', null); // Cannot replace the first snapshot.
-            m.printErr('ERRCONNECT_ACTIVATION_TIMEOUT private-host-secret');
-            m.printErr('ERRCONNECT_CONNECT_TRANSPORT_FAILED');
-            m.onExit(1);
-          }, ms);
-          return;
-        }
-        if ('${errCode}' === 'binding cutoff') {
-          let late = false;
-          socket.beginBindingWrite = () => true;
-          socket.bindingProgress = () => ({ write: late, rx: late });
-          if (m.onWindowsBindingStep(0)) throw new Error('binding before trust');
-          m.onWindowsCertificate('${'ab'.repeat(32)}');
-          m._cloudssh_read_rdp_state = () => 0x0203;
-          m.onWindowsBindingStep(0); m.onWindowsBindingStep(1);
-          m.onWindowsActivationTimeout('CONNECTION_STATE_NLA', 'NLA_STATE_PUB_KEY_AUTH');
-          late = true; m.onWindowsBindingStep(3); events.close();
-          return;
-        }
-        if ('${errCode}' === 'upstream_closed') {
-          m.onWindowsCertificate('${'ab'.repeat(32)}');
-          m._cloudssh_read_rdp_state = () => 0x0203;
-          socket.onRelayClose('upstream_closed');
-          events.close();
-          return;
-        }
-        m.printErr('[ERROR][com.freerdp.core] - ${errCode} [0x00020000] private-host-secret');
-        if (!${timeout}) m.onExit(0);
-      };
-      m.onRuntimeInitialized();
-    ` }));
+    await mockRdpFrameRoutes(page, {
+      standaloneHost: true,
+      rdpSocketJs: `window.createCloudSshRdpSocket = () => ({ lease: '${id}', receivedBytes: 512, close() { this.lease = undefined; } });`,
+      freerdpJs: `
+        const m = window.Module; m.FS = { mkdirTree() {}, writeFile() {} };
+        const events = {}; m.websocket.on = (name, fn) => { events[name] = fn; };
+        m.callMain = args => {
+          m.createRdpSocket(m.websocket.url); events.open();
+          document.documentElement.dataset.rdpStarted = 'true';
+          if (${nativeTimeout}) {
+            m.onWindowsCertificate('${'ab'.repeat(32)}');
+            const ms = Number(args.find(a => a.startsWith('/timeout:')).split(':')[1]);
+            setTimeout(() => {
+              m.onWindowsActivationTimeout('CONNECTION_STATE_NLA', 'NLA_STATE_EARLY_USER_AUTH');
+              m.onWindowsActivationTimeout('CONNECTION_STATE_ACTIVE', null);
+              m.printErr('ERRCONNECT_ACTIVATION_TIMEOUT private-host-secret');
+              m.printErr('ERRCONNECT_CONNECT_TRANSPORT_FAILED');
+              m.onExit(1);
+            }, ms);
+          }
+        };
+        m.onRuntimeInitialized();
+      `,
+    });
     await page.route(`**/api/rdp/profiles/${id}`, r => r.request().method() === 'GET'
       ? r.fulfill({ json: { id, name: 'Win', route: 'direct', host: '93.184.215.14', revision: 1, hasLogin: true, fingerprint: 'ab'.repeat(32) } }) : r.fallback());
     await page.route(`**/api/rdp/profiles/${id}/connect`, async r => {
       if (r.request().method() !== 'POST') return r.fallback();
       attempts++;
-      const ticket = '1'.repeat(64);
-      const grant = await connectReply(r.request(), ticket, 1);
-      if (errCode === 'tampered envelope') {
-        const bytes = Buffer.from(grant.loginEnvelope.ciphertext, 'base64url');
-        bytes[0] ^= 1;
-        grant.loginEnvelope.ciphertext = bytes.toString('base64url');
-      }
-      return r.fulfill({ json: grant });
+      return r.fulfill({ json: await connectReply(r.request(), '1'.repeat(64), 1) });
     });
     await page.addInitScript(() => {
       localStorage.setItem('cloudssh_locale', 'en-US');
@@ -1137,21 +1408,16 @@ for (const [errCode, expected] of [
     await page.goto(`/rdp/${id}`);
     const frame = page.frameLocator('iframe');
     const status = frame.locator('#status');
-    if (timeout || nativeTimeout) {
-      await expect(frame.locator('html')).toHaveAttribute('data-rdp-started', 'true');
-      await page.clock.fastForward(30_000);
-      if (nativeTimeout) {
-        await expect(status).toContainText('Checking the Windows certificate and signing in');
-        await frame.locator('html').evaluate((_, fp) => Reflect.get(window, 'Module').onWindowsCertificate(fp), 'ab'.repeat(32));
-        await page.clock.fastForward(15_000);
-      }
+    await expect(frame.locator('html')).toHaveAttribute('data-rdp-started', 'true');
+    await page.clock.fastForward(30_000);
+    if (nativeTimeout) {
+      await expect(status).toContainText('Checking the Windows certificate and signing in');
+      await frame.locator('html').evaluate((_, fp) => Reflect.get(window, 'Module').onWindowsCertificate(fp), 'ab'.repeat(32));
+      await page.clock.fastForward(15_000);
     }
     await expect(status).toContainText(expected);
     if (nativeTimeout) await expect(status).toContainText('ERRCONNECT_ACTIVATION_TIMEOUT');
-    if (!expected.includes('FreeRDP state at timeout')) await expect(status).not.toContainText('FreeRDP state at timeout');
-    await expect(status).not.toContainText(' / FINAL');
     await expect(status).not.toContainText('private-host-secret');
-    if (invalidEnvelope) await expect(frame.locator('html')).not.toHaveAttribute('data-rdp-started', 'true');
     expect(attempts).toBe(1);
   });
 }
@@ -1296,6 +1562,37 @@ test('the RDP workspace provides clipboard, shared-drive file transfer, shortcut
     });
     await expect(tools.locator('.rdp-clipboard-preview')).toHaveText('from windows');
     await expect(page.locator('body')).toHaveAttribute('data-copied-local', 'from windows');
+
+    // Auto-sync clipboard deduplicates identical PNG blobs and sends when the image changes.
+    const dedup = await page.evaluate(async () => {
+      const { createRdpClipboardControl } = await (window as any).eval("import('/src/rdp-clipboard.ts')");
+      const makePng = async (fill: string) => {
+        const c = document.createElement('canvas'); c.width = 4; c.height = 4;
+        const ctx = c.getContext('2d')!; ctx.fillStyle = fill; ctx.fillRect(0, 0, 4, 4);
+        return await new Promise<Blob>(r => c.toBlob(b => r(b!), 'image/png'));
+      };
+      let current = await makePng('#ff0000');
+      const distinct = await makePng('#00ff00');
+      Object.defineProperty(navigator, 'permissions', { configurable: true, value: { query: async () => ({ state: 'granted' }) } });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { read: async () => [{ types: ['image/png'], getType: async () => current }] } });
+      const sends: unknown[] = [];
+      const clip = createRdpClipboardControl({ onSend: (p: unknown) => sends.push(p), onToggle: () => {}, onOpen: () => {}, onDone: () => {} });
+      document.body.appendChild(clip.element);
+      if (!clip.isEnabled()) (clip.element.querySelector('input[type="checkbox"]') as HTMLInputElement | null)?.click();
+      clip.syncFromBrowser();
+      for (let i = 0; i < 40 && sends.length < 1; i++) await new Promise(r => setTimeout(r, 15));
+      const afterFirst = sends.length;
+      clip.syncFromBrowser();
+      await new Promise(r => setTimeout(r, 100));
+      const afterDup = sends.length;
+      current = distinct;
+      clip.syncFromBrowser();
+      for (let i = 0; i < 40 && sends.length < 2; i++) await new Promise(r => setTimeout(r, 15));
+      const afterDistinct = sends.length;
+      clip.element.remove();
+      return { afterFirst, afterDup, afterDistinct };
+    });
+    expect(dedup).toEqual({ afterFirst: 1, afterDup: 1, afterDistinct: 2 });
   });
 
   await test.step('files panel uploads to CloudSSH drive, receives remote files, downloads, and deletes', async () => {

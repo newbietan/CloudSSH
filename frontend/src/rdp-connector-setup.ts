@@ -94,7 +94,38 @@ export class RdpConnectorSetup {
       open = button('rdp.open');
     for (const primary of [download, open]) primary.classList.add('app-modal__button--primary');
     actions.append(unlink, download, open);
-    panel.append(header, name, steps, hint, site, previewNote, help, result, actions);
+    const checking = document.createElement('p');
+    checking.setAttribute('role', 'status');
+    checking.className = 'rdp-connector-checking';
+    const spinner = document.createElement('span');
+    spinner.className = 'app-loading-spinner';
+    spinner.setAttribute('aria-hidden', 'true');
+    checking.append(spinner, localizedElement('span', 'rdp.connectorChecking'));
+    const retry = button('app.retry');
+    const retryActions = document.createElement('div');
+    retryActions.className = actions.className;
+    retryActions.append(retry);
+    const content = document.createElement('div');
+    content.className = 'rdp-connector-content';
+    const show = (...nodes: HTMLElement[]) => {
+      const height = content.offsetHeight;
+      content.replaceChildren(...nodes);
+      if (
+        height &&
+        !document.documentElement.matches('[data-ui-motion="none"], [data-ui-motion="reduced"]') &&
+        !matchMedia('(prefers-reduced-motion: reduce)').matches
+      ) {
+        content.animate(
+          [
+            { height: `${height}px`, opacity: 0, overflow: 'clip' },
+            { height: `${content.offsetHeight}px`, opacity: 1, overflow: 'clip' },
+          ],
+          { duration: 180, easing: 'ease-out' }
+        );
+      }
+    };
+    content.append(checking);
+    panel.append(header, name, content);
     dialog.append(panel);
     open.onclick = () => {
       dismiss();
@@ -102,11 +133,13 @@ export class RdpConnectorSetup {
     };
 
     const api = `/api/rdp/profiles/${profile.id}/connector`;
-    let state: RdpConnector = profile.connector ?? { state: 'unbound' };
+    // Neither a stale card nor a save response without presence proves the device is unbound.
+    let state: RdpConnector | undefined;
     let busy = false,
       downloading = false,
       failures = 0,
       statusRequest = false;
+    let actionVersion = 0;
     let until = Date.now() + 16 * 60_000;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const request = (path: string, method = 'GET', data?: object, timeout = 10_000) =>
@@ -123,6 +156,7 @@ export class RdpConnectorSetup {
         ...(data ? { body: JSON.stringify(data) } : {}),
       });
     const paint = () => {
+      if (!state) return;
       const current = state,
         phase = current.state,
         fresh = phase === 'unbound' || phase === 'waiting';
@@ -143,38 +177,56 @@ export class RdpConnectorSetup {
       unlink.hidden = phase === 'unbound';
       unlink.disabled = download.disabled = busy;
     };
-    const refresh = async () => {
+    const refresh = async (version = actionVersion) => {
       const res = await request(api);
       if (!res.ok) throw new Error();
       const current = (await res.json()) as RdpConnector;
-      if (life.signal.aborted || !Object.hasOwn(stateKeys, current?.state)) return;
-      const old = state.state;
+      if (life.signal.aborted || version !== actionVersion) return;
+      if (typeof current?.state !== 'string' || !Object.hasOwn(stateKeys, current.state))
+        throw new Error();
+      const old = state?.state;
       state = current;
       paint();
-      if (state.state === 'online' && old !== 'online') this.refreshCards();
+      if (!old) show(steps, hint, site, previewNote, help, result, actions);
+      const previous = old ?? profile.connector?.state;
+      if (previous && previous !== 'online' && current.state === 'online') this.refreshCards();
     };
     const refreshPresence = async () => {
       timer = undefined;
       if (life.signal.aborted || Date.now() >= until || statusRequest) return;
       statusRequest = true;
+      const version = actionVersion;
       try {
-        if (!document.hidden && !busy) {
-          await refresh();
+        if ((!state || !document.hidden) && !busy) {
+          await refresh(version);
+          if (failures && version === actionVersion) result.textContent = '';
           failures = 0;
         }
       } catch {
-        if (++failures === 2 && !life.signal.aborted)
-          result.textContent = t('rdp.connectorActionFailed');
+        if (life.signal.aborted) return;
+        if (!state) {
+          result.textContent = t('rdp.connectorCheckFailed');
+          show(result, retryActions);
+          return;
+        }
+        if (version === actionVersion && ++failures === 2) result.textContent = t('rdp.connectorActionFailed');
       } finally {
         statusRequest = false;
       }
       if (!life.signal.aborted)
-        timer = setTimeout(refreshPresence, failures || state.state === 'online' ? 5000 : 2000);
+        timer = setTimeout(refreshPresence, failures || state?.state === 'online' ? 5000 : 2000);
+    };
+    retry.onclick = () => {
+      until = Date.now() + 16 * 60_000;
+      result.textContent = '';
+      show(checking);
+      void refreshPresence();
     };
     life.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     const handle = (operation: () => Promise<void>, key: TranslationKey) => {
       if (busy || life.signal.aborted) return;
       busy = true;
+      actionVersion++;
       result.textContent = '';
       paint();
       void operation()
@@ -247,7 +299,6 @@ export class RdpConnectorSetup {
         this.refreshCards();
         await refresh();
       }, 'rdp.connectorActionFailed');
-    paint();
     document.body.append(dialog);
     dialog.showModal();
     void refreshPresence();

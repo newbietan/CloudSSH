@@ -8,7 +8,7 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-test('匿名 none 连接不发送残留凭据，重连及历史恢复保持认证方式', async ({ page }) => {
+test('匿名 none 连接不发送残留凭据，重连及已记住的设备保持认证方式', async ({ page }) => {
   const configs: Array<Record<string, unknown>> = [];
   const sockets: WebSocketRoute[] = [];
   await page.routeWebSocket('**/api/ssh*', (socket) => {
@@ -44,6 +44,7 @@ test('匿名 none 连接不发送残留凭据，重连及历史恢复保持认�
   );
   await expect(page.locator('#password')).toBeHidden();
   await expect(page.locator('#private-key')).toBeHidden();
+  await page.check('#remember-me');
   await page.locator('#connect-btn').click();
   await expect.poll(() => configs.length).toBe(1);
   expect(configs[0]).toMatchObject({ host: 'ssh.example.com', username: 'token-user', authMethod: 'none' });
@@ -55,57 +56,45 @@ test('匿名 none 连接不发送残留凭据，重连及历史恢复保持认�
   expect(configs[1]).toEqual(configs[0]);
 
   await page.reload();
+  await expect(page.locator('#username')).toHaveValue('');
+  await page.click('.local-saved-use');
   await expect(page.locator('#auth-tab-none')).toHaveClass(/auth-tab-active/);
   await expect(page.locator('#username')).toHaveValue('token-user');
   await expect(page.locator('#auth-none-section')).toBeVisible();
-  await expect(page.locator('#recent-connections-list')).toContainText('NONE');
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('cloudssh_recent_connections')!)[0].authMethod)).toBe('none');
+  await expect(page.locator('#recent-connections-list')).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'))).toBeNull();
 });
 
-test('none 被拒绝后不弹交互认证，也不自动重连', async ({ page }) => {
+test('none 被拒绝或算法/主机密钥握手失败后不弹交互认证，也不自动重连', async ({ page }) => {
   await page.clock.install();
+  let currentEvent = 'auth_none_rejected';
   let connections = 0;
   await page.routeWebSocket('**/api/ssh*', (socket) => {
     connections++;
     socket.onMessage((data) => {
       if (typeof data !== 'string' || !JSON.parse(data).host) return;
-      socket.send(JSON.stringify({ type: 'error', event: 'auth_none_rejected', message: 'none rejected' }));
-      // Even an abnormal transport close must not retry a rejected none login.
+      socket.send(JSON.stringify({
+        type: 'error',
+        event: currentEvent,
+        message: 'rejected',
+        ...(currentEvent === 'auth_none_rejected' ? {} : { params: { message: 'No common host key algorithm' } }),
+      }));
+      // Even an abnormal transport close must not retry a rejected none/handshake failure.
       socket.close({ code: 1011 });
     });
   });
-  await page.goto('/?lang=zh-CN');
-  await page.locator('#host').fill('ssh.example.com');
-  await page.locator('#username').fill('token-user');
-  await page.locator('#auth-tab-none').click();
-  await page.locator('#connect-btn').click();
-  await expect.poll(() => connections).toBe(1);
-  await page.clock.fastForward(2000);
-  expect(connections).toBe(1);
-  await expect(page.locator('.auth-challenge-dialog')).toHaveCount(0);
-});
 
-for (const event of ['algorithm_error', 'host_key_invalid']) {
-  test(`${event} 终止握手后即使异常关闭也不自动重连`, async ({ page }) => {
-    await page.clock.install();
-    let connections = 0;
-    await page.routeWebSocket('**/api/ssh*', (socket) => {
-      connections++;
-      socket.onMessage((data) => {
-        if (typeof data !== 'string' || !JSON.parse(data).host) return;
-        socket.send(JSON.stringify({ type: 'error', event, message: 'handshake rejected',
-          params: { message: 'No common host key algorithm' } }));
-        socket.close({ code: 1011 });
-      });
-    });
+  for (const event of ['auth_none_rejected', 'algorithm_error', 'host_key_invalid']) {
+    currentEvent = event;
+    const before = connections;
     await page.goto('/?lang=en-US');
     await page.locator('#host').fill('ssh.example.com');
     await page.locator('#username').fill('token-user');
     await page.locator('#auth-tab-none').click();
     await page.locator('#connect-btn').click();
-    await expect.poll(() => connections).toBe(1);
+    await expect.poll(() => connections).toBe(before + 1);
     await page.clock.fastForward(2000);
-    expect(connections).toBe(1);
+    expect(connections, event).toBe(before + 1);
     await expect(page.locator('.auth-challenge-dialog')).toHaveCount(0);
-  });
-}
+  }
+});

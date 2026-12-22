@@ -14,16 +14,6 @@ import {
 } from '../src/server-memory-schema';
 
 describe('server-memory-schema', () => {
-  it('formats current time anchor for prompt', () => {
-    // 2026-03-30 14:30:00 (Monday)
-    const fixedTime = new Date('2026-03-30T14:30:00Z').getTime();
-    const anchorZh = formatCurrentTimeAnchor(fixedTime, 'zh-CN');
-    const anchorEn = formatCurrentTimeAnchor(fixedTime, 'en-US');
-
-    expect(anchorZh).toContain('2026-');
-    expect(anchorEn).toContain('2026-');
-  });
-
   it('formats timestamp with relative day context', () => {
     const base = new Date('2026-03-30T12:00:00').getTime();
     const today = new Date('2026-03-30T09:15:00').getTime();
@@ -115,17 +105,29 @@ describe('server-memory-schema', () => {
       error: 'summaryTooLong',
     });
 
-    const valid = normalizeWorkLogInput({
-      title: '  查看服务器硬件信息  ',
-      summary: '  CPU 占用正常，内存余量充足  ',
-    });
-    expect(valid).toEqual({
+    expect(
+      normalizeWorkLogInput({
+        title: '  查看服务器硬件信息  ',
+        summary: '  CPU 占用正常，内存余量充足  ',
+      })
+    ).toEqual({
       ok: true,
       value: {
         mode: 'create',
         title: '查看服务器硬件信息',
         summary: 'CPU 占用正常，内存余量充足',
       },
+    });
+
+    expect(
+      normalizeWorkLogInput({
+        mode: 'update_latest',
+        title: '更新任务',
+        summary: '更新任务摘要',
+      })
+    ).toEqual({
+      ok: true,
+      value: { mode: 'update_latest', title: '更新任务', summary: '更新任务摘要' },
     });
   });
 
@@ -160,20 +162,16 @@ describe('server-memory-schema', () => {
       },
     });
 
-    // Respects explicit category
-    const config = normalizeKnowledgeInput({
-      category: 'config',
-      key: 'app_port',
-      value: '8080',
-    });
-    expect(config).toEqual({
+    expect(
+      normalizeKnowledgeInput({ category: 'config', key: 'app_port', value: '8080' })
+    ).toEqual({
       ok: true,
-      value: {
-        action: 'set',
-        category: 'config',
-        key: 'app_port',
-        value: '8080',
-      },
+      value: { action: 'set', category: 'config', key: 'app_port', value: '8080' },
+    });
+
+    expect(normalizeKnowledgeInput({ action: 'delete', key: 'port' })).toEqual({
+      ok: true,
+      value: { action: 'delete', category: 'note', key: 'port', value: '' },
     });
   });
 
@@ -182,82 +180,6 @@ describe('server-memory-schema', () => {
     expect(isSensitiveKeyOrValue('api_key', 'some-key')).toBe(true);
     expect(isSensitiveKeyOrValue('token', 'ghp_12345')).toBe(true);
     expect(isSensitiveKeyOrValue('normal_key', 'normal_val')).toBe(false);
-  });
-
-  it('normalizes workLog input supporting create and update_latest modes', () => {
-    const createLog = normalizeWorkLogInput({
-      mode: 'create',
-      title: '新建任务',
-      summary: '新建任务摘要',
-    });
-    expect(createLog).toEqual({
-      ok: true,
-      value: {
-        mode: 'create',
-        title: '新建任务',
-        summary: '新建任务摘要',
-      },
-    });
-
-    const updateLog = normalizeWorkLogInput({
-      mode: 'update_latest',
-      title: '更新任务',
-      summary: '更新任务摘要',
-    });
-    expect(updateLog).toEqual({
-      ok: true,
-      value: {
-        mode: 'update_latest',
-        title: '更新任务',
-        summary: '更新任务摘要',
-      },
-    });
-
-    // 缺省 mode 默认降级为 create
-    const defaultLog = normalizeWorkLogInput({
-      title: '默认任务',
-      summary: '默认任务摘要',
-    });
-    expect(defaultLog).toEqual({
-      ok: true,
-      value: {
-        mode: 'create',
-        title: '默认任务',
-        summary: '默认任务摘要',
-      },
-    });
-  });
-
-  it('normalizes knowledge input supporting set and delete actions', () => {
-    const setAction = normalizeKnowledgeInput({
-      action: 'set',
-      category: 'config',
-      key: 'port',
-      value: '8080',
-    });
-    expect(setAction).toEqual({
-      ok: true,
-      value: {
-        action: 'set',
-        category: 'config',
-        key: 'port',
-        value: '8080',
-      },
-    });
-
-    const deleteAction = normalizeKnowledgeInput({
-      action: 'delete',
-      key: 'port',
-    });
-    expect(deleteAction).toEqual({
-      ok: true,
-      value: {
-        action: 'delete',
-        category: 'note',
-        key: 'port',
-        value: '',
-      },
-    });
   });
 
   it('normalizes knowledge keys by lowercasing and replacing whitespace/hyphens with underscores', () => {

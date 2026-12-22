@@ -218,7 +218,8 @@ export class AgentPanel {
     private isLoggedIn: boolean = false,
     private serverId?: number,
     private readonly githubId?: number,
-    private initialCarryover: AgentReconnectCarryover | null = null
+    private initialCarryover: AgentReconnectCarryover | null = null,
+    private readonly localDevice: boolean = false
   ) {
     try {
       const savedMode = localStorage.getItem(AGENT_MODE_STORAGE_KEY);
@@ -354,6 +355,27 @@ export class AgentPanel {
         ?.querySelectorAll<HTMLElement>('[data-restored-user="true"] .agent-user-edit-btn')
         .forEach((btn) => btn.remove());
     }
+  }
+
+  // The SSH tab remains online, but a new local Agent socket always gets a fresh DO.
+  onLocalAgentDisconnect(unexpected: boolean): void {
+    if (this.disposed || !this.localDevice) return;
+    const interrupted = this.hasActiveTask();
+    const history = this.exportReconnectCarryover();
+    this.suspendConnection();
+    this.connection = 'online';
+    this.isAgentRunning = this.isStopping = this.isWaitingConfirmation = false;
+    this.activeRequestId = this.activeRunId = null;
+    this.setMainCacheUsage(null);
+    this.setConfirmedSession(false);
+    this.prepareResumeContext(history);
+    // Preserve the rendered transcript and input; old turn indices do not exist on the new DO.
+    this.messagesEl?.querySelectorAll<HTMLElement>('.agent-message.agent-user').forEach(el => {
+      el.dataset.restoredUser = 'true';
+    });
+    if (interrupted) this.markLastActiveMessageAborted();
+    if (unexpected || interrupted) this.showError(t('agent.localConnectionLost'));
+    this.updateInputState();
   }
 
   suspendConnection(): void {
@@ -499,7 +521,7 @@ export class AgentPanel {
             <button id="agent-new-chat-btn" class="agent-header-btn assistant-icon-action" data-i18n-title="agent.newChat" title="${t('agent.newChat')}" aria-label="${t('agent.newChat')}">
               <span class="material-symbols-outlined" aria-hidden="true">add</span>
             </button>
-            <button id="agent-memory-btn" class="agent-header-btn assistant-icon-action" data-i18n-title="agent.memoryTitle" title="工作备忘与记忆" aria-label="工作备忘与记忆">
+            <button id="agent-memory-btn" class="agent-header-btn assistant-icon-action${this.localDevice ? ' hidden' : ''}"${this.localDevice ? ' hidden' : ''} data-i18n-title="agent.memoryTitle" title="工作备忘与记忆" aria-label="工作备忘与记忆">
               <span class="material-symbols-outlined" aria-hidden="true">history_edu</span>
             </button>
             <button id="agent-close-btn" class="agent-header-btn assistant-icon-action agent-close-button" data-i18n-title="agent.backToTerminal" data-i18n-aria-label="agent.backToTerminal" title="返回终端" aria-label="返回终端">
@@ -2107,7 +2129,7 @@ export class AgentPanel {
     options: { hasTerminalSelection?: boolean; userIndex?: number; restored?: boolean }
   ): void {
     if (!newText.trim() || this.disposed || this.connection !== 'online' || this.isStopping) return;
-    if (options.restored && this.hasConfirmedSession) return;
+    if (el.dataset.restoredUser === 'true' && this.hasConfirmedSession) return;
 
     const wasRunning = this.isAgentRunning;
     if (wasRunning) {
@@ -2435,6 +2457,12 @@ export class AgentPanel {
         restored: true,
       });
     }
+    this.prepareResumeContext(options);
+  }
+
+  private prepareResumeContext(
+    options: { wasInterrupted: boolean; interruptedSteps: string[]; partialResponse: string }
+  ): void {
     this.restoredUserCount = this.sessionMessages.filter((m) => m.role === 'user').length;
     this.pendingResumeInterrupted = options.wasInterrupted;
     this.pendingResumeSteps = options.interruptedSteps.slice(-12);

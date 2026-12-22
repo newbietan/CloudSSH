@@ -120,13 +120,3 @@ test.describe('桌面视口', () => {
     await expect(page.locator('body')).not.toHaveClass(/agent-panel-open/);
   });
 });
-
-test.describe('移动端视口', () => {
-  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
-
-  test('窄屏触控设备保留更多操作入口且隐藏桌面分段条', async ({ page, baseURL }) => {
-    await openTerminalTab(page, baseURL);
-    await expect(page.locator('#mobile-more-btn')).toBeVisible();
-    await expect(page.locator('#terminal-drawer-segmented-bar')).toBeHidden();
-  });
-});

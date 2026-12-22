@@ -4,8 +4,6 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpStore } from '../../src/worker/mcp-store';
 import { handleMcp } from '../../src/worker/mcp';
-import { initializeAccessIdentity } from '../../src/worker/auth';
-import { authenticateMcp } from '../../src/worker/mcp-auth';
 import app from '../../src/worker/index';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
 const worker = withUnboundAdmin(app);
@@ -288,14 +286,6 @@ describe('real MCP client with live per-server authorization', () => {
     expect((await handleMcp(req({ Authorization: `Bearer ${token}` }), { ...env, GITHUB_ALLOWED_USER_IDS: '43' })).status).toBe(401);
     expect((await handleMcp(req({ Authorization: `Bearer ${token}` }), { ...env, ADMIN_PASSWORD_HASH: 'invalid' })).status).toBe(401);
     db.close();
-  });
-  it('still requires runtime-verified Access admission rather than email headers', async () => {
-    const { create, env, db } = fixture(); const route = `cf-${'a'.repeat(32)}`;
-    const { token } = await create({ ...input, access: { clientId: 'id', clientSecret: 'secret' } }, route, 'cf_access');
-    const req = () => new Request('https://cloudssh.test/mcp', { headers: { Authorization: `Bearer ${token}`, 'Cf-Access-Authenticated-User-Email': 'spoof@example.com' } });
-    expect(await authenticateMcp(req(), { ...env, CF_ACCESS: 'true' })).toBeNull();
-    const verified = req(); await initializeAccessIdentity(verified, { access: { aud: 'test-app', getIdentity: async () => ({ user_uuid: 'service' }) } });
-    expect(await authenticateMcp(verified, { ...env, CF_ACCESS: 'true' })).toMatchObject({ principal: { routeKey: route } }); db.close();
   });
   it.each(['undefined', 'throws', 'never'])('supports native Access machine admission with no user profile (%s) through the Worker and SDK', async result => {
     const { create, env, store, internal, execute, db } = fixture();

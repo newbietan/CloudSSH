@@ -1,143 +1,55 @@
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures';
 
-test('非 Access 登录不展示 Cloudflare CA 入口', async ({ page }) => {
-  await page.route('**/api/config', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        turnstileEnabled: false,
-        sitekey: '',
-        githubAuthEnabled: true,
-        githubAuthRequired: false,
-        sshSharingEnabled: false,
-        authMode: 'anonymous',
-        cfAccessEmail: 'alice@company.com',
-      }),
-    })
-  );
-  await page.route('**/api/auth/me', (route) =>
-    route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"Unauthorized"}' })
-  );
+test('非 Access 隐藏 Cloudflare CA，Access 模式下显示徽章并阻止空表单签发', async ({ page }) => {
+  let authMode: 'anonymous' | 'cf_access' = 'anonymous';
+  await page.route('**/api/config', (route) => route.fulfill({ json: {
+    turnstileEnabled: false, sitekey: '', githubAuthEnabled: true, githubAuthRequired: false,
+    sshSharingEnabled: false, authMode, cfAccessEmail: 'alice@company.com',
+  } }));
+  await page.route('**/api/auth/me', (route) => route.fulfill({ status: 401, json: { error: 'Unauthorized' } }));
 
   await page.goto('/?lang=zh-CN');
-
   await expect(page.locator('#auth-tab-cf-ca')).toBeHidden();
   await expect(page.locator('#auth-cf-ca-section')).toBeHidden();
-});
 
-test('Access 登录下连接表单可切换到 Cloudflare CA 并手填团队标识', async ({ page }) => {
-  await page.route('**/api/config', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        turnstileEnabled: false,
-        sitekey: '',
-        githubAuthEnabled: true,
-        githubAuthRequired: false,
-        sshSharingEnabled: false,
-        authMode: 'cf_access',
-        cfAccessEmail: 'alice@company.com',
-      }),
-    })
-  );
-  await page.route('**/api/auth/me', (route) =>
-    route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"Unauthorized"}' })
-  );
-
-  await page.goto('/?lang=zh-CN');
-
-  // 点击 Cloudflare CA 选项卡
+  authMode = 'cf_access';
+  await page.reload();
   await page.click('#auth-tab-cf-ca');
   await expect(page.locator('#auth-cf-ca-section')).toBeVisible();
   await expect(page.locator('#auth-password-section')).toBeHidden();
   await expect(page.locator('#auth-key-section')).toBeHidden();
-
-  // 团队名由用户填写；邮箱仍来自已验证的 Access 身份。
   const teamInput = page.locator('#cf-ca-team');
   await expect(teamInput).toHaveValue('');
   await teamInput.fill('my-org');
+  await expect(page.locator('#cf-ca-access-badge')).toContainText('alice@company.com');
 
-  const badge = page.locator('#cf-ca-access-badge');
-  await expect(badge).toBeVisible();
-  await expect(badge).toContainText('alice@company.com');
-
-  // 未填写主机与用户时点击连接：必须阻止提交，不得调用证书签发接口
   let signCalled = false;
-  await page.route('**/api/cf-ssh-ca/sign', () => {
-    signCalled = true;
-  });
+  await page.route('**/api/cf-ssh-ca/sign', () => { signCalled = true; });
   await page.click('#connect-btn');
   expect(signCalled).toBe(false);
 });
 
 test('服务器列表：支持配置与保存 Cloudflare SSH CA 认证模式并展示 CF CA 徽章', async ({ page }) => {
-  await page.route('**/api/config', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        turnstileEnabled: false,
-        sitekey: '',
-        githubAuthEnabled: true,
-        githubAuthRequired: false,
-        sshSharingEnabled: false,
-        authMode: 'cf_access',
-      }),
-    })
-  );
-  await page.route('**/api/auth/me', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ id: 1, github_id: 1, username: 'alice', avatar_url: '' }),
-    })
-  );
-
-  const mockServer = {
-    id: 1,
-    user_id: 1,
-    name: 'Production Node',
-    host: 'node1.example.com',
-    port: 22,
-    username: 'root',
-    auth_method: 'publickey',
-    cf_ssh_ca_team: 'my-org',
-    tags: ['prod'],
-    region: null,
-    inferred_hint: null,
-    created_at: '',
-    updated_at: '',
-  };
-
-  await page.route('**/api/servers', (route) => {
-    if (route.request().method() === 'GET') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([mockServer]),
-      });
-    }
-    return route.continue();
-  });
+  await page.route('**/api/config', (route) => route.fulfill({ json: {
+    turnstileEnabled: false, sitekey: '', githubAuthEnabled: true, githubAuthRequired: false,
+    sshSharingEnabled: false, authMode: 'cf_access',
+  } }));
+  await page.route('**/api/auth/me', (route) => route.fulfill({ json: {
+    id: 1, github_id: 1, username: 'alice', avatar_url: '',
+  } }));
+  await page.route('**/api/servers', (route) => route.request().method() === 'GET' ? route.fulfill({ json: [{
+    id: 1, user_id: 1, name: 'Production Node', host: 'node1.example.com', port: 22, username: 'root',
+    auth_method: 'publickey', cf_ssh_ca_team: 'my-org', tags: ['prod'], region: null, inferred_hint: null,
+    created_at: '', updated_at: '',
+  }] }) : route.fallback());
 
   await page.goto('/?lang=zh-CN');
-
-  // 进入服务器列表（用户空间）
   await expect(page.locator('#user-space-section')).toBeVisible();
-
-  // 验证卡片上的 CF CA 徽标
   const card = page.locator('#card-1');
-  await expect(card).toBeVisible();
   await expect(card).toContainText('CF CA');
-
-  // 点击编辑服务器
   await card.locator('#edit-1').click();
   await expect(page.locator('#server-modal')).toBeVisible();
-
-  // 验证模态框内激活了 Cloudflare CA tab 并回显了 Team Name
   await expect(page.locator('#modal-auth-tab-cf-ca')).toHaveClass(/auth-tab-active/);
   await expect(page.locator('#modal-cf-ca-section')).toBeVisible();
   await expect(page.locator('#server-cf-ca-team')).toHaveValue('my-org');
@@ -145,14 +57,11 @@ test('服务器列表：支持配置与保存 Cloudflare SSH CA 认证模式并�
 
 async function openCaForm(page: Page): Promise<void> {
   await page.route('**/api/config', route => route.fulfill({ json: {
-    turnstileEnabled: false, githubAuthEnabled: false, githubAuthRequired: false,
-    authMode: 'cf_access',
+    turnstileEnabled: false, githubAuthEnabled: false, githubAuthRequired: false, authMode: 'cf_access',
   } }));
   await page.route('**/api/auth/me', route => route.fulfill({ status: 401, json: { error: 'Unauthorized' } }));
-  await page.route('**/api/known-hosts?**', route => {
-    if (route.request().method() !== 'GET') return route.fallback();
-    return route.fulfill({ status: 401, json: { error: 'Unauthorized' } });
-  });
+  await page.route('**/api/known-hosts?**', route => route.request().method() === 'GET'
+    ? route.fulfill({ status: 401, json: { error: 'Unauthorized' } }) : route.fallback());
   await page.goto('/?lang=zh-CN');
   await expect(page.locator('#auth-tab-cf-ca')).toBeVisible();
   await page.locator('#host').fill('ssh.example.com');
@@ -161,50 +70,17 @@ async function openCaForm(page: Page): Promise<void> {
   await page.locator('#cf-ca-team').fill('my-org');
 }
 
-for (const changed of ['host', 'mode'] as const) {
-  test(`CA 签发期间禁止重复提交，${changed} 改变后丢弃迟到证书`, async ({ page }) => {
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    let signRequests = 0;
-    let sockets = 0;
-    await page.route('**/api/cf-ssh-ca/sign', async route => {
-      expect(route.request().method()).toBe('POST');
-      signRequests++;
-      await gate;
-      await route.fulfill({ json: { certificate: 'late-certificate' } });
-    });
-    await page.routeWebSocket('**/api/ssh*', socket => { sockets++; socket.close(); });
-    await openCaForm(page);
-    await page.locator('#connect-btn').click();
-    await expect.poll(() => signRequests).toBe(1);
-    await expect(page.locator('#connect-btn')).toBeDisabled();
-    await page.locator('#connection-form').evaluate(form => {
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-    if (changed === 'mode') {
-      await page.locator('#auth-tab-password').click();
-      await page.locator('#auth-tab-cf-ca').click();
-    } else {
-      await page.locator('#host').fill('changed-value');
-    }
-    const response = page.waitForResponse('**/api/cf-ssh-ca/sign');
-    release();
-    await response;
-    await expect(page.locator('#connect-btn')).toBeEnabled();
-    await expect(page.locator('#auth-section')).toBeVisible();
-    expect(signRequests).toBe(1);
-    expect(sockets).toBe(0);
-    expect(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'))).toBeNull();
-  });
-}
-
-test('CA 正常签发只开一个连接且临时私钥不写入历史', async ({ page }) => {
-  const configs: Array<Record<string, unknown>> = [];
+test('CA 签发禁止重复提交，修改主机/模式丢弃迟到证书，正常签发只开一连接且不写历史', async ({ page }) => {
+  let release: (() => void) | null = null;
+  let gate: Promise<void> | null = null;
+  let cert = 'late-certificate';
   let signRequests = 0;
-  await page.route('**/api/cf-ssh-ca/sign', route => {
+  const configs: Array<Record<string, unknown>> = [];
+  await page.route('**/api/cf-ssh-ca/sign', async route => {
     expect(route.request().method()).toBe('POST');
     signRequests++;
-    return route.fulfill({ json: { certificate: 'short-lived-certificate' } });
+    if (gate) await gate;
+    await route.fulfill({ json: { certificate: cert } });
   });
   await page.routeWebSocket('**/api/ssh*', socket => {
     socket.onMessage(data => {
@@ -217,14 +93,42 @@ test('CA 正常签发只开一个连接且临时私钥不写入历史', async ({
       }
     });
   });
+
   await openCaForm(page);
-  await page.locator('#remember-me').check();
+  await expect(page.locator('#remember-me')).toBeHidden();
+
+  for (const changed of ['host', 'mode'] as const) {
+    gate = new Promise<void>(resolve => { release = resolve; });
+    const prevSigns = signRequests;
+    await page.locator('#connect-btn').click();
+    await expect.poll(() => signRequests).toBe(prevSigns + 1);
+    await expect(page.locator('#connect-btn')).toBeDisabled();
+    await page.locator('#connection-form').evaluate(form => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    if (changed === 'mode') {
+      await page.locator('#auth-tab-password').click();
+      await page.locator('#auth-tab-cf-ca').click();
+    } else {
+      await page.locator('#host').fill('changed.example.com');
+    }
+    const response = page.waitForResponse('**/api/cf-ssh-ca/sign');
+    release!();
+    await response;
+    await expect(page.locator('#connect-btn')).toBeEnabled();
+    await expect(page.locator('#auth-section')).toBeVisible();
+    expect(signRequests).toBe(prevSigns + 1);
+    expect(configs).toHaveLength(0);
+  }
+
+  // Normal issue opens one connection and never writes history or local-saved entries.
+  gate = null;
+  cert = 'short-lived-certificate';
+  await page.locator('#host').fill('ssh.example.com');
   await page.locator('#connect-btn').click();
   await expect.poll(() => configs.length).toBe(1);
-  expect(signRequests).toBe(1);
+  expect(signRequests).toBe(3);
   expect(configs[0]).toMatchObject({ authMethod: 'publickey', certificate: 'short-lived-certificate' });
-  const history = await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'));
-  expect(history).not.toContain('PRIVATE KEY');
-  expect(history).not.toContain('encryptedCred');
-  expect(history).not.toContain('short-lived-certificate');
+  expect(await page.evaluate(() => localStorage.getItem('cloudssh_recent_connections'))).toBeNull();
+  await expect(page.locator('#local-saved')).toBeHidden();
 });

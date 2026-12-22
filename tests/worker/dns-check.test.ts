@@ -101,78 +101,25 @@ describe('isBlockedIP — IPv6', () => {
 // 2. checkHostResolved — DNS resolution + IP check
 // =====================================================================
 
-describe('checkHostResolved — IP literal (no DNS needed)', () => {
-  it('blocks internal IPv4 directly', async () => {
-    const r = await checkHostResolved('192.168.1.1');
-    expect(r.blocked).toBe(true);
-    expect(r.reason).toContain('192.168.1.1');
-  });
-
-  it('blocks ::ffff:7f00:1 (VULN-03 hex form)', async () => {
-    const r = await checkHostResolved('::ffff:7f00:1');
-    expect(r.blocked).toBe(true);
-  });
-
-  it('blocks expanded IPv6 loopback (VULN-04)', async () => {
-    const r = await checkHostResolved('0000:0000:0000:0000:0000:0000:0000:0001');
-    expect(r.blocked).toBe(true);
-  });
-
-  it('allows public IP', async () => {
-    const r = await checkHostResolved('8.8.8.8');
-    expect(r.blocked).toBe(false);
-  });
-
-  it('does NOT call fetch for IP literals', async () => {
-    await checkHostResolved('127.0.0.1');
+describe('checkHostResolved — IP literals & DNS rebinding defence', () => {
+  it('checks IPv4/IPv6 literals locally without calling DoH', async () => {
+    for (const blocked of ['192.168.1.1', '127.0.0.1', '::ffff:7f00:1', '0000:0000:0000:0000:0000:0000:0000:0001']) {
+      expect((await checkHostResolved(blocked)).blocked, blocked).toBe(true);
+    }
+    expect((await checkHostResolved('8.8.8.8')).blocked).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
   });
-});
 
-describe('checkHostResolved — domain DNS rebinding defence', () => {
-  it('blocks domain resolving to 127.0.0.1 (VULN-01)', async () => {
-    fetchMock
-      .mockResolvedValueOnce(dohResponse([{ type: 1, data: '127.0.0.1' }]))
-      .mockResolvedValueOnce(dohResponse([]));
-
-    const r = await checkHostResolved('evil.rebinding.com');
-
+  it.each([
+    ['evil.rebinding.com', [{ type: 1, data: '127.0.0.1' }], [], '127.0.0.1'],
+    ['metadata.evil.com', [{ type: 1, data: '169.254.169.254' }], [], '169.254.169.254'],
+    ['ipv6.rebinding.com', [], [{ type: 28, data: '::1' }], '::1'],
+    ['mixed.evil.com', [{ type: 1, data: '10.0.0.5' }], [{ type: 28, data: '2606:2800:220:1::1' }], '10.0.0.5'],
+  ])('blocks domain %s resolving to internal IP %s', async (host, a, aaaa, expected) => {
+    fetchMock.mockResolvedValueOnce(dohResponse(a)).mockResolvedValueOnce(dohResponse(aaaa));
+    const r = await checkHostResolved(host);
     expect(r.blocked).toBe(true);
-    expect(r.reason).toContain('evil.rebinding.com');
-    expect(r.reason).toContain('127.0.0.1');
-  });
-
-  it('blocks domain resolving to 169.254.169.254 (cloud metadata)', async () => {
-    fetchMock
-      .mockResolvedValueOnce(dohResponse([{ type: 1, data: '169.254.169.254' }]))
-      .mockResolvedValueOnce(dohResponse([]));
-
-    const r = await checkHostResolved('metadata.evil.com');
-
-    expect(r.blocked).toBe(true);
-    expect(r.reason).toContain('169.254.169.254');
-  });
-
-  it('blocks domain resolving to IPv6 loopback via AAAA', async () => {
-    fetchMock
-      .mockResolvedValueOnce(dohResponse([]))
-      .mockResolvedValueOnce(dohResponse([{ type: 28, data: '::1' }]));
-
-    const r = await checkHostResolved('ipv6.rebinding.com');
-
-    expect(r.blocked).toBe(true);
-    expect(r.reason).toContain('::1');
-  });
-
-  it('blocks if ANY resolved IP is internal (A internal, AAAA public)', async () => {
-    fetchMock
-      .mockResolvedValueOnce(dohResponse([{ type: 1, data: '10.0.0.5' }]))
-      .mockResolvedValueOnce(dohResponse([{ type: 28, data: '2606:2800:220:1::1' }]));
-
-    const r = await checkHostResolved('mixed.evil.com');
-
-    expect(r.blocked).toBe(true);
-    expect(r.reason).toContain('10.0.0.5');
+    expect(r.reason).toContain(expected);
   });
 
   it('allows domain resolving to public IPs', async () => {
@@ -215,52 +162,18 @@ describe('checkHostResolved — domain DNS rebinding defence', () => {
 // 3. validateBaseUrlWithDNS — end-to-end AI base_url validation
 // =====================================================================
 
-describe('validateBaseUrlWithDNS — string check + DNS check', () => {
-  it('blocks internal IP without DNS call (fast path)', async () => {
-    const r = await validateBaseUrlWithDNS('https://192.168.1.1/v1');
-    expect(r.valid).toBe(false);
-    expect(r.reason).toContain('内网');
-    // No DoH fetch should be made for IP literals
+describe('validateBaseUrlWithDNS — wiring & fail-closed hostname/TC checks', () => {
+  it('wires URL validation with DoH resolution for public vs rebinding hosts', async () => {
+    expect((await validateBaseUrlWithDNS('https://192.168.1.1/v1')).valid).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
-  });
 
-  it('blocks domain resolving to internal IP (DNS rebinding)', async () => {
-    fetchMock
-      .mockResolvedValueOnce(dohResponse([{ type: 1, data: '10.0.0.1' }]))
-      .mockResolvedValueOnce(dohResponse([]));
+    fetchMock.mockResolvedValueOnce(dohResponse([{ type: 1, data: '10.0.0.1' }])).mockResolvedValueOnce(dohResponse([]));
+    const blocked = await validateBaseUrlWithDNS('https://evil.rebinding.com/v1');
+    expect(blocked.valid).toBe(false);
+    expect(blocked.reason).toContain('10.0.0.1');
 
-    const r = await validateBaseUrlWithDNS('https://evil.rebinding.com/v1');
-
-    expect(r.valid).toBe(false);
-    expect(r.reason).toContain('10.0.0.1');
-  });
-
-  it('blocks domain resolving to cloud metadata', async () => {
-    fetchMock
-      .mockResolvedValueOnce(dohResponse([{ type: 1, data: '169.254.169.254' }]))
-      .mockResolvedValueOnce(dohResponse([]));
-
-    const r = await validateBaseUrlWithDNS('https://metadata.evil.com/v1');
-
-    expect(r.valid).toBe(false);
-    expect(r.reason).toContain('169.254.169.254');
-  });
-
-  it('allows domain resolving to public IP', async () => {
-    fetchMock
-      .mockResolvedValueOnce(dohResponse([{ type: 1, data: '93.184.216.34' }]))
-      .mockResolvedValueOnce(dohResponse([]));
-
-    const r = await validateBaseUrlWithDNS('https://api.openai.com/v1');
-
-    expect(r.valid).toBe(true);
-  });
-
-  it('still validates protocol and format (string check first)', async () => {
-    const r = await validateBaseUrlWithDNS('file:///etc/passwd');
-    expect(r.valid).toBe(false);
-    expect(r.reason).toContain('协议');
-    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValueOnce(dohResponse([{ type: 1, data: '93.184.216.34' }])).mockResolvedValueOnce(dohResponse([]));
+    expect((await validateBaseUrlWithDNS('https://api.openai.com/v1')).valid).toBe(true);
   });
 
   it('rejects malformed dot/loopback hostnames, fullwidth literals, CGNAT, and truncated TC responses fail-closed', async () => {

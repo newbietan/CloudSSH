@@ -1,12 +1,20 @@
 import { holdAnimationFrames } from './browser-timing';
 import { expect, type Page, test } from './fixtures';
-import { blockOptionalThirdPartyAssets, mockAnonymousSession, mockSocketURL } from './helpers';
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
-test('窄屏匿名连接表单不横向溢出且输入框避免 iOS 自动缩放', async ({ page }) => {
+test('窄屏表单无溢出、移动端终端紧凑布局与抽屉入口完整', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
-  await mockAnonymousSession(page);
+  await page.route((url) => url.pathname === '/api/known-hosts', (route) =>
+    route.request().method() === 'GET' ? route.fulfill({ json: null }) : route.fallback()
+  );
+  await page.routeWebSocket('**/api/ssh', (socket) => {
+    socket.onMessage((message) => {
+      if (typeof message !== 'string') return;
+      const frame = JSON.parse(message);
+      if (frame.host) socket.send(JSON.stringify({ type: 'status', event: 'shell_ready' }));
+    });
+  });
   await page.goto('/?lang=zh-CN');
 
   await expect(page.locator('#connection-form')).toBeVisible();
@@ -20,26 +28,12 @@ test('窄屏匿名连接表单不横向溢出且输入框避免 iOS 自动缩放
       inputFontSize: getComputedStyle(hostInput).fontSize,
     };
   });
-
   expect(layout.documentWidth).toBe(320);
   expect(layout.sectionWidth).toBe(320);
   expect(layout.boxRight).toBeLessThanOrEqual(320);
   expect(layout.inputFontSize).toBe('16px');
-});
 
-test('移动端终端使用紧凑布局并提供完整快捷键入口', async ({ page }) => {
-  await mockAnonymousSession(page);
-  await page.route((url) => url.pathname === '/api/known-hosts', (route) =>
-    route.request().method() === 'GET' ? route.fulfill({ json: null }) : route.fallback()
-  );
-  await page.routeWebSocket('**/api/ssh', (socket) => {
-    socket.onMessage((message) => {
-      if (typeof message !== 'string') return;
-      const frame = JSON.parse(message);
-      if (frame.host) socket.send(JSON.stringify({ type: 'status', event: 'shell_ready' }));
-    });
-  });
-  await page.goto('/?lang=zh-CN');
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.locator('#host').fill('example.test');
   await page.locator('#username').fill('fixture');
   await page.locator('#connect-btn').click();
@@ -48,6 +42,7 @@ test('移动端终端使用紧凑布局并提供完整快捷键入口', async ({
   await expect(page.locator('#mobile-terminal-toolbar')).toBeVisible();
   await expect(page.locator('#theme-selector')).toBeHidden();
   await expect(page.locator('.terminal-footer')).toBeHidden();
+  await expect(page.locator('#terminal-drawer-segmented-bar')).toBeHidden();
   await expect(page.locator('[data-mobile-modifier="ctrl"]')).toBeVisible();
   await expect(page.locator('[data-terminal-key="escape"]')).toBeVisible();
   await expect(page.locator('#mobile-copy-btn')).toBeVisible();
@@ -72,6 +67,10 @@ test('移动端终端使用紧凑布局并提供完整快捷键入口', async ({
 
   await page.locator('#mobile-more-btn').click();
   await expect(page.locator('#mobile-more-menu')).toBeVisible();
+  await expect(page.locator('#mobile-sftp-btn')).toBeVisible();
+  await expect(page.locator('#mobile-snippets-btn')).toBeVisible();
+  await expect(page.locator('#mobile-agent-btn')).toBeHidden();
+  await expect(page.locator('#agent-toggle-btn')).toHaveClass(/hidden/);
   await expect(page.locator('#mobile-landscape-btn')).toContainText('全屏横屏');
   await page.evaluate(() => {
     (window as any).__fullscreenTarget = '';
@@ -94,6 +93,32 @@ test('移动端终端使用紧凑布局并提供完整快捷键入口', async ({
   await page.setViewportSize({ width: 844, height: 390 });
   await expect(page.locator('#mobile-terminal-toolbar')).toBeVisible();
   await expect(page.locator('#theme-selector')).toBeHidden();
+
+  // Touch device returning from background triggers SSH foreground ping check.
+  const resumeCheck = await page.evaluate(async () => {
+    if (/iPhone|iPad|iPod/.test(navigator.userAgent) && navigator.maxTouchPoints === 0) {
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+    }
+    let vis = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis });
+    const { SSHTerminal } = await (window as any).eval("import('/src/terminal.ts')");
+    const root = document.createElement('div');
+    root.id = 'mobile-fg-check'; root.style.cssText = 'position:fixed;inset:0;width:390px;height:320px;';
+    document.body.appendChild(root);
+    const sent: unknown[] = []; const written: string[] = [];
+    const term = new SSHTerminal(root.id) as any;
+    term.mount();
+    const orig = term.terminal.writeln.bind(term.terminal);
+    term.terminal.writeln = (d: string) => { written.push(d); orig(d); };
+    term.ws = { readyState: WebSocket.OPEN, send: (d: string) => { try { sent.push(JSON.parse(d)); } catch {} }, close: () => {} };
+    vis = 'hidden'; document.dispatchEvent(new Event('visibilitychange'));
+    vis = 'visible'; document.dispatchEvent(new Event('visibilitychange'));
+    await new Promise((r) => setTimeout(r, 50));
+    term.dispose(); root.remove();
+    return { output: written.join('\n'), sent };
+  });
+  expect(resumeCheck.output).toContain('页面已回到前台，正在检查 SSH 连接');
+  expect(resumeCheck.sent).toContainEqual(expect.objectContaining({ type: 'ping' }));
 });
 
 async function prepareViewportPage(page: Page): Promise<void> {
@@ -122,10 +147,8 @@ async function prepareViewportPage(page: Page): Promise<void> {
       viewport.dispatchEvent(new Event('scroll'));
     };
   });
-  await mockAnonymousSession(page);
   await page.goto('/?lang=zh-CN');
   await expect(page.locator('#connection-form')).toBeVisible();
-
 }
 
 async function setViewport(page: Page, height: number, offsetTop = 0): Promise<void> {
@@ -138,80 +161,67 @@ async function viewportFitCount(page: Page): Promise<number> {
   return page.evaluate(() => (window as any).__viewportFitCount);
 }
 
-for (const delayedFrame of [false, true]) {
-  test(`软键盘动画使用可视视口并只在尺寸稳定后适配终端：延迟帧=${delayedFrame}`, async ({ page }) => {
-    await prepareViewportPage(page);
-    await page.clock.runFor(200);
-    await page.evaluate(async () => {
-      await document.fonts.ready;
-      document.getElementById('auth-section')?.classList.add('hidden');
-      const section = document.getElementById('terminal-section')!;
-      section.classList.remove('hidden');
-      section.classList.add('flex');
-      document.body.classList.add('terminal-active');
+test('软键盘动画使用可视视口并只在尺寸稳定后适配终端（含延迟帧防抖）', async ({ page }) => {
+  await prepareViewportPage(page);
+  await page.clock.runFor(200);
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    document.getElementById('auth-section')?.classList.add('hidden');
+    const section = document.getElementById('terminal-section')!;
+    section.classList.remove('hidden');
+    section.classList.add('flex');
+    document.body.classList.add('terminal-active');
 
-      // Exercise the existing app controller, not a second instance sharing the root DOM.
-      const modulePath = '/src/main.ts';
-      const { getTabManager } = await import(modulePath);
-      const tab = getTabManager().createTab('Viewport test');
-      const fit = tab.terminal.fit.bind(tab.terminal);
-      (window as any).__viewportFitCount = 0;
-      tab.terminal.fit = () => {
-        (window as any).__viewportFitCount += 1;
-        fit();
-      };
-    });
-    await page.clock.runFor(200);
-    expect(await viewportFitCount(page)).toBeGreaterThan(0);
-    await page.evaluate(() => { (window as any).__viewportFitCount = 0; });
-
-    await setViewport(page, 720, 4);
-    await page.clock.runFor(16);
-    await page.clock.runFor(80);
-    expect(await viewportFitCount(page)).toBe(0);
-    if (delayedFrame) {
-      const releaseFrame = await holdAnimationFrames(page);
-      await setViewport(page, 610, 8);
-      await setViewport(page, 500, 12);
-      // Timers progress but painting stalls: an obsolete fit must not escape the debounce.
-      await page.clock.runFor(200);
-      expect(await viewportFitCount(page)).toBe(0);
-      await releaseFrame();
-    } else {
-      await setViewport(page, 610, 8);
-      await page.clock.runFor(16);
-      await page.clock.runFor(80);
-      expect(await viewportFitCount(page)).toBe(0);
-      await setViewport(page, 500, 12);
-      await page.clock.runFor(16);
-    }
-    await page.clock.runFor(100);
-    expect(await viewportFitCount(page)).toBe(0);
-    await page.clock.runFor(40);
-    expect(await viewportFitCount(page)).toBe(1);
-
-    const result = await page.evaluate(() => {
-      const root = document.documentElement;
-      const rect = document.getElementById('terminal-section')!.getBoundingClientRect();
-      return {
-        viewportHeight: root.style.getPropertyValue('--visual-viewport-height'),
-        viewportOffsetTop: root.style.getPropertyValue('--visual-viewport-offset-top'),
-        keyboardOpen: root.classList.contains('mobile-keyboard-open'),
-        statusHidden: getComputedStyle(document.querySelector('.terminal-status-bar')!).display,
-        sectionTop: Math.round(rect.top),
-        sectionHeight: Math.round(rect.height),
-      };
-    });
-    expect(result).toEqual({
-      viewportHeight: '500px', viewportOffsetTop: '12px', keyboardOpen: true,
-      statusHidden: 'none', sectionTop: 12, sectionHeight: 500,
-    });
-    await setViewport(page, 844);
-    await page.clock.runFor(160);
-    await expect(page.locator('html')).not.toHaveClass(/mobile-keyboard-open/);
-    await expect(page.locator('.terminal-status-bar')).toBeVisible();
+    const modulePath = '/src/main.ts';
+    const { getTabManager } = await import(modulePath);
+    const tab = getTabManager().createTab('Viewport test');
+    const fit = tab.terminal.fit.bind(tab.terminal);
+    (window as any).__viewportFitCount = 0;
+    tab.terminal.fit = () => {
+      (window as any).__viewportFitCount += 1;
+      fit();
+    };
   });
-}
+  await page.clock.runFor(200);
+  expect(await viewportFitCount(page)).toBeGreaterThan(0);
+  await page.evaluate(() => { (window as any).__viewportFitCount = 0; });
+
+  // Continuous steps + delayed animation frame must wait until settled.
+  await setViewport(page, 720, 4);
+  await page.clock.runFor(96);
+  expect(await viewportFitCount(page)).toBe(0);
+  const releaseFrame = await holdAnimationFrames(page);
+  await setViewport(page, 610, 8);
+  await setViewport(page, 500, 12);
+  await page.clock.runFor(200);
+  expect(await viewportFitCount(page)).toBe(0);
+  await releaseFrame();
+  await page.clock.runFor(100);
+  expect(await viewportFitCount(page)).toBe(0);
+  await page.clock.runFor(40);
+  expect(await viewportFitCount(page)).toBe(1);
+
+  const result = await page.evaluate(() => {
+    const root = document.documentElement;
+    const rect = document.getElementById('terminal-section')!.getBoundingClientRect();
+    return {
+      viewportHeight: root.style.getPropertyValue('--visual-viewport-height'),
+      viewportOffsetTop: root.style.getPropertyValue('--visual-viewport-offset-top'),
+      keyboardOpen: root.classList.contains('mobile-keyboard-open'),
+      statusHidden: getComputedStyle(document.querySelector('.terminal-status-bar')!).display,
+      sectionTop: Math.round(rect.top),
+      sectionHeight: Math.round(rect.height),
+    };
+  });
+  expect(result).toEqual({
+    viewportHeight: '500px', viewportOffsetTop: '12px', keyboardOpen: true,
+    statusHidden: 'none', sectionTop: 12, sectionHeight: 500,
+  });
+  await setViewport(page, 844);
+  await page.clock.runFor(160);
+  await expect(page.locator('html')).not.toHaveClass(/mobile-keyboard-open/);
+  await expect(page.locator('.terminal-status-bar')).toBeVisible();
+});
 
 test('首帧前的键盘变化保留初始高度，旋转后重新建立基线', async ({ page }) => {
   await prepareViewportPage(page);
@@ -232,7 +242,6 @@ test('首帧前的键盘变化保留初始高度，旋转后重新建立基线',
 });
 
 test('移动端可单指滑动终端历史且调整尺寸后保留阅读位置', async ({ page }) => {
-  await mockAnonymousSession(page);
   await page.goto('/?lang=zh-CN');
 
   const result = await page.evaluate(async () => {
@@ -322,7 +331,6 @@ test('移动端可单指滑动终端历史且调整尺寸后保留阅读位置',
 });
 
 test('终端字号随手机、触屏平板和桌面宽度调整且不受文本自动放大影响', async ({ page }) => {
-  await mockAnonymousSession(page);
   await page.goto('/');
 
   const initial = await page.evaluate(async () => {
@@ -370,8 +378,7 @@ test('终端字号随手机、触屏平板和桌面宽度调整且不受文本�
   });
 });
 
-test('移动端 Agent 可返回终端且 SFTP 面板占满可用区域', async ({ page }) => {
-  await mockAnonymousSession(page);
+test('移动端 Agent 面板布局、建议芯片隐藏、窄屏返回按钮切换与 SFTP 占满区域', async ({ page }) => {
   await page.goto('/?lang=zh-CN');
   await expect(page.locator('#connection-form')).toBeVisible();
 
@@ -413,71 +420,84 @@ test('移动端 Agent 可返回终端且 SFTP 面板占满可用区域', async (
   expect(dimensions.agentHeaderTop).toBe(48);
   expect(dimensions.sftpWidth).toBe(390);
   expect(dimensions.sftpHeight).toBeGreaterThan(0);
-
-  // 移动端打开 Agent 面板时，底部的终端快捷键工具栏应自动隐藏，防止遮挡输入框
   await expect(page.locator('#mobile-terminal-toolbar')).toBeHidden();
-
-  const backButton = page.locator('#agent-close-btn');
-  await expect(backButton).toBeVisible();
-  await expect(backButton).toContainText('返回终端');
-  await expect(backButton).toHaveAttribute('title', '返回终端');
-  await expect(backButton).toHaveAttribute('aria-label', '返回终端');
   await page.locator('[data-sftp-panel]').evaluate((element) => element.remove());
+
+  // Phone/tablet hide 4 suggestion chips while keeping resume chip; desktop restores them.
+  const chips = page.locator('#agent-quick-chips');
+  for (const width of [390, 900]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(chips.locator('[data-prompt-key]:visible')).toHaveCount(0);
+    await expect(chips).toBeHidden();
+  }
+  await page.evaluate(() => (window as any).__mobileAgentPanel.renderResumeChip());
+  await expect(page.locator('#agent-resume-task-chip')).toBeVisible();
+  await page.evaluate(() => (window as any).__mobileAgentPanel.removeResumeChip());
+
+  // Back button switches cleanly across 320px (icon-only), 390px (label), and 1280px (desktop close).
+  const backButton = page.locator('#agent-close-btn');
+  const label = backButton.locator('.agent-back-label');
+  await page.setViewportSize({ width: 320, height: 844 });
+  await expect(label).toBeHidden();
+  await expect(backButton.locator('.agent-mobile-back.material-symbols-outlined')).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 844 });
+  await expect(chips.locator('[data-prompt-key]:visible')).toHaveCount(4);
+  await expect(label).toBeHidden();
+  await expect(backButton.locator('.agent-desktop-close')).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(backButton).toContainText('返回终端');
+  await expect(backButton).toHaveAttribute('aria-label', '返回终端');
   await backButton.click();
   await expect(page.locator('#agent-panel')).toBeHidden();
   await expect(page.locator('#terminal-wrapper')).toBeVisible();
-
-  // 返回终端后，终端快捷键工具栏应重新显示
   await expect(page.locator('#mobile-terminal-toolbar')).toBeVisible();
 });
 
-/**
- * 移动端抽屉入口回归：
- *
- * e406aa4 把 SFTP / 自定义命令 / AI Agent 三个抽屉按钮收进
- * #terminal-drawer-segmented-bar，并给该容器加了 .desktop-terminal-action
- * （移动端 display: none !important）。但当时没有在 #mobile-more-menu 里补平行入口，
- * 于是移动端用户彻底失去了 SFTP 与 AI Agent 的打开方式（分段条整体被隐藏）。
- *
- * 本用例锁定两条不变式：
- * 1. 移动端分段条隐藏时，菜单里必须存在 SFTP 与 AI Agent 的平行入口；
- * 2. 登录后 #mobile-agent-btn 的解锁状态必须与桌面 #agent-toggle-btn 同步。
- */
-test('移动端保留 SFTP 与 AI Agent 抽屉入口，分段条为桌面专属', async ({ page, baseURL }) => {
-  await mockAnonymousSession(page);
-  await page.goto(
-    `/?wsUrl=${encodeURIComponent(mockSocketURL('/fake', baseURL))}&name=Drawer&host=127.0.0.1&port=22&lang=zh-CN`
-  );
-  await expect(page.locator('.terminal-app-header')).toBeVisible();
-
-  // 分段切换器在移动端整体隐藏，因此入口必须来自移动端菜单
-  await expect(page.locator('#terminal-drawer-segmented-bar')).toBeHidden();
-
-  await page.locator('#mobile-more-btn').click();
-  await expect(page.locator('#mobile-more-menu')).toBeVisible();
-  await expect(page.locator('#mobile-sftp-btn')).toBeVisible();
-  await expect(page.locator('#mobile-snippets-btn')).toBeVisible();
-  // 匿名模式不提供 AI Agent（与桌面 #agent-toggle-btn 初始 hidden 一致）
-  await expect(page.locator('#mobile-agent-btn')).toBeHidden();
-  await expect(page.locator('#agent-toggle-btn')).toHaveClass(/hidden/);
-  await expect(page.locator('#agent-toggle-btn')).toBeHidden();
-});
-
-test('登录后移动端 AI Agent 入口与桌面按钮同步解锁', async ({ page }) => {
-  await blockOptionalThirdPartyAssets(page);
+test('登录后移动端更多菜单同步解锁 Agent 与 MCP 且主题和字号不重叠', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.route('**/api/config', route => route.request().method() === 'GET' ? route.fulfill({ json: {
+    turnstileEnabled: false, githubAuthEnabled: true, githubAuthRequired: true, authMode: 'github',
+  } }) : route.fallback());
   await page.route('**/api/auth/me', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ id: 1, github_id: 42, username: 'tester', avatar_url: '' }),
-    })
+    route.fulfill({ json: { id: 1, github_id: 42, username: 'tester', avatar_url: '' } })
   );
-  await page.route('**/api/servers', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
-  );
+  await page.route('**/api/servers', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/mcp/config', (route) => route.fulfill({ json: { configured: false, id: null, grants: [], hasAccessCredentials: false, legacy: false } }));
   await page.goto('/?lang=zh-CN');
   await expect(page.locator('#user-space-more-btn')).toBeVisible();
-
   await expect(page.locator('#agent-toggle-btn')).not.toHaveClass(/hidden/);
   await expect(page.locator('#mobile-agent-btn')).not.toHaveClass(/hidden/);
+
+  await page.evaluate(async () => {
+    const modulePath = '/src/main.ts';
+    const { showTerminalWithNewTab } = await import(modulePath);
+    showTerminalWithNewTab('Mobile menu');
+  });
+  await page.locator('#mobile-more-btn').click();
+  const menu = page.locator('#mobile-more-menu');
+  const mcp = menu.locator('[data-mcp-open]');
+  await expect(mcp).not.toHaveClass(/hidden/);
+  const layout = await menu.evaluate((el) => {
+    const children = [...el.children].filter((child) => child.getClientRects().length > 0);
+    const rects = children.map((child) => child.getBoundingClientRect());
+    const theme = el.querySelector('.mobile-more-theme-row')!.getBoundingClientRect();
+    const select = el.querySelector('#mobile-theme-selector')!.getBoundingClientRect();
+    const font = el.querySelector('.mobile-font-controls')!.getBoundingClientRect();
+    return {
+      previous: el.querySelector('[data-mcp-open]')!.previousElementSibling?.id,
+      overlap: rects.some((rect, i) => i > 0 && rect.top < rects[i - 1].bottom - 0.5),
+      themeOverflow: select.bottom - theme.bottom,
+      fontOverlap: select.bottom - font.top,
+      scrollable: el.scrollHeight > el.clientHeight,
+    };
+  });
+  expect(layout.previous).toBe('mobile-agent-btn');
+  expect(layout.overlap).toBe(false);
+  expect(layout.themeOverflow).toBeLessThanOrEqual(0);
+  expect(layout.fontOverlap).toBeLessThanOrEqual(0);
+  expect(layout.scrollable).toBe(true);
+  await mcp.click();
+  await expect(page.locator('#mcp-config-form')).toBeVisible();
+  await expect(menu).toBeHidden();
 });

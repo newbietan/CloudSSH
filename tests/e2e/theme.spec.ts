@@ -44,31 +44,7 @@ test.beforeEach(async ({ page }) => {
   );
 });
 
-test('内置主题切换同步选择器与 Liquid Glass 属性并保持列表稳定', async ({ page }) => {
-  await page.goto('/');
-
-  const selector = page.locator('#user-theme-selector');
-  const terminalSelector = page.locator('#theme-selector');
-  const grid = page.locator('#server-grid');
-
-  await expect(selector).toBeVisible();
-  await expect(page.locator('.server-card')).toHaveCount(1);
-  await expect(grid).toHaveClass(/grid-cols-1/);
-
-  await selector.selectOption('cyberpunk');
-  await expect(page.locator('html')).toHaveAttribute('data-ui-style', 'cyberpunk');
-  await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
-
-  await selector.selectOption('liquid-glass');
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'liquid-glass');
-  await expect(page.locator('html')).toHaveAttribute('data-ui-style', 'liquid');
-  await expect(page.locator('html')).toHaveAttribute('data-ui-blur', 'strong');
-  await expect(page.locator('html')).toHaveAttribute('data-bg-animation', 'drift');
-  await expect(page.locator('html')).toHaveAttribute('data-fx-glow', 'on');
-  await expect(terminalSelector).toHaveValue('liquid-glass');
-});
-
-test('云端主题恢复不阻塞首屏，且不覆盖加载期间的用户选择', async ({ page }) => {
+test('云端主题恢复不阻塞首屏且不覆盖用户选择，内置切换同步选择器与 Liquid Glass 属性', async ({ page }) => {
   let releaseThemeRequest!: () => void;
   const themeRequestGate = new Promise<void>((resolve) => {
     releaseThemeRequest = resolve;
@@ -92,9 +68,12 @@ test('云端主题恢复不阻塞首屏，且不覆盖加载期间的用户选�
   });
 
   await page.goto('/');
-  await expect(page.locator('#user-theme-selector')).toBeVisible();
+  const selector = page.locator('#user-theme-selector');
+  const terminalSelector = page.locator('#theme-selector');
+  await expect(selector).toBeVisible();
   await expect(page.locator('.server-card')).toHaveCount(1);
-  await page.locator('#user-theme-selector').selectOption('standard-light');
+  await expect(page.locator('#server-grid')).toHaveClass(/grid-cols-1/);
+  await selector.selectOption('standard-light');
 
   const themeResponse = page.waitForResponse(
     (response) =>
@@ -102,8 +81,55 @@ test('云端主题恢复不阻塞首屏，且不覆盖加载期间的用户选�
   );
   releaseThemeRequest();
   await themeResponse;
-  await expect(page.locator('#user-theme-selector')).toHaveValue('standard-light');
+  await expect(selector).toHaveValue('standard-light');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'standard-light');
+
+  await selector.selectOption('cyberpunk');
+  await expect(page.locator('html')).toHaveAttribute('data-ui-style', 'cyberpunk');
+  await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
+
+  await selector.selectOption('liquid-glass');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'liquid-glass');
+  await expect(page.locator('html')).toHaveAttribute('data-ui-style', 'liquid');
+  await expect(page.locator('html')).toHaveAttribute('data-ui-blur', 'strong');
+  await expect(page.locator('html')).toHaveAttribute('data-bg-animation', 'drift');
+  await expect(page.locator('html')).toHaveAttribute('data-fx-glow', 'on');
+  await expect(terminalSelector).toHaveValue('liquid-glass');
+});
+
+test('Turnstile 跟随 Standard Light 和后续主题切换', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('cloudssh_theme_selection', 'standard-light');
+    const state = { renders: [] as Array<{ id: string; theme: string | undefined }>, removals: [] as string[] };
+    (window as any).__turnstileTest = state;
+    (window as any).turnstile = {
+      render(container: HTMLElement, options: { theme?: string }) {
+        const id = `widget-${state.renders.length + 1}`;
+        state.renders.push({ id, theme: options.theme });
+        container.replaceChildren(document.createTextNode(id));
+        return id;
+      },
+      remove(widgetId: string) { state.removals.push(widgetId); },
+      reset() {},
+      getResponse() { return undefined; },
+    };
+  });
+  await page.route('**/api/auth/me', (route) => route.fulfill({ status: 401, json: { error: 'unauthorized' } }));
+  await page.route('**/api/config', (route) => route.fulfill({ json: {
+    turnstileEnabled: true, sitekey: 'test-site-key', githubAuthEnabled: false, githubAuthRequired: false,
+  } }));
+  await page.goto('/');
+  await expect.poll(() => page.evaluate(() => (window as any).__turnstileTest.renders))
+    .toEqual([{ id: 'widget-1', theme: 'light' }]);
+  await page.evaluate(() => {
+    const sel = document.getElementById('theme-selector') as HTMLSelectElement;
+    sel.value = 'standard-dark';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__turnstileTest)).toEqual({
+    renders: [{ id: 'widget-1', theme: 'light' }, { id: 'widget-2', theme: 'dark' }],
+    removals: ['widget-1'],
+  });
 });
 
 test('自定义主题管理弹窗支持上传、激活、云同步与删除回退', async ({ page }) => {

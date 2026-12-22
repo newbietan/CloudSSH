@@ -62,7 +62,8 @@ export function bindPrivateKeyFile(
 /** Explicit local unlock; saving an unlocked key requires separate informed consent. */
 export async function preparePrivateKey(
   text: string,
-  persist: boolean
+  persist: boolean,
+  destination: 'worker' | 'local' = 'worker'
 ): Promise<{ key: string; unlocked: boolean } | null> {
   let passphrase: string | null = null;
   try {
@@ -76,7 +77,8 @@ export async function preparePrivateKey(
       if (!approved) return null;
     }
     passphrase = await requestText({
-      title: t('auth.keyUnlockTitle'), message: t('auth.keyUnlockHint'),
+      title: t('auth.keyUnlockTitle'),
+      message: t(destination === 'local' ? 'local.transientKey' : 'auth.keyUnlockHint'),
       label: t('auth.keyPassphrase'), inputType: 'password', required: false, maxLength: 1024,
     });
     if (passphrase === null) return null;

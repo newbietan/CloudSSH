@@ -10,8 +10,9 @@ import {
   RESUME_CHALLENGE_MAX_CLOCK_SKEW_MS,
 } from '../share-resume-schema';
 import { isRestrictedTcpPort } from '../tcp-port-policy';
+import { LocalAgentSession } from './agent/local-agent-session';
 import { checkHostResolved } from './dns-check';
-import { SSHSession } from './ssh-session';
+import { SSHSession, terminalPong } from './ssh-session';
 import { isValidTunnelHostname, TunnelWebSocketStream } from './tunnel-stream';
 
 /**
@@ -170,6 +171,26 @@ export class SSHSessionDO {
       return this.handleSFTPAttach(request, url);
     }
 
+    if (url.pathname === '/api/agent/local') {
+      const userId = request.headers.get('x-agent-user-id');
+      const routeKey = request.headers.get('x-agent-route-key');
+      if (!userId || !routeKey) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      const pair = new WebSocketPair();
+      const [client, server] = [pair[0], pair[1]];
+      // Agent context and pending confirmations are memory-only, even with IDLE_TIMEOUT=0.
+      // Keep this socket out of the hibernating SSH/SFTP dispatcher altogether.
+      server.accept();
+      const agent = new LocalAgentSession(server, this.env, userId, routeKey, p =>
+        this.state.waitUntil(p)
+      );
+      server.addEventListener('message', ({ data }) => agent.handleMessage(data));
+      server.addEventListener('close', () => agent.close());
+      server.addEventListener('error', () => agent.close());
+      return new Response(null, { status: 101, webSocket: client } as any);
+    }
+
     // 处理会话断线秒级重连 (Re-attach)
     const resumeToken = url.searchParams.get('resume_token');
     const resumeSessionId = url.searchParams.get('session');
@@ -299,11 +320,17 @@ export class SSHSessionDO {
         return;
       }
       if (msg.type === 'ping') {
-        const id = typeof msg.id === 'string' && msg.id.length <= 128 ? msg.id : undefined;
-        ws.send(JSON.stringify({ type: 'pong', ...(id ? { id } : {}) }));
+        ws.send(terminalPong(msg.id));
         return;
       }
 
+      // Only an anonymous socket waiting for its first config can initiate SSH.
+      // Consume the state before any await; resize/ping above remain valid while dialing.
+      if (ws.deserializeAttachment()?.state !== 'waiting') {
+        ws.close(1008, 'Unexpected SSH configuration');
+        return;
+      }
+      ws.serializeAttachment({ state: 'connecting' });
       const timeout = this._pendingTimeouts.get(ws);
       if (timeout) {
         clearTimeout(timeout);

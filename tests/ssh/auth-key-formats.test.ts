@@ -300,58 +300,18 @@ describe('私钥粘贴误用与容错', () => {
     expect(Buffer.from(fromBare.publicKeyBlob).equals(reference.publicKeyBlob)).toBe(true);
   });
 
-  it('公钥 PEM 误贴 → 指向性提示', async () => {
-    await expect(
-      SSHAuth.buildPublicKeyAuthRequest('testuser', '-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----', SESSION_ID)
-    ).rejects.toThrow(/公钥/);
-  });
-
-  it('OpenSSH 公钥行误贴 → 指向性提示', async () => {
-    const pubLine = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample user@host';
-    await expect(SSHAuth.buildPublicKeyAuthRequest('testuser', pubLine, SESSION_ID)).rejects.toThrow(/公钥/);
-  });
-
-  it('X.509 证书误贴 → 指向性提示', async () => {
-    await expect(
-      SSHAuth.buildPublicKeyAuthRequest(
-        'testuser',
-        '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----',
-        SESSION_ID
-      )
-    ).rejects.toThrow(/证书/);
-  });
-
-  it('PuTTY PPK → 明确不支持与导出指引', async () => {
-    const ppk = 'PuTTY-User-Key-File-2: ssh-rsa\nEncryption: none\nComment: test\n';
-    await expect(SSHAuth.buildPublicKeyAuthRequest('testuser', ppk, SESSION_ID)).rejects.toThrow(/PuTTY/);
-  });
-
-  it('传统口令加密 PEM（Proc-Type）→ 指向性提示', async () => {
-    const encryptedPem = [
-      '-----BEGIN RSA PRIVATE KEY-----',
-      'Proc-Type: 4,ENCRYPTED',
-      'DEK-Info: DES-EDE3-CBC,0123456789ABCDEF',
-      '',
-      'AAAA',
-      '-----END RSA PRIVATE KEY-----'
-    ].join('\n');
-    await expect(SSHAuth.buildPublicKeyAuthRequest('testuser', encryptedPem, SESSION_ID)).rejects.toThrow(/加密/);
-  });
-
-  it('PKCS#8 加密封装（ENCRYPTED PRIVATE KEY）→ 指向性提示', async () => {
-    await expect(
-      SSHAuth.buildPublicKeyAuthRequest(
-        'testuser',
-        '-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----',
-        SESSION_ID
-      )
-    ).rejects.toThrow(/加密私钥暂不支持/);
-  });
-
-  it('标记内非 Base64 垃圾 → 友好错误而非浏览器原生异常', async () => {
-    const broken =
-      '-----BEGIN OPENSSH PRIVATE KEY-----\nSomethings\n-----END OPENSSH PRIVATE KEY-----';
-    await expect(SSHAuth.buildPublicKeyAuthRequest('testuser', broken, SESSION_ID)).rejects.toThrow(/Base64|私钥/);
+  it.each([
+    ['公钥 PEM 误贴', '-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----', /公钥/],
+    ['OpenSSH 公钥行误贴', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExample user@host', /公钥/],
+    ['X.509 证书误贴', '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----', /证书/],
+    ['PuTTY PPK', 'PuTTY-User-Key-File-2: ssh-rsa\nEncryption: none\nComment: test\n', /PuTTY/],
+    ['传统口令加密 PEM', '-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: DES-EDE3-CBC,0123456789ABCDEF\n\nAAAA\n-----END RSA PRIVATE KEY-----', /加密/],
+    ['PKCS#8 加密封装', '-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----', /加密私钥暂不支持/],
+    ['标记内非 Base64 垃圾', '-----BEGIN OPENSSH PRIVATE KEY-----\nSomethings\n-----END OPENSSH PRIVATE KEY-----', /Base64|私钥/],
+  ])('%s → 指向性提示', async (_label, input, pattern) => {
+    await expect(SSHAuth.buildPublicKeyAuthRequest('testuser', input, SESSION_ID)).rejects.toThrow(
+      pattern
+    );
   });
 
   it('PKCS#8 封装的垃圾内容 → 结构化 DER 错误', async () => {

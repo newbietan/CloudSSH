@@ -1,0 +1,625 @@
+import {
+  LOCAL_ORIGIN,
+  type LocalBridgeToHost,
+  type LocalBridgeToParent,
+} from '../../src/local-protocol';
+import { getLocale, localizedElement, onLocaleChange, t, type TranslationKey } from './i18n';
+import { localFailureKey, type LocalExecResult, type SessionSocket } from './local-session';
+import { createModalHeader } from './modal-ui';
+import { type LocalBuild, localUpdateState, supportsLocalDevice } from './local-platform';
+import { confirmAction, notify } from './ui-feedback';
+import { isBuiltInTheme } from './theme';
+
+// Only the official test push injects artifact IDs. Never accept download URLs from the page.
+declare const __LOCAL_ARTIFACTS__: string;
+declare const __LOCAL_BUILD__: LocalBuild | null;
+const targets = [
+  ['darwin-arm64', 'macOS · Apple Silicon'], ['darwin-amd64', 'macOS · Intel'],
+  ['windows-amd64', 'Windows · x64'], ['windows-arm64', 'Windows · ARM64'],
+  ['linux-amd64', 'Linux · x64'], ['linux-arm64', 'Linux · ARM64'],
+];
+const repo = 'https://github.com/newbietan/CloudSSH';
+
+export interface BridgedLocalSession {
+  sessionId: string;
+  label: string;
+  host: string;
+  port: number;
+  username: string;
+  socket: SessionSocket;
+}
+
+export interface LocalDeviceMount {
+  dispose(): void;
+  hasActiveSessions(): boolean;
+  isOnline(): boolean;
+  syncDetails(name: string, tags: string): void;
+  resetForm(): void;
+  onSessionsEmpty(listener: () => void): void;
+}
+
+let localSessionHandler: ((session: BridgedLocalSession) => void) | null = null;
+
+export function registerLocalSessionHandler(handler: (session: BridgedLocalSession) => void): void {
+  localSessionHandler = handler;
+}
+
+class BridgedSubChannel implements SessionSocket {
+  readyState: number = WebSocket.CONNECTING;
+  binaryType: BinaryType = 'arraybuffer';
+  onopen: SessionSocket['onopen'] = null;
+  onmessage: SessionSocket['onmessage'] = null;
+  onerror: SessionSocket['onerror'] = null;
+  onclose: SessionSocket['onclose'] = null;
+
+  constructor(
+    private readonly id: number,
+    private readonly sendToHost: (msg: LocalBridgeToHost) => void,
+    private readonly release: (id: number) => void
+  ) {}
+
+  send(data: string | ArrayBuffer | ArrayBufferView): void {
+    if (this.readyState !== WebSocket.OPEN) throw new Error('Channel not ready');
+    const frame = ArrayBuffer.isView(data)
+      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer
+      : data;
+    this.sendToHost({ kind: 'send', channel: this.id, data: frame });
+  }
+
+  close(code = 1000): void {
+    if (this.readyState === WebSocket.CLOSED) return;
+    this.readyState = WebSocket.CLOSED;
+    this.release(this.id);
+    queueMicrotask(() => this.onclose?.(new CloseEvent('close', { code })));
+  }
+}
+
+class BridgedLocalSocket implements SessionSocket {
+  readyState: number = WebSocket.OPEN;
+  binaryType: BinaryType = 'arraybuffer';
+  onopen: SessionSocket['onopen'] = null;
+  onerror: SessionSocket['onerror'] = null;
+  onclose: SessionSocket['onclose'] = null;
+  isLocal = true;
+
+  private _onmessage: SessionSocket['onmessage'] = null;
+  private readySent = false;
+  private closed = false;
+  private serial = 0;
+  private channels = new Map<number, BridgedSubChannel>();
+  private pendingExecs = new Map<string, { resolve: (res: LocalExecResult) => void; reject: (err: Error) => void }>();
+
+  constructor(
+    private readonly port: MessagePort,
+    private readonly onReleased: () => void
+  ) {}
+
+  get onmessage(): SessionSocket['onmessage'] {
+    return this._onmessage;
+  }
+
+  set onmessage(handler: SessionSocket['onmessage']) {
+    this._onmessage = handler;
+    if (handler && !this.readySent && !this.closed) {
+      this.readySent = true;
+      // Only start receiving after the terminal is bound. Older components wait for ready.
+      this.port.onmessage = ({ data }: MessageEvent<LocalBridgeToParent>) => this.handleMessage(data);
+      this.port.postMessage({ kind: 'ready' } satisfies LocalBridgeToHost);
+    }
+  }
+
+  private sendToHost(msg: LocalBridgeToHost): void {
+    if (this.closed) return;
+    this.port.postMessage(msg);
+  }
+
+  private handleMessage(data: LocalBridgeToParent): void {
+    if (this.closed || !data || typeof data !== 'object') return;
+    if (data.kind === 'notice') {
+      if (data.key === 'local.savedOk') notify(t(data.key), { variant: 'success' });
+      else if (data.key === 'local.storageError' || data.key === 'terminal.hostKeySaveFailed') {
+        notify(t(data.key), { variant: 'danger' });
+      }
+      return;
+    }
+    if (data.kind === 'agent_exec_result') {
+      const pending = this.pendingExecs.get(data.execId);
+      if (pending) {
+        this.pendingExecs.delete(data.execId);
+        pending.resolve({
+          stdout: data.stdout,
+          stderr: data.stderr,
+          exitCode: data.exitCode,
+          truncated: data.truncated,
+          error: data.error,
+        });
+      }
+      return;
+    }
+    if (data.kind === 'failed') {
+      notify(t(localFailureKey(data.reason)), { variant: 'danger' });
+      this.finishClose(1006);
+      return;
+    }
+    if (data.channel === 0) {
+      if (data.kind === 'data') {
+        this._onmessage?.(new MessageEvent('message', { data: data.data }));
+      } else if (data.kind === 'close') {
+        this.finishClose(data.code);
+      }
+      return;
+    }
+    const sub = this.channels.get(data.channel);
+    if (!sub) return;
+    if (data.kind === 'open') {
+      sub.readyState = WebSocket.OPEN;
+      sub.onopen?.(new Event('open'));
+    } else if (data.kind === 'data') {
+      sub.onmessage?.(new MessageEvent('message', { data: data.data }));
+    } else if (data.kind === 'close') {
+      this.channels.delete(data.channel);
+      if (sub.readyState !== WebSocket.CLOSED) {
+        sub.readyState = WebSocket.CLOSED;
+        sub.onclose?.(new CloseEvent('close', { code: data.code }));
+      }
+    }
+  }
+
+  send(data: string | ArrayBuffer | ArrayBufferView): void {
+    if (this.readyState !== WebSocket.OPEN) throw new Error('Local session not open');
+    const frame = ArrayBuffer.isView(data)
+      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice().buffer
+      : data;
+    this.sendToHost({ kind: 'send', channel: 0, data: frame });
+  }
+
+  openSftp = (): SessionSocket => {
+    const id = ++this.serial;
+    const sub = new BridgedSubChannel(
+      id,
+      msg => this.sendToHost(msg),
+      channelId => {
+        this.channels.delete(channelId);
+        this.sendToHost({ kind: 'close', channel: channelId });
+      }
+    );
+    this.channels.set(id, sub);
+    this.sendToHost({ kind: 'attach', channel: id });
+    return sub;
+  };
+
+  executeAgentCommand = (execId: string, command: string, timeout: number): Promise<LocalExecResult> => {
+    if (this.closed || this.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('SSH session closed'));
+    }
+    return new Promise<LocalExecResult>((resolve, reject) => {
+      this.pendingExecs.set(execId, { resolve, reject });
+      this.sendToHost({ kind: 'agent_exec', execId, command, timeout });
+    });
+  };
+
+  abortAgentExec = (execId: string): void => {
+    if (this.closed) return;
+    this.sendToHost({ kind: 'agent_exec_abort', execId });
+  };
+
+  private finishClose(code: number): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = WebSocket.CLOSED;
+    for (const pending of this.pendingExecs.values()) {
+      pending.reject(new Error('SSH session closed'));
+    }
+    this.pendingExecs.clear();
+    for (const sub of this.channels.values()) {
+      sub.readyState = WebSocket.CLOSED;
+      sub.onclose?.(new CloseEvent('close', { code }));
+    }
+    this.channels.clear();
+    this.port.onmessage = null;
+    this.port.close();
+    this.onReleased();
+    queueMicrotask(() => this.onclose?.(new CloseEvent('close', { code })));
+  }
+
+  close(code = 1000): void {
+    if (this.closed) return;
+    try { this.port.postMessage({ kind: 'close', channel: 0 } satisfies LocalBridgeToHost); } catch { /* ignore */ }
+    this.finishClose(code);
+  }
+}
+
+function installation(): HTMLElement {
+  const body = document.createElement('section');
+  body.className = 'local-install';
+  const platform = document.createElement('select');
+  platform.className = 'terminal-input w-full';
+  platform.setAttribute('aria-label', t('local.platform'));
+  for (const [value, label] of targets) platform.add(new Option(label, value));
+  platform.selectedIndex = /Windows/.test(navigator.userAgent) ? 2 : /Mac/.test(navigator.userAgent) ? 0 : 4;
+  const download = document.createElement('a');
+  download.rel = 'noopener noreferrer';
+  download.target = '_blank';
+  download.className = 'block break-all text-primary underline underline-offset-4';
+  const command = document.createElement('code');
+  command.className = 'block p-3 bg-black/10 text-xs select-all whitespace-pre-wrap break-all';
+  const [run, ...ids] = (typeof __LOCAL_ARTIFACTS__ === 'string' ? __LOCAL_ARTIFACTS__ : '').split(',');
+  const update = () => {
+    const id = ids[platform.selectedIndex];
+    const direct = /^\d+$/.test(run) && /^\d+$/.test(id ?? '');
+    const name = `cloudssh-local-${platform.value}`;
+    download.textContent = t(direct ? 'local.download' : 'local.find', { name });
+    download.href = direct ? `${repo}/actions/runs/${run}/artifacts/${id}` :
+      `${repo}/actions/workflows/deploy.yml?query=branch%3Atest+is%3Asuccess`;
+    command.textContent = platform.value.startsWith('windows') ? '.\\cloudssh-local.exe install' :
+      'chmod +x ./cloudssh-local\n./cloudssh-local install';
+  };
+  update();
+  platform.addEventListener('change', update);
+  body.append(platform, download, command);
+  return body;
+}
+
+function showOptionalUpdate(): HTMLDialogElement {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'app-modal local-update-dialog';
+  dialog.style.setProperty('--app-modal-width', '30rem');
+  dialog.setAttribute('aria-labelledby', 'local-update-title');
+  const panel = document.createElement('section');
+  panel.className = 'app-modal__panel app-modal__inset';
+  const { header } = createModalHeader('local-update-title', 'local.updateTitle', () => dialog.close());
+  const hint = localizedElement('p', 'local.updateHint');
+  hint.className = 'text-xs text-muted mt-3 leading-relaxed';
+  panel.append(header, hint, installation());
+  dialog.append(panel);
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.showModal();
+  return dialog;
+}
+
+export type LocalMountMode = 'dialog' | 'add' | 'cards';
+
+const noopMount: LocalDeviceMount = {
+  dispose() {},
+  hasActiveSessions: () => false,
+  isOnline: () => false,
+  syncDetails() {},
+  resetForm() {},
+  onSessionsEmpty() {},
+};
+
+/** Only an explicitly selected form or an enabled card preference may invoke the probe. */
+export function mountLocalDevice(
+  container: HTMLElement,
+  modal: HTMLElement,
+  mode: LocalMountMode = 'dialog',
+  options: { initialDetails?: { name: string; tags: string }; onSessionStarted?: () => void } = {}
+): LocalDeviceMount {
+  const cards = mode === 'cards';
+  const hideSaved = mode === 'add';
+  const hideDetails = mode === 'add';
+  if (!supportsLocalDevice()) return noopMount;
+  const events = new AbortController();
+  const bar = document.createElement('div');
+  bar.className = 'local-device-status';
+  const status = document.createElement('span');
+  status.setAttribute('role', 'status');
+  const retry = localizedElement('button', 'local.retry');
+  retry.type = 'button';
+  retry.className = 'cyber-button px-3 py-2 text-primary text-xs';
+  bar.append(status, retry);
+  const update = localizedElement('button', 'local.updateAvailable');
+  update.type = 'button';
+  update.hidden = true;
+  update.className = 'local-update-button text-xs text-primary';
+  update.setAttribute('aria-haspopup', 'dialog');
+  // A banner above a cards iframe would offset that row from adjacent cloud cards.
+  if (cards) document.getElementById('server-device-filter')?.after(update);
+  else bar.append(update);
+  let updateDialog: HTMLDialogElement | undefined;
+  update.addEventListener('click', () => {
+    if (!update.hidden && !updateDialog?.open) updateDialog = showOptionalUpdate();
+  });
+  const content = document.createElement('div');
+  content.className = 'local-device-content';
+  container.classList.add('local-device');
+  container.replaceChildren(bar, content);
+  let pending: AbortController | undefined;
+  let frame: HTMLIFrameElement | undefined;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let online = false;
+  let updateAvailable = false;
+  let checking = false;
+  let lastCheck = 0;
+  let displaySent = false;
+  let reveal = 0;
+  let latestDetails = options.initialDetails ?? { name: '', tags: '' };
+  const activeSessions = new Map<string, BridgedLocalSocket>();
+  const ownsPanel = () => mode !== 'add' || modal.classList.contains('local-device-mode');
+  const emptyListeners = new Set<() => void>();
+
+  function releaseSession(sessionId: string): void {
+    if (!activeSessions.delete(sessionId)) return;
+    if (activeSessions.size === 0) {
+      for (const listener of [...emptyListeners]) listener();
+    }
+  }
+
+  function show(key: TranslationKey, ready = false): void {
+    container.setAttribute('aria-busy', String(key === 'local.checking'));
+    if (key !== 'local.checking') {
+      if (ownsPanel()) modal.classList.remove('local-device-pending');
+      container.style.removeProperty('min-height');
+    }
+    status.dataset.i18n = key;
+    status.textContent = t(key);
+    bar.classList.toggle('is-online', ready);
+    bar.hidden = cards && ready;
+    retry.hidden = ready || key === 'local.checking';
+    update.hidden = !ready || !updateAvailable;
+    if (update.hidden) updateDialog?.close();
+  }
+
+  function removeFrame(): void {
+    clearTimeout(timeout);
+    cancelAnimationFrame(reveal);
+    reveal = 0;
+    displaySent = false;
+    frame?.remove();
+    frame = undefined;
+    if (ownsPanel()) modal.classList.remove('local-device-session', 'local-device-dialog');
+    if (cards) modal.style.removeProperty('--card-span');
+  }
+
+  function unavailable(key: 'local.notDetected' | 'local.update' | 'local.unavailable'): void {
+    removeFrame();
+    online = false;
+    checking = false;
+    show(key);
+    if ((cards && key !== 'local.update') || key === 'local.unavailable') content.replaceChildren();
+    else content.replaceChildren(installation());
+  }
+
+  window.addEventListener('message', event => {
+    if (!frame || !displaySent || event.origin !== LOCAL_ORIGIN || event.source !== frame.contentWindow) return;
+    const data = event.data;
+    if (data?.type === 'cloudssh-local-session-closed' && typeof data.sessionId === 'string') {
+      activeSessions.get(data.sessionId)?.close();
+      return;
+    }
+    if (data?.type === 'cloudssh-local-session') {
+      const sessionId = data.sessionId;
+      if (!localSessionHandler || typeof sessionId !== 'string' || activeSessions.has(sessionId) ||
+          typeof data.label !== 'string' || typeof data.host !== 'string' ||
+          typeof data.port !== 'number' || typeof data.username !== 'string' || event.ports.length !== 1) {
+        for (const port of event.ports) {
+          port.postMessage({ kind: 'close', channel: 0 } satisfies LocalBridgeToHost);
+          port.close();
+        }
+        return;
+      }
+      const socket = new BridgedLocalSocket(event.ports[0], () => releaseSession(sessionId));
+      activeSessions.set(sessionId, socket);
+      options.onSessionStarted?.();
+      localSessionHandler({
+        sessionId,
+        label: data.label,
+        host: data.host,
+        port: data.port,
+        username: data.username,
+        socket,
+      });
+      return;
+    }
+    if (data?.type !== 'cloudssh-local-layout' || typeof data.terminal !== 'boolean' ||
+        !Number.isFinite(data.height)) return;
+    clearTimeout(timeout);
+    // Lay out the frame at its actual width before revealing it. Coalesce any
+    // initial reports from older companions into a single visible commit.
+    if (!online && !reveal) {
+      reveal = requestAnimationFrame(() => {
+        reveal = 0;
+        if (!frame || events.signal.aborted) return;
+        checking = false;
+        online = true;
+        show('local.ready', true);
+        frame.inert = false;
+      });
+    }
+    // A pre-handoff trust or key prompt lives in the iframe, not the terminal.
+    // Give it the visible panel even when the surrounding form is scrolled.
+    const overlayDialog = !data.terminal && data.dialog === true;
+    if (ownsPanel()) {
+      modal.classList.toggle('local-device-session', data.terminal);
+      modal.classList.toggle('local-device-dialog', overlayDialog);
+    }
+    if (data.terminal || overlayDialog) {
+      frame.style.removeProperty('height');
+      frame.style.removeProperty('min-height');
+    } else if (cards) {
+      frame.style.removeProperty('height');
+      frame.style.minHeight = `${Math.max(32, Math.min(1400, Math.ceil(data.height)))}px`;
+    } else {
+      frame.style.removeProperty('min-height');
+      frame.style.height = `${Math.max(240, Math.min(1400, Math.ceil(data.height)))}px`;
+    }
+    if (cards && [1, 2, 3].includes(data.span)) {
+      modal.style.setProperty('--card-span', String(data.span));
+    }
+  }, { signal: events.signal });
+
+  async function check(): Promise<void> {
+    if (checking || events.signal.aborted || modal.classList.contains('local-device-session') ||
+        modal.classList.contains('local-device-dialog') || activeSessions.size > 0) return;
+    const signal = (pending = new AbortController()).signal;
+    checking = true;
+    lastCheck = Date.now();
+    if (!online) {
+      // Preserve the existing offline card while checking again on focus or retry.
+      if (content.firstChild) container.style.minHeight = `${container.offsetHeight}px`;
+      show('local.checking');
+      content.replaceChildren();
+    }
+    try {
+      const response = await fetch(LOCAL_ORIGIN + '/', {
+        method: 'HEAD', credentials: 'omit', cache: 'no-store', redirect: 'error',
+        referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
+      });
+      if (signal.aborted) return;
+      const mode = response.headers.get('X-CloudSSH-Local');
+      if (response.status !== 204 || (mode !== 'embed-v1' && mode !== 'standalone')) {
+        unavailable('local.notDetected');
+        return;
+      }
+      const state = localUpdateState(response.headers, __LOCAL_BUILD__);
+      if (state === 'required') {
+        unavailable('local.update');
+        return;
+      }
+      updateAvailable = state === 'optional';
+      if (online) {
+        checking = false;
+        show('local.ready', true);
+        return;
+      }
+      frame = document.createElement('iframe');
+      frame.title = t(cards ? 'local.saved' : 'local.title');
+      frame.className = 'local-device-frame';
+      frame.inert = true;
+      frame.referrerPolicy = 'origin';
+      frame.sandbox.add('allow-scripts', 'allow-same-origin');
+      frame.sandbox.add('allow-forms', 'allow-downloads');
+      frame.src = LOCAL_ORIGIN + (cards ? '/devices' : '/');
+      frame.addEventListener('load', event => {
+        if (event.target !== frame) return;
+        displaySent = true;
+        lastDisplay = '';
+        syncDisplay();
+      });
+      content.replaceChildren(frame);
+      timeout = setTimeout(() => unavailable('local.unavailable'), 9000);
+    } catch {
+      if (!signal.aborted) unavailable('local.notDetected');
+    }
+  }
+  retry.addEventListener('click', () => void check());
+  const refresh = () => {
+    if (!document.hidden && Date.now() - lastCheck > 1200) void check();
+  };
+  let lastDisplay = '';
+  function syncDisplay(): void {
+    if (!displaySent || !frame) return;
+    // Layout & non-secret display metadata only. Never pass targets, search terms or credentials.
+    const { theme: selected = '', colorScheme } = document.documentElement.dataset;
+    const theme = isBuiltInTheme(selected) ? selected : colorScheme === 'light' ? 'standard-light' : 'cyberpunk';
+    const columns = window.innerWidth >= 1024 ? 3 : window.innerWidth >= 768 ? 2 : 1;
+    const locale = getLocale();
+    const unifiedTabs = Boolean(localSessionHandler);
+    const display = `${theme}:${locale}:${columns}:${unifiedTabs}`;
+    if (display === lastDisplay) return;
+    lastDisplay = display;
+    frame.contentWindow?.postMessage({
+      type: 'cloudssh-local-display', locale, theme, unifiedTabs,
+      ...(cards ? { columns } : { hideSaved, hideDetails, ...(hideDetails ? { details: latestDetails } : {}) }),
+    }, LOCAL_ORIGIN);
+  }
+  if (cards) window.addEventListener('resize', syncDisplay, { signal: events.signal });
+  events.signal.addEventListener('abort', onLocaleChange(syncDisplay), { once: true });
+  const themeObserver = new MutationObserver(syncDisplay);
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-color-scheme'] });
+  events.signal.addEventListener('abort', () => themeObserver.disconnect(), { once: true });
+  if (!cards) {
+    window.addEventListener('focus', refresh, { signal: events.signal });
+    document.addEventListener('visibilitychange', refresh, { signal: events.signal });
+  }
+  void check();
+  return {
+    dispose() {
+      events.abort();
+      pending?.abort();
+      updateDialog?.close();
+      update.remove();
+      emptyListeners.clear();
+      for (const socket of activeSessions.values()) socket.close();
+      removeFrame();
+      container.removeAttribute('aria-busy');
+      container.style.removeProperty('min-height');
+      container.replaceChildren();
+    },
+    hasActiveSessions: () => activeSessions.size > 0,
+    isOnline: () => online,
+    syncDetails(name: string, tags: string) {
+      latestDetails = { name, tags };
+      if (!displaySent || !frame || !hideDetails) return;
+      frame.contentWindow?.postMessage({ type: 'cloudssh-local-details', name, tags }, LOCAL_ORIGIN);
+    },
+    resetForm() {
+      latestDetails = { name: '', tags: '' };
+      if (!displaySent || !frame || cards) return;
+      frame.contentWindow?.postMessage({ type: 'cloudssh-local-reset' }, LOCAL_ORIGIN);
+    },
+    onSessionsEmpty(listener: () => void) {
+      emptyListeners.add(listener);
+    },
+  };
+}
+
+export function confirmLocalClose(): Promise<boolean> {
+  return confirmAction({
+    title: t('local.title'), message: t('local.closeSession'),
+    confirmText: t('terminal.disconnect'), variant: 'warning',
+  });
+}
+
+// Anonymous deployments have no server manager; keep their original entry point.
+export function initLocalSetup(): void {
+  if (!supportsLocalDevice()) return;
+  const target = document.getElementById('connection-form-container');
+  if (!target) return;
+  const button = localizedElement('button', 'local.title');
+  button.type = 'button';
+  button.id = 'local-anonymous-btn';
+  button.className = 'cyber-button text-primary py-2 px-3 text-xs font-bold mt-4 w-full';
+  let activeDialog: HTMLDialogElement | null = null;
+  let activeMount: LocalDeviceMount | null = null;
+  const cleanupDialog = () => {
+    if (!activeDialog || activeDialog.open || activeMount?.hasActiveSessions()) return;
+    activeMount?.dispose();
+    activeMount = null;
+    activeDialog.remove();
+    activeDialog = null;
+  };
+  button.addEventListener('click', () => {
+    if (activeDialog && activeMount) {
+      activeMount.resetForm();
+      if (!activeDialog.open) activeDialog.showModal();
+      return;
+    }
+    const dialog = document.createElement('dialog');
+    dialog.className = 'app-modal';
+    dialog.setAttribute('aria-labelledby', 'local-title');
+    dialog.style.setProperty('--app-modal-width', '34rem');
+    const panel = document.createElement('section');
+    panel.className = 'app-modal__panel';
+    const dismiss = async () => {
+      if (!dialog.classList.contains('local-device-session') || await confirmLocalClose()) dialog.close();
+    };
+    dialog.addEventListener('cancel', event => { event.preventDefault(); void dismiss(); });
+    const { header } = createModalHeader('local-title', 'local.title', () => void dismiss());
+    header.classList.add('app-modal__header--bar');
+    const body = document.createElement('div');
+    body.className = 'app-modal__inset';
+    panel.append(header, body);
+    dialog.append(panel);
+    document.body.append(dialog);
+    activeDialog = dialog;
+    dialog.showModal();
+    activeMount = mountLocalDevice(body, dialog, 'dialog', {
+      onSessionStarted: () => { if (dialog.open) dialog.close(); },
+    });
+    activeMount.onSessionsEmpty(cleanupDialog);
+    dialog.addEventListener('close', cleanupDialog);
+  });
+  target.after(button);
+}

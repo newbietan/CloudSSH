@@ -33,6 +33,7 @@ function disclosure(key: TranslationKey): HTMLDetailsElement {
 /** One account configuration. Plaintext is fetched only for an explicit copy. */
 export class McpManager {
   private identity: string | null = null;
+  private terminalAvailable = true;
   private authMode: AppConfig['authMode'];
   private dialog: HTMLDialogElement | null = null;
   private controller: AbortController | null = null;
@@ -44,13 +45,23 @@ export class McpManager {
     if (this.identity !== identity || this.authMode !== authMode) this.close();
     this.identity = identity;
     this.authMode = authMode;
-    document
-      .querySelectorAll<HTMLElement>('[data-mcp-open]')
-      .forEach((node) => node.classList.toggle('hidden', !identity));
+    this.syncOpeners();
+  }
+  setTerminalAvailable(available: boolean): void {
+    this.terminalAvailable = available;
+    this.syncOpeners();
+  }
+  private syncOpeners(): void {
+    // User Space manages the account even while a local terminal is in the background.
+    document.querySelectorAll<HTMLElement>('[data-mcp-open]').forEach((node) => {
+      const unavailable = !this.terminalAvailable && !!node.closest('#terminal-section');
+      node.classList.toggle('hidden', !this.identity || unavailable);
+    });
   }
   init(): void {
     document.querySelectorAll('[data-mcp-open]').forEach((node) =>
       node.addEventListener('click', () => {
+        if (node.classList.contains('hidden')) return;
         document.getElementById('mobile-more-menu')?.classList.add('hidden');
         document.getElementById('mobile-more-btn')?.setAttribute('aria-expanded', 'false');
         void this.open();

@@ -1,48 +1,84 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { SSHAuth } from '../../src/ssh/auth';
-import { concat, encodeString, readUint32 } from '../../src/ssh/utils';
 import {
   extractPrivateKeyAndCertificate,
   parseOpenSshUserCertificate,
   SSH_CERT_TYPE_HOST,
   SSH_CERT_TYPE_USER,
 } from '../../src/ssh/user-cert';
+import { concat, encodeString, readUint32 } from '../../src/ssh/utils';
 import {
   certificateKeys,
   createSigningKey,
   createUserCertificate,
 } from './host-certificate-fixture';
 
-// 真实的 OpenSSH Ed25519 测试密钥对
-const ED25519_PRIVATE_KEY = `-----BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACBP39pG2T2U3Jg+z0/2x2Vj/gE3K4g7u3f9k3Xy2q2fLwAAAJgAAACYA
-AAAC3NzaC1lZDI1NTE5AAAAIE/f2kbZPZTcmD7PT/bHZWfsATcriDu7d/2TdfLarr8vAA
-AAIA8fG04tO3/U5Fw0tY2b9K/p0QG/N9g2E4sK9m/7+j3lAAAAEHRlc3RAZXhhbXBsZS
-5jb20BAg==
------END OPENSSH PRIVATE KEY-----`;
+const ED25519_PRIVATE_KEY = readFileSync(join(__dirname, 'fixtures', 'id_ed25519'), 'utf8').trim();
+
+async function createEd25519PemAndCert(principal: string) {
+  const pair = (await crypto.subtle.generateKey('Ed25519', true, [
+    'sign',
+    'verify',
+  ])) as CryptoKeyPair;
+  const rawPub = new Uint8Array((await crypto.subtle.exportKey('raw', pair.publicKey)) as ArrayBuffer);
+  const pkcs8Der = new Uint8Array(
+    (await crypto.subtle.exportKey('pkcs8', pair.privateKey)) as ArrayBuffer
+  );
+  const privPem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...pkcs8Der))}\n-----END PRIVATE KEY-----`;
+  const ca = await createSigningKey('ssh-ed25519');
+  const hostSigningKey = {
+    algorithm: 'ssh-ed25519',
+    blob: concat(encodeString('ssh-ed25519'), encodeString(rawPub)),
+    sign: async (data: Uint8Array) =>
+      concat(
+        encodeString('ssh-ed25519'),
+        encodeString(new Uint8Array(await crypto.subtle.sign('Ed25519', pair.privateKey, data)))
+      ),
+  };
+  const { blob: certBlob } = await createUserCertificate(
+    { principals: encodeString(principal) },
+    { host: hostSigningKey, ca }
+  );
+  return { privPem, certBlob };
+}
+
+function parseAuthHeader(packet: Uint8Array) {
+  let offset = 1;
+  const readStr = () => {
+    const len = readUint32(packet, offset);
+    offset += 4;
+    const raw = packet.subarray(offset, offset + len);
+    offset += len;
+    return { value: new TextDecoder().decode(raw), raw };
+  };
+  const username = readStr().value;
+  const service = readStr().value;
+  const method = readStr().value;
+  const hasSig = packet[offset++];
+  const algo = readStr().value;
+  const pubKeyBlob = readStr().raw;
+  const sigBlob = readStr().raw;
+  return { type: packet[0], username, service, method, hasSig, algo, pubKeyBlob, sigBlob, end: offset };
+}
 
 describe('user-cert', () => {
-  describe('extractPrivateKeyAndCertificate', () => {
-    it('returns pure private key unchanged when no certificate line is present', () => {
-      const res = extractPrivateKeyAndCertificate(ED25519_PRIVATE_KEY);
-      expect(res.privateKey).toBe(ED25519_PRIVATE_KEY);
-      expect(res.certificate).toBeUndefined();
+  it('extracts optional appended certificate line from private key text', () => {
+    expect(extractPrivateKeyAndCertificate(ED25519_PRIVATE_KEY)).toEqual({
+      privateKey: ED25519_PRIVATE_KEY,
+      certificate: undefined,
     });
-
-    it('extracts certificate line when appended after private key PEM', () => {
-      const certLine = 'ssh-ed25519-cert-v01@openssh.com AAAAHHNzaC1lZDI1NTE5-fake-cert user@example.com';
-      const combined = `${ED25519_PRIVATE_KEY}\n${certLine}`;
-      const res = extractPrivateKeyAndCertificate(combined);
-      expect(res.privateKey).toBe(ED25519_PRIVATE_KEY);
-      expect(res.certificate).toBe(certLine);
+    const certLine = 'ssh-ed25519-cert-v01@openssh.com AAAAHHNzaC1lZDI1NTE5-fake-cert user@example.com';
+    expect(extractPrivateKeyAndCertificate(`${ED25519_PRIVATE_KEY}\n${certLine}`)).toEqual({
+      privateKey: ED25519_PRIVATE_KEY,
+      certificate: certLine,
     });
   });
 
   describe('parseOpenSshUserCertificate', () => {
-    it('parses valid user certificate and validates principals and key blob', async () => {
+    it('parses binary and single-line user certificates and validates principals/keys', async () => {
       const { host, ca } = await certificateKeys();
-      const now = 1700000000000;
       const { blob } = await createUserCertificate(
         {
           keyId: 'alice@company.com',
@@ -53,274 +89,80 @@ describe('user-cert', () => {
         { host, ca }
       );
 
-      const parsed = parseOpenSshUserCertificate(blob, now);
-      expect(parsed.type).toBe(SSH_CERT_TYPE_USER);
-      expect(parsed.keyId).toBe('alice@company.com');
-      expect(parsed.principals).toEqual(['alice', 'root']);
-      expect(parsed.validAfter).toBe(1600000000n);
-      expect(parsed.validBefore).toBe(1800000000n);
-      expect(parsed.underlyingKeyType).toBe('ssh-ed25519');
-      expect(parsed.certType).toBe('ssh-ed25519-cert-v01@openssh.com');
+      const parsed = parseOpenSshUserCertificate(blob, 1700000000000);
+      expect(parsed).toMatchObject({
+        type: SSH_CERT_TYPE_USER,
+        keyId: 'alice@company.com',
+        principals: ['alice', 'root'],
+        validAfter: 1600000000n,
+        validBefore: 1800000000n,
+        underlyingKeyType: 'ssh-ed25519',
+        certType: 'ssh-ed25519-cert-v01@openssh.com',
+      });
       expect(parsed.publicKeyBlob).toEqual(host.blob);
       expect(parsed.caPublicKeyBlob).toEqual(ca.blob);
+
+      const line = `ssh-ed25519-cert-v01@openssh.com ${btoa(String.fromCharCode(...blob))} auto-minted`;
+      const fromLine = parseOpenSshUserCertificate(line, 1700000000000);
+      expect(fromLine.rawBlob).toEqual(blob);
     });
 
-    it('decodes single-line certificate string format', async () => {
+    it('rejects host certs, expired/not-yet-valid certs, and truncated blobs', async () => {
       const { host, ca } = await certificateKeys();
-      const { blob } = await createUserCertificate({}, { host, ca });
-      const b64 = btoa(String.fromCharCode(...blob));
-      const line = `ssh-ed25519-cert-v01@openssh.com ${b64} auto-minted-user-cert`;
+      const hostCert = await createUserCertificate({ type: SSH_CERT_TYPE_HOST }, { host, ca });
+      expect(() => parseOpenSshUserCertificate(hostCert.blob)).toThrow('检测到 SSH 主机证书');
 
-      const parsed = parseOpenSshUserCertificate(line);
-      expect(parsed.type).toBe(SSH_CERT_TYPE_USER);
-      expect(parsed.rawBlob).toEqual(blob);
-    });
+      const expired = await createUserCertificate({ validAfter: 100n, validBefore: 200n }, { host, ca });
+      expect(() => parseOpenSshUserCertificate(expired.blob, 300 * 1000)).toThrow('SSH 证书已过期');
 
-    it('rejects host certificate with clear error message', async () => {
-      const { host, ca } = await certificateKeys();
-      const { blob } = await createUserCertificate({ type: SSH_CERT_TYPE_HOST }, { host, ca });
-      expect(() => parseOpenSshUserCertificate(blob)).toThrow('检测到 SSH 主机证书');
-    });
+      const future = await createUserCertificate({ validAfter: 500n, validBefore: 600n }, { host, ca });
+      expect(() => parseOpenSshUserCertificate(future.blob, 400 * 1000)).toThrow('SSH 证书尚未生效');
 
-    it('rejects expired user certificate', async () => {
-      const { host, ca } = await certificateKeys();
-      const { blob } = await createUserCertificate(
-        {
-          validAfter: 100n,
-          validBefore: 200n,
-        },
-        { host, ca }
-      );
-
-      // now is 300 seconds
-      expect(() => parseOpenSshUserCertificate(blob, 300 * 1000)).toThrow('SSH 证书已过期');
-    });
-
-    it('rejects not-yet-valid user certificate', async () => {
-      const { host, ca } = await certificateKeys();
-      const { blob } = await createUserCertificate(
-        {
-          validAfter: 500n,
-          validBefore: 600n,
-        },
-        { host, ca }
-      );
-
-      // now is 400 seconds
-      expect(() => parseOpenSshUserCertificate(blob, 400 * 1000)).toThrow('SSH 证书尚未生效');
-    });
-
-    it('rejects truncated certificate blob', () => {
       expect(() => parseOpenSshUserCertificate(new Uint8Array([0, 0, 0, 5]))).toThrow();
     });
   });
 
   describe('SSHAuth.buildPublicKeyAuthRequest with certificate', () => {
-    it('builds authenticating request using user certificate and matches matching private key', async () => {
+    it('rejects mismatched private key and certificate', async () => {
       const { host, ca } = await certificateKeys();
       const { blob } = await createUserCertificate({}, { host, ca });
+      const { privPem } = await createEd25519PemAndCert('other');
 
-      // 生成一对合法的另一个 Ed25519 密钥
-      const ed25519Pair = (await crypto.subtle.generateKey('Ed25519', true, [
-        'sign',
-        'verify',
-      ])) as CryptoKeyPair;
-      const pkcs8Der = new Uint8Array(
-        (await crypto.subtle.exportKey('pkcs8', ed25519Pair.privateKey)) as ArrayBuffer
-      );
-      const pkcs8B64 = btoa(String.fromCharCode(...pkcs8Der));
-      const privPem = `-----BEGIN PRIVATE KEY-----\n${pkcs8B64}\n-----END PRIVATE KEY-----`;
-
-      // If we pair host's cert with a different key, it must reject
-      const sessionID = new Uint8Array(32).fill(0xaa);
       await expect(
-        SSHAuth.buildPublicKeyAuthRequest(
-          'testuser',
-          privPem,
-          sessionID,
-          undefined,
-          false,
-          blob
-        )
+        SSHAuth.buildPublicKeyAuthRequest('testuser', privPem, new Uint8Array(32).fill(0xaa), undefined, false, blob)
       ).rejects.toThrow('私钥与证书不匹配');
     });
 
-    it('successfully packs certificate into requestAlgo and public key blob when key matches', async () => {
-      // 1. 生成一对新的 ed25519 密钥
-      const ed25519Pair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair;
-      const rawPub = new Uint8Array((await crypto.subtle.exportKey('raw', ed25519Pair.publicKey)) as ArrayBuffer);
-      const pkcs8Der = new Uint8Array((await crypto.subtle.exportKey('pkcs8', ed25519Pair.privateKey)) as ArrayBuffer);
-      const pkcs8B64 = btoa(String.fromCharCode(...pkcs8Der));
-      const privPem = `-----BEGIN PRIVATE KEY-----\n${pkcs8B64}\n-----END PRIVATE KEY-----`;
-
-      // 2. 构造基于该公钥签发的有效证书
-      const ca = await createSigningKey('ssh-ed25519');
-      const hostSigningKey = {
-        algorithm: 'ssh-ed25519',
-        blob: concat(encodeString('ssh-ed25519'), encodeString(rawPub)),
-        sign: async (data: Uint8Array) => concat(
-          encodeString('ssh-ed25519'),
-          encodeString(new Uint8Array(await crypto.subtle.sign('Ed25519', ed25519Pair.privateKey, data)))
-        ),
-      };
-
-      const { blob: certBlob } = await createUserCertificate(
-        { principals: encodeString('alice') },
-        { host: hostSigningKey, ca }
-      );
-
-      // 3. 构建公钥认证报文
+    it('packs matching certificate, allows username != principal, and supports combined text', async () => {
+      const { privPem, certBlob } = await createEd25519PemAndCert('alice');
       const sessionID = new Uint8Array(32).fill(0x55);
+
       const authPacket = await SSHAuth.buildPublicKeyAuthRequest(
-        'alice',
-        privPem,
-        sessionID,
-        undefined,
-        false,
-        certBlob
+        'alice', privPem, sessionID, undefined, false, certBlob
       );
+      const parsed = parseAuthHeader(authPacket);
+      expect(parsed).toMatchObject({
+        type: 50,
+        username: 'alice',
+        service: 'ssh-connection',
+        method: 'publickey',
+        hasSig: 1,
+        algo: 'ssh-ed25519-cert-v01@openssh.com',
+        end: authPacket.length,
+      });
+      expect(parsed.pubKeyBlob).toEqual(certBlob);
+      expect(parsed.sigBlob.length).toBeGreaterThan(0);
 
-      // 4. 校验报文格式：
-      // [0] = 50 (SSH_MSG_USERAUTH_REQUEST)
-      expect(authPacket[0]).toBe(50);
-      let offset = 1;
-
-      // username: string
-      const userLen = readUint32(authPacket, offset);
-      offset += 4;
-      const user = new TextDecoder().decode(authPacket.subarray(offset, offset + userLen));
-      offset += userLen;
-      expect(user).toBe('alice');
-
-      // service: string ('ssh-connection')
-      const servLen = readUint32(authPacket, offset);
-      offset += 4;
-      const serv = new TextDecoder().decode(authPacket.subarray(offset, offset + servLen));
-      offset += servLen;
-      expect(serv).toBe('ssh-connection');
-
-      // method: string ('publickey')
-      const methLen = readUint32(authPacket, offset);
-      offset += 4;
-      const meth = new TextDecoder().decode(authPacket.subarray(offset, offset + methLen));
-      offset += methLen;
-      expect(meth).toBe('publickey');
-
-      // hasSignature: boolean (1)
-      expect(authPacket[offset++]).toBe(1);
-
-      // requestAlgo: string ('ssh-ed25519-cert-v01@openssh.com')
-      const algoLen = readUint32(authPacket, offset);
-      offset += 4;
-      const algo = new TextDecoder().decode(authPacket.subarray(offset, offset + algoLen));
-      offset += algoLen;
-      expect(algo).toBe('ssh-ed25519-cert-v01@openssh.com');
-
-      // pubKeyBlob: string (必须等于 certBlob)
-      const keyBlobLen = readUint32(authPacket, offset);
-      offset += 4;
-      const extractedCertBlob = authPacket.subarray(offset, offset + keyBlobLen);
-      offset += keyBlobLen;
-      expect(extractedCertBlob).toEqual(certBlob);
-
-      // signature: string (包含算法名 + 签名)
-      const sigBlobLen = readUint32(authPacket, offset);
-      offset += 4;
-      expect(sigBlobLen).toBeGreaterThan(0);
-      expect(offset + sigBlobLen).toBe(authPacket.length);
-    });
-
-    it('still sends a certificate when the username differs from its principals', async () => {
-      const ed25519Pair = (await crypto.subtle.generateKey('Ed25519', true, [
-        'sign',
-        'verify',
-      ])) as CryptoKeyPair;
-      const rawPub = new Uint8Array(
-        (await crypto.subtle.exportKey('raw', ed25519Pair.publicKey)) as ArrayBuffer
+      // sshd AuthorizedPrincipals may accept Unix username != cert principal; client must not pre-reject
+      const otherUserPacket = await SSHAuth.buildPublicKeyAuthRequest(
+        'root', privPem, sessionID, undefined, false, certBlob
       );
-      const pkcs8Der = new Uint8Array(
-        (await crypto.subtle.exportKey('pkcs8', ed25519Pair.privateKey)) as ArrayBuffer
-      );
-      const privPem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...pkcs8Der))}\n-----END PRIVATE KEY-----`;
+      expect(otherUserPacket[0]).toBe(50);
 
-      const ca = await createSigningKey('ssh-ed25519');
-      const hostSigningKey = {
-        algorithm: 'ssh-ed25519',
-        blob: concat(encodeString('ssh-ed25519'), encodeString(rawPub)),
-        sign: async (data: Uint8Array) =>
-          concat(
-            encodeString('ssh-ed25519'),
-            encodeString(
-              new Uint8Array(await crypto.subtle.sign('Ed25519', ed25519Pair.privateKey, data))
-            )
-          ),
-      };
-
-      // principals 只有 alice。sshd 可以用 AuthorizedPrincipals 接受其他 Unix 用户，客户端不得提前拒绝。
-      const { blob: certBlob } = await createUserCertificate(
-        { principals: encodeString('alice') },
-        { host: hostSigningKey, ca }
-      );
-      const sessionID = new Uint8Array(32).fill(0x55);
-
-      const packet = await SSHAuth.buildPublicKeyAuthRequest(
-        'root',
-        privPem,
-        sessionID,
-        undefined,
-        false,
-        certBlob
-      );
-      expect(packet[0]).toBe(50);
-    });
-
-    it('supports combined private key and certificate text input', async () => {
-      const ed25519Pair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair;
-      const rawPub = new Uint8Array((await crypto.subtle.exportKey('raw', ed25519Pair.publicKey)) as ArrayBuffer);
-      const pkcs8Der = new Uint8Array((await crypto.subtle.exportKey('pkcs8', ed25519Pair.privateKey)) as ArrayBuffer);
-      const pkcs8B64 = btoa(String.fromCharCode(...pkcs8Der));
-      const privPem = `-----BEGIN PRIVATE KEY-----\n${pkcs8B64}\n-----END PRIVATE KEY-----`;
-
-      const ca = await createSigningKey('ssh-ed25519');
-      const hostSigningKey = {
-        algorithm: 'ssh-ed25519',
-        blob: concat(encodeString('ssh-ed25519'), encodeString(rawPub)),
-        sign: async (data: Uint8Array) => concat(
-          encodeString('ssh-ed25519'),
-          encodeString(new Uint8Array(await crypto.subtle.sign('Ed25519', ed25519Pair.privateKey, data)))
-        ),
-      };
-
-      const { blob: certBlob } = await createUserCertificate(
-        { principals: encodeString('bob') },
-        { host: hostSigningKey, ca }
-      );
+      // Combined private key + appended certificate line
       const certLine = `ssh-ed25519-cert-v01@openssh.com ${btoa(String.fromCharCode(...certBlob))} auto-cert`;
-
-      // 组合文本
-      const combined = `${privPem}\n${certLine}`;
-      const sessionID = new Uint8Array(32).fill(0x77);
-
-      const authPacket = await SSHAuth.buildPublicKeyAuthRequest(
-        'bob',
-        combined,
-        sessionID
-      );
-
-      expect(authPacket[0]).toBe(50);
-      // 验证报文中算法为证书算法
-      let offset = 1;
-      const userLen = readUint32(authPacket, offset);
-      offset += 4 + userLen;
-      const servLen = readUint32(authPacket, offset);
-      offset += 4 + servLen;
-      const methLen = readUint32(authPacket, offset);
-      offset += 4 + methLen;
-      offset += 1; // hasSig
-      const algoLen = readUint32(authPacket, offset);
-      offset += 4;
-      const algo = new TextDecoder().decode(authPacket.subarray(offset, offset + algoLen));
-      expect(algo).toBe('ssh-ed25519-cert-v01@openssh.com');
+      const combinedPacket = await SSHAuth.buildPublicKeyAuthRequest('alice', `${privPem}\n${certLine}`, sessionID);
+      expect(parseAuthHeader(combinedPacket).algo).toBe('ssh-ed25519-cert-v01@openssh.com');
     });
   });
 });

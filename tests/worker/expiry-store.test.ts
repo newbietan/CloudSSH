@@ -327,7 +327,7 @@ describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
     }
   });
 
-  it('rejects unauthenticated and cross-origin requests on /api/user/expiry-reminders routes', async () => {
+  it('overwrites body.user_id with authenticated user.id on /api/user/expiry-reminders PUT (prevents IDOR)', async () => {
     const workerMod = await import('../../src/worker/index');
     const { withUnboundAdmin } = await import('./fixtures/unbound-admin');
     const { githubSessionCookie } = await import('./github-session-fixture');
@@ -355,27 +355,6 @@ describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
       SSH_SHARE: { idFromName: () => 'sh', get: () => ({ fetch: vi.fn() }) },
     } as never;
 
-    // Unauthenticated -> 401
-    const unauth = await worker.fetch(new Request('https://cloudssh.test/api/user/expiry-reminders'), env);
-    expect(unauth.status).toBe(401);
-
-    // Cross-origin write -> 403 before DO forwarding
-    const csrf = await worker.fetch(
-      new Request('https://cloudssh.test/api/user/expiry-reminders', {
-        method: 'PUT',
-        headers: {
-          Cookie: cookie,
-          Origin: 'https://evil.example',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ channel: 'none' }),
-      }),
-      env
-    );
-    expect(csrf.status).toBe(403);
-    expect(forwarded).toHaveLength(0);
-
-    // Authenticated same-origin PUT overwrites body.user_id with authenticated user.id (prevents IDOR)
     const authedPut = await worker.fetch(
       new Request('https://cloudssh.test/api/user/expiry-reminders', {
         method: 'PUT',

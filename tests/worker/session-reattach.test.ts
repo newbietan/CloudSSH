@@ -1,52 +1,13 @@
 /// <reference lib="es2022" />
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SSHChannel } from '../../src/ssh/channel';
 import { writeUint32 } from '../../src/ssh/utils';
 import { SSH_MSG_CHANNEL_DATA, type SSHPacket } from '../../src/types';
 import { SSHSessionDO } from '../../src/worker/durable-object';
 import { SSHSession } from '../../src/worker/ssh-session';
+import { installWebSocketUpgradeShim } from './fixtures/ws-upgrade-shim';
 
-if (typeof (globalThis as any).WebSocketPair === 'undefined') {
-  (globalThis as any).WebSocketPair = class {
-    0: any;
-    1: any;
-    constructor() {
-      this[0] = { readyState: 1, send: vi.fn(), close: vi.fn() };
-      this[1] = {
-        readyState: 1,
-        send: vi.fn(),
-        close: vi.fn(),
-        serializeAttachment: vi.fn(),
-      };
-    }
-  };
-}
-
-const OriginalResponse = globalThis.Response;
-class MockResponse extends OriginalResponse {
-  private _mockStatus: number;
-  // 基类 Response 要求 webSocket 为必填只读属性；此 Mock 在 101 升级时赋值。
-  public webSocket: any;
-
-  constructor(body?: any, init?: any) {
-    if (init && init.status === 101) {
-      super(null, { status: 200, headers: init.headers });
-      this._mockStatus = 101;
-      this.webSocket = init.webSocket;
-    } else {
-      super(body, init);
-      this._mockStatus = init?.status ?? 200;
-    }
-  }
-
-  get status(): number {
-    return this._mockStatus;
-  }
-}
-globalThis.Response = MockResponse as any;
-afterAll(() => {
-  globalThis.Response = OriginalResponse;
-});
+installWebSocketUpgradeShim();
 
 function buildChannelDataPayload(channelId: number, data: Uint8Array): Uint8Array {
   const payload = new Uint8Array(1 + 4 + 4 + data.length);
@@ -57,7 +18,7 @@ function buildChannelDataPayload(channelId: number, data: Uint8Array): Uint8Arra
   return payload;
 }
 
-function createMockSession() {
+function createMockSession(sftpAttachUrl?: string) {
   const ws = {
     readyState: 1,
     send: vi.fn(),
@@ -75,7 +36,7 @@ function createMockSession() {
       authMethod: 'password',
     },
     false,
-    undefined,
+    sftpAttachUrl,
     undefined,
     'user-1',
     'gh-alice'
@@ -232,7 +193,7 @@ describe('SSHSessionDO Re-attach Lifecycle & Security Authentication', () => {
     const doInstance = new SSHSessionDO(mockState as any, mockEnv as any);
     const internal = doInstance as any;
 
-    const { session, ws, socket } = createMockSession();
+    const { session, ws, socket } = createMockSession('wss://cloudssh.dev/api/ssh/sftp?session=s1&token=tok123');
     internal.sessions.set(ws, session);
     internal.sessionChains.set(ws, [session]);
 
@@ -260,7 +221,7 @@ describe('SSHSessionDO Re-attach Lifecycle & Security Authentication', () => {
     const res403 = await doInstance.fetch(invalidResumeReq);
     expect(res403.status).toBe(403);
 
-    // 2. 使用正确的 resumeToken 恢复 -> 101 Switching Protocols
+    // 2. 使用正确的 resumeToken 恢复（普通会话无需设备签名）-> 101 并轮换令牌、回传 SFTP URL
     const validResumeReq = new Request(
       `https://cloudssh.dev/api/ssh?session=${sessionId}&resume_token=${resumeToken}&cols=100&rows=30`,
       { headers: { Upgrade: 'websocket' } }
@@ -268,6 +229,14 @@ describe('SSHSessionDO Re-attach Lifecycle & Security Authentication', () => {
     const res101 = await doInstance.fetch(validResumeReq);
     expect(res101.status).toBe(101);
     expect(internal.detachedSessions.has(sessionId)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const accepted = mockState.acceptWebSocket.mock.calls.at(-1)?.[0];
+    const resumedFrame = accepted.sent
+      .map((item: unknown) => String(item))
+      .find((text: string) => text.includes('"session_resumed"'));
+    const parsed = JSON.parse(resumedFrame);
+    expect(parsed.resumeToken).not.toBe(resumeToken);
+    expect(parsed.sftpAttachUrl).toBe('wss://cloudssh.dev/api/ssh/sftp?session=s1&token=tok123');
   });
 
   it('immediately destroys session on normal close (code 1000)', async () => {
@@ -280,7 +249,7 @@ describe('SSHSessionDO Re-attach Lifecycle & Security Authentication', () => {
     const doInstance = new SSHSessionDO(mockState as any, mockEnv as any);
     const internal = doInstance as any;
 
-    const { session, ws, socket } = createMockSession();
+    const { session, ws, socket } = createMockSession('wss://cloudssh.dev/api/ssh/sftp?session=s1&token=tok123');
     internal.sessions.set(ws, session);
     internal.sessionChains.set(ws, [session]);
 

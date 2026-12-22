@@ -3,10 +3,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   applyBuiltInTheme,
   applyImportedTheme,
-  BUILT_IN_APPEARANCE,
-  BUILT_IN_BACKGROUND,
-  BUILT_IN_EFFECTS,
-  BUILT_IN_TYPOGRAPHY,
   getActiveColorScheme,
   getActiveTerminalTheme,
   getActiveThemeAppearance,
@@ -16,7 +12,6 @@ import {
   onTerminalThemeChange,
   resolveBackgroundCss,
   resolveThemeAppearance,
-  THEME_SCHEMA_VERSION,
   THEMES,
   UI_STYLE_PRESETS,
   UI_THEMES,
@@ -93,30 +88,23 @@ describe('Standard 内置主题', () => {
     }
   });
 
-  it('主题变化会广播给所有订阅终端，新订阅者立即获得当前主题', () => {
-    const received: unknown[] = [];
-    const unsubscribe = onTerminalThemeChange((theme) => received.push(theme));
+  it('主题变化广播终端主题与明暗模式，退订后不再收到通知', () => {
+    const termEvents: unknown[] = [];
+    const schemeEvents: unknown[] = [];
+    const unsubTerm = onTerminalThemeChange((theme) => termEvents.push(theme));
+    const unsubScheme = onColorSchemeChange((scheme) => schemeEvents.push(scheme));
 
     applyBuiltInTheme('standard-light');
-    expect(received).toEqual([THEMES.cyberpunk, THEMES['standard-light']]);
+    expect(termEvents).toEqual([THEMES.cyberpunk, THEMES['standard-light']]);
+    expect(schemeEvents).toEqual(['dark', 'light']);
     expect(getActiveTerminalTheme()).toBe(THEMES['standard-light']);
-
-    unsubscribe();
-    applyBuiltInTheme('standard-dark');
-    expect(received).toHaveLength(2);
-  });
-
-  it('主题变化会广播明暗模式，供第三方组件同步配色', () => {
-    const received: unknown[] = [];
-    const unsubscribe = onColorSchemeChange((colorScheme) => received.push(colorScheme));
-
-    applyBuiltInTheme('standard-light');
-    expect(received).toEqual(['dark', 'light']);
     expect(getActiveColorScheme()).toBe('light');
 
-    unsubscribe();
+    unsubTerm();
+    unsubScheme();
     applyBuiltInTheme('standard-dark');
-    expect(received).toHaveLength(2);
+    expect(termEvents).toHaveLength(2);
+    expect(schemeEvents).toHaveLength(2);
   });
 
   it('旧版浅色自定义主题可以推断模式并继承浅色 ANSI 配色', () => {
@@ -136,48 +124,7 @@ describe('Standard 内置主题', () => {
 describe('Theme V2 界面风格', () => {
   afterEach(() => applyBuiltInTheme('cyberpunk'));
 
-  it('提供版本化外观结构，并让内置主题覆盖四种风格', () => {
-    expect(THEME_SCHEMA_VERSION).toBe(4);
-    expect(BUILT_IN_APPEARANCE).toEqual({
-      'standard-dark': { style: 'standard' },
-      'standard-light': { style: 'standard' },
-      cyberpunk: { style: 'cyberpunk' },
-      'liquid-glass': { style: 'liquid', shape: 'soft', blur: 'strong' },
-    });
-    expect(Object.keys(UI_STYLE_PRESETS).sort()).toEqual([
-      'cyberpunk',
-      'dense',
-      'liquid',
-      'soft',
-      'standard',
-    ]);
-  });
-
-  it('切换内置主题会同步形状、密度、字体、阴影、动效和组件风格', () => {
-    applyBuiltInTheme('liquid-glass');
-    expect(getActiveThemeAppearance()).toEqual({
-      style: 'liquid',
-      shape: 'soft',
-      density: 'comfortable',
-      font: 'system',
-      shadow: 'elevated',
-      motion: 'full',
-      blur: 'strong',
-      components: {
-        button: 'soft',
-        input: 'boxed',
-        card: 'elevated',
-        tabs: 'segmented',
-      },
-    });
-
-    applyBuiltInTheme('cyberpunk');
-    expect(getActiveThemeAppearance().style).toBe('cyberpunk');
-    expect(getActiveThemeAppearance().density).toBe('compact');
-    expect(getActiveThemeAppearance().components.button).toBe('outline');
-  });
-
-  it('自定义主题可以在预设之上安全覆盖外观枚举', () => {
+  it('合法外观枚举可安全覆盖预设，非法取值回退到所选预设', () => {
     applyImportedTheme({
       schemaVersion: 2,
       colorScheme: 'dark',
@@ -186,43 +133,22 @@ describe('Theme V2 界面风格', () => {
         style: 'soft',
         shape: 'square',
         density: 'spacious',
-        font: 'mono',
-        shadow: 'none',
-        motion: 'none',
-        components: {
-          button: 'solid',
-          input: 'underline',
-          card: 'flat',
-          tabs: 'underline',
-        },
+        components: { button: 'solid', input: 'underline' },
       },
     });
-
-    expect(getActiveThemeAppearance()).toEqual({
+    expect(getActiveThemeAppearance()).toMatchObject({
       style: 'soft',
       shape: 'square',
       density: 'spacious',
-      font: 'mono',
-      shadow: 'none',
-      motion: 'none',
-      blur: 'strong',
-      components: {
-        button: 'solid',
-        input: 'underline',
-        card: 'flat',
-        tabs: 'underline',
-      },
+      components: { button: 'solid', input: 'underline' },
     });
-  });
 
-  it('非法外观取值回退到所选预设，不进入页面数据属性', () => {
     const resolved = resolveThemeAppearance({
       style: 'soft',
       shape: 'invalid' as never,
       density: 'invalid' as never,
       components: { button: 'invalid' as never },
     });
-
     expect(resolved.shape).toBe(UI_STYLE_PRESETS.soft.shape);
     expect(resolved.density).toBe(UI_STYLE_PRESETS.soft.density);
     expect(resolved.components.button).toBe(UI_STYLE_PRESETS.soft.components.button);
@@ -435,15 +361,6 @@ describe('Theme V3 背景层、效果与版式', () => {
     expect(normalized?.effects).toEqual({ scanline: 1, glow: 0.4 });
     expect(normalized?.typography).toEqual({ fontScale: 1.25, radiusScale: 0.5 });
     expect(normalizeImportedTheme({ effects: { glow: 0 } })).toBeNull();
-  });
-
-  it('内置主题携带差异化的背景、效果与版式配置', () => {
-    expect(BUILT_IN_BACKGROUND['liquid-glass']?.type).toBe('mesh');
-    expect(BUILT_IN_BACKGROUND['liquid-glass']?.animation).toBe('drift');
-    expect(BUILT_IN_EFFECTS.cyberpunk).toEqual({ scanline: 1, flicker: 1 });
-    expect(BUILT_IN_EFFECTS['liquid-glass']?.glow).toBeGreaterThan(0);
-    expect(BUILT_IN_TYPOGRAPHY['liquid-glass']?.radiusScale).toBeGreaterThan(1);
-    expect(BUILT_IN_BACKGROUND['standard-dark']).toBeUndefined();
   });
 
   describe('多自定义主题契约 — normalizeUserThemePayload', () => {

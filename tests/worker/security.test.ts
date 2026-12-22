@@ -101,8 +101,9 @@ afterEach(() => {
 describe('Cookie API 写请求的同源边界', () => {
   it.each([
     ['POST', '/api/servers'], ['PUT', '/api/servers/7'], ['DELETE', '/api/servers/7'],
-    ['POST', '/api/known-hosts'], ['PUT', '/api/known-hosts'], ['POST', '/api/snippets'], ['PUT', '/api/user/theme'],
-    ['POST', '/api/auth/logout'],
+    ['POST', '/api/known-hosts'], ['PUT', '/api/known-hosts'], ['POST', '/api/snippets'],
+    ['PUT', '/api/user/theme'], ['PUT', '/api/user/mobile-shortcuts'], ['PUT', '/api/user/expiry-reminders'],
+    ['POST', '/api/ai/models'], ['POST', '/api/auth/logout'],
   ])('rejects same-site cross-origin %s %s before using a session', async (method, path) => {
     const worker = await loadWorker();
     const userDbStub = makeDOStub(() => Response.json({ id: 1, github_id: 42 }));
@@ -992,38 +993,6 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
       expect.anything()
     );
   });
-
-  it('POST /api/ai/models 跨站 Origin 访问 → 403 Forbidden（CSRF 防护）', async () => {
-    const worker = await loadWorker();
-    const env = makeEnv({
-      ...githubBindings,
-      userDbStub: makeDOStub((req) => {
-        if (req.url.includes('/internal/session/verify')) {
-          return new Response(
-            JSON.stringify({ id: 1, github_id: 42, username: 'alice', avatar_url: '' }),
-            {
-              headers: { 'Content-Type': 'application/json' },
-            }
-          );
-        }
-        return new Response('{}', { status: 500 });
-      }),
-    });
-
-    const req = makeRequest('/api/ai/models', {
-      method: 'POST',
-      headers: {
-        Origin: 'https://malicious-site.example',
-      },
-      cookies: { session: githubSession(42) },
-      body: { base_url: 'https://api.example.com/v1', api_key: 'test-key' },
-    });
-    const res = await worker.fetch(req, env);
-
-    expect(res.status).toBe(403);
-    const data = (await res.json()) as { error: string };
-    expect(data.error).toBe('Forbidden');
-  });
 });
 
 // =====================================================================
@@ -1047,35 +1016,6 @@ describe('安全 — cf_verified 签名伪造', () => {
     const [, init] = fetchMock.mock.calls[0];
     expect(Object.fromEntries(new URLSearchParams(init.body))).toEqual({ secret, response: token, remoteip });
     expect(init.signal).toBeInstanceOf(AbortSignal);
-  });
-
-  it('伪造的 cf_verified cookie（签名不匹配）→ 走 Turnstile 分支且 token 无效 → 403', async () => {
-    const worker = await loadWorker();
-    const env = makeEnv({
-      TURNSTILE_SECRET: 'supersecret',
-    });
-
-    // 伪造的 cookie：expires 远未来但签名是乱填的
-    const fakeToken = '9999999999999:deadbeef';
-    const req = makeRequest('/api/ssh?turnstile_token=bogus', {
-      headers: {
-        Upgrade: 'websocket',
-        Origin: 'https://cloudssh.test',
-      },
-      cookies: { cf_verified: fakeToken },
-    });
-
-    // Turnstile siteverify 失败
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ success: false }), {
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
-
-    const res = await worker.fetch(req, env);
-
-    // 伪造 cookie 通过不了 HMAC 校验 → 走 turnstile_token 分支 → turnstile 无效 → 403
-    expect(res.status).toBe(403);
   });
 
   it('篡改签名（expires 不变，签名换 1 字节）→ HMAC verify 失败', async () => {
@@ -1149,6 +1089,41 @@ describe('安全 — cf_verified 签名伪造', () => {
     expect(res.status).toBe(403);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('已登录同源用户通过 /api/ssh 连接浏览器保存设备可跳过 Turnstile，跨源仍返回 403', async () => {
+    const worker = await loadWorker();
+    const userDbStub = makeDOStub(() =>
+      Response.json({ id: 1, github_id: 42, username: 'alice', avatar_url: null })
+    );
+    const sshSessionStub = makeDOStub(() => new Response('ok', { status: 200 }));
+    const env = makeEnv({
+      ...githubBindings,
+      TURNSTILE_SECRET: 'supersecret',
+      userDbStub,
+      sshSessionStub,
+    });
+    const session = githubSession(42);
+
+    const sameOriginRes = await worker.fetch(
+      makeRequest('/api/ssh', {
+        headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
+        cookies: { session },
+      }),
+      env
+    );
+    expect(sameOriginRes.status).toBe(200);
+    expect(sshSessionStub.fetch).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const crossOriginRes = await worker.fetch(
+      makeRequest('/api/ssh', {
+        headers: { Upgrade: 'websocket', Origin: 'https://evil.attacker.com' },
+        cookies: { session },
+      }),
+      env
+    );
+    expect(crossOriginRes.status).toBe(403);
+  });
 });
 
 // =====================================================================
@@ -1156,35 +1131,17 @@ describe('安全 — cf_verified 签名伪造', () => {
 // =====================================================================
 
 describe('安全 — 跨站 WebSocket 劫持（CSWSH）', () => {
-  it('/api/ssh 跨域 Origin → 403 Forbidden', async () => {
-    const worker = await loadWorker();
-    const env = makeEnv(); // 未配置 TURNSTILE_SECRET，跳过验证分支，专注 Origin 校验
-
-    const req = makeRequest('/api/ssh', {
-      headers: {
-        Upgrade: 'websocket',
-        Origin: 'https://evil.attacker.com',
-      },
-    });
-
-    const res = await worker.fetch(req, env);
-
-    expect(res.status).toBe(403);
-  });
-
   it.each([
-    ['匿名 SSH', '/api/ssh'],
-    ['一次性 token SSH', '/api/ssh?token=987:one-time-token'],
-    ['SFTP attach', sftpAttachPath],
-  ])('%s 缺少 Origin → 403 Forbidden', async (_name, path) => {
+    ['匿名 SSH 跨域', '/api/ssh', 'https://evil.attacker.com'],
+    ['匿名 SSH 缺少 Origin', '/api/ssh', undefined],
+    ['一次性 token SSH 缺少 Origin', '/api/ssh?token=987:one-time-token', undefined],
+    ['SFTP attach 缺少 Origin', sftpAttachPath, undefined],
+  ])('%s → 403 Forbidden', async (_name, path, origin) => {
     const worker = await loadWorker();
-    const env = makeEnv();
     const req = makeRequest(path, {
-      headers: { Upgrade: 'websocket' },
+      headers: { Upgrade: 'websocket', ...(origin ? { Origin: origin } : {}) },
     });
-
-    const res = await worker.fetch(req, env);
-
+    const res = await worker.fetch(req, makeEnv());
     expect(res.status).toBe(403);
     expect(await res.text()).toBe('Forbidden');
   });

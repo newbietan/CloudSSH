@@ -1,4 +1,5 @@
 import { FitAddon } from '@xterm/addon-fit';
+import { type FirstShellReady, LOCAL_APP, localSocket, type SessionSocket } from './local-session';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
@@ -67,6 +68,8 @@ export interface SSHHostInfo {
   serverId?: number;
   /** Cloudflare Zero Trust SSH CA 团队标识（用于断线重连或克隆时重新签发短期证书） */
   cfSshCaTeam?: string | null;
+  /** 是否为通过本地组件桥接的局域网 SSH 会话 */
+  isLocal?: boolean;
 }
 
 export type ReconnectWebSocketFactory = (legacyRsaRetry?: LegacyRsaRetry) => Promise<WebSocket>;
@@ -118,6 +121,8 @@ export function matchTerminalShortcut(
 const RESUME_FINAL_ATTEMPT_MARGIN_MS = 3000;
 
 interface ConnectOptions {
+  /** Commit a prepared browser-only record once, after a real SSH shell opens. */
+  onFirstShellReady?: FirstShellReady;
   resetDisplay?: boolean;
   verifyLegacyRsa?: boolean;
 }
@@ -157,7 +162,7 @@ export class SSHTerminal {
   private webglAddon: WebglAddon | null = null;
   private webglUnavailable = false;
   private searchAddon: SearchAddon;
-  private ws: WebSocket | null = null;
+  private ws: SessionSocket | null = null;
   private authChallengeDialog: AuthChallengeDialog | null = null;
   private container: HTMLElement;
   private disposables: { dispose(): void }[] = [];
@@ -217,7 +222,7 @@ export class SSHTerminal {
   private imeConfirmEnter = false;
   private viewportRestoreFrame: number | null = null;
   private readonly mobileConnectionRecoveryEnabled: boolean;
-  private pendingHostKeyChangeSocket: WebSocket | null = null;
+  private pendingHostKeyChangeSocket: SessionSocket | null = null;
   private activeSessionId: string | null = null;
   private activeResumeToken: string | null = null;
   /** 分享会话专用：断线后只走秒级恢复路径，失败则宣告分享结束。 */
@@ -588,13 +593,34 @@ export class SSHTerminal {
   }
 
   getMcpSession(): { session: string; serverId: number } | null {
+    if (this.ws?.isLocal || this.lastHostInfo?.isLocal) return null;
     if (this.resumeOnlyMode || !this.sessionReady || !this.activeSessionId || !this.lastHostInfo?.serverId ||
       this.ws?.readyState !== WebSocket.OPEN) return null;
     return { session: this.activeSessionId, serverId: this.lastHostInfo.serverId };
   }
 
-  getSFTPWebSocketUrl(): string | null {
+  getSFTPWebSocketUrl(): string | (() => SessionSocket) | null {
+    if (LOCAL_APP || this.ws?.openSftp) return this.sessionReady ? this.ws?.openSftp ?? null : null;
     return this.sftpAttachUrl;
+  }
+
+  getLocalSocket(): SessionSocket | null {
+    return this.ws?.isLocal ? this.ws : null;
+  }
+
+  /** 读取终端缓冲区的最近若干行纯文本（用于本地设备按需向云端 Agent 提供终端上下文）。 */
+  getRecentOutput(maxLines = 200, maxChars = 4000): string {
+    const buffer = this.terminal.buffer.active;
+    const clampedLines = Math.max(1, Math.min(maxLines, 500));
+    const clampedChars = Math.max(256, Math.min(maxChars, 16000));
+    const lines: string[] = [];
+    for (let i = Math.max(0, buffer.length - clampedLines); i < buffer.length; i++) {
+      const line = buffer.getLine(i);
+      if (line) lines.push(line.translateToString(true));
+    }
+    while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    const joined = lines.join('\n');
+    return joined.length <= clampedChars ? joined : joined.slice(-clampedChars);
   }
 
   private notifySelectionChanged(): void {
@@ -729,7 +755,7 @@ export class SSHTerminal {
     else this.remoteCopy?.suspend();
   }
 
-  private enableRemoteCopy(socket: WebSocket): void {
+  private enableRemoteCopy(socket: SessionSocket): void {
     if (!this.allowRemoteCopy || this.resumeOnlyMode || this.remoteCopy) return;
     // Sibling of xterm: clicking the action doesn't trigger terminal selection/input.
     this.remoteCopy = new TerminalRemoteCopy(
@@ -902,6 +928,7 @@ export class SSHTerminal {
       // Reconnecting this tab must keep the verified fingerprint even if storage is unavailable.
       this.lastConfig = { ...config, expectedFingerprint: hostKey.fingerprint, expectedHostKeyType: hostKey.keyType };
     }
+    if (LOCAL_APP && hostKey.firstSeen) return; // Already pinned by the local pre-auth check.
     try {
       await saveKnownHost(hostKey, previous, Boolean(this.lastHostInfo?.serverId));
     } catch {
@@ -912,7 +939,7 @@ export class SSHTerminal {
     }
   }
 
-  private async handleChangedHostKey(socket: WebSocket, message: unknown): Promise<void> {
+  private async handleChangedHostKey(socket: SessionSocket, message: unknown): Promise<void> {
     const hostKey = normalizeChangedHostKeyMessage(message);
     if (!hostKey || this.resumeOnlyMode || socket !== this.ws || this.pendingHostKeyChangeSocket === socket) return;
 
@@ -982,7 +1009,7 @@ export class SSHTerminal {
   }
 
   private async reconnectAfterHostKeyDecision(
-    previousSocket: WebSocket, hostKey: ChangedHostKeyMessage, verifyLegacyRsa = false
+    previousSocket: SessionSocket, hostKey: ChangedHostKeyMessage, verifyLegacyRsa = false
   ): Promise<void> {
     if (this.ws !== previousSocket) return;
     this.reconnectAttempts = 0;
@@ -1045,14 +1072,16 @@ export class SSHTerminal {
     }
 
     return new Promise((resolve, reject) => {
-      const socket = new WebSocket(wsUrl.toString());
+      const socket: SessionSocket = LOCAL_APP
+        ? localSocket(config.host, config.port)
+        : new WebSocket(wsUrl.toString());
       this.ws = socket;
       socket.binaryType = 'arraybuffer';
 
       socket.onopen = () => {
         socket.onopen = null;
         if (socket !== this.ws) return;
-        this.terminal.writeln(`\x1b[32m[+] ${t('terminal.wsSendingCredentials')}\x1b[0m`);
+        this.terminal.writeln(`\x1b[32m[+] ${t(LOCAL_APP ? 'local.title' : 'terminal.wsSendingCredentials')}\x1b[0m`);
         socket.send(
           JSON.stringify({
             host: config.host,
@@ -1077,12 +1106,12 @@ export class SSHTerminal {
         reject(new Error(t('terminal.wsFailed')));
       };
 
-      this.setupWebSocketHandlers(reject, options.verifyLegacyRsa);
+      this.setupWebSocketHandlers(reject, options.verifyLegacyRsa, options.onFirstShellReady);
     });
   }
 
   connectWithWebSocket(
-    ws: WebSocket,
+    ws: SessionSocket,
     hostInfo?: SSHHostInfo,
     options: WebSocketConnectOptions = {}
   ): void {
@@ -1107,7 +1136,7 @@ export class SSHTerminal {
 
     const handleOpen = () => {
       if (ws !== this.ws) return;
-      this.terminal.writeln(`\x1b[32m[+] ${t('terminal.wsAuthenticating')}\x1b[0m`);
+      this.terminal.writeln(`\x1b[32m[+] ${t(ws.isLocal ? 'local.title' : 'terminal.wsAuthenticating')}\x1b[0m`);
       this.sendResize();
       this.startHeartbeat();
     };
@@ -1119,7 +1148,8 @@ export class SSHTerminal {
     }
   }
 
-  private setupWebSocketHandlers(rejectFn?: (reason?: any) => void, verifyLegacyRsa = false): void {
+  private setupWebSocketHandlers(rejectFn?: (reason?: any) => void, verifyLegacyRsa = false,
+    onFirstShellReady?: FirstShellReady): void {
     if (!this.ws) return;
     const socket = this.ws;
     this.terminalOutputAck?.dispose();
@@ -1234,6 +1264,10 @@ export class SSHTerminal {
                   if (verifyLegacyRsa) this.canReconnect = Boolean(this.lastConfig || this.reconnectWebSocketFactory);
                   this.enableRemoteCopy(socket);
                   this.onSessionReady?.(false);
+                  if (msg.event === 'shell_ready' && onFirstShellReady) {
+                    onFirstShellReady(socket.detectOS);
+                    onFirstShellReady = undefined;
+                  }
                 }
               }
               break;
@@ -1242,6 +1276,9 @@ export class SSHTerminal {
                 this.canReconnect = false;
                 this.clearReconnectTimeout();
                 this.authChallengeDialog?.dismiss();
+              }
+              if (socket.isLocal && ['auth_failed', 'auth_interactive_failed', 'auth_none_rejected'].includes(msg.event)) {
+                notify(localizedSSHMessage('', msg.event), { variant: 'danger' });
               }
               if (msg.event === 'share_session_expired') {
                 // 服务端已按最长会话时长终结：后续恢复请求必然失败，直接进入终态
@@ -1356,7 +1393,7 @@ export class SSHTerminal {
     );
   }
 
-  private handleAuthChallenge(socket: WebSocket, payload: unknown): void {
+  private handleAuthChallenge(socket: SessionSocket, payload: unknown): void {
     if (socket !== this.ws) return;
 
     const challengeTarget =
@@ -1401,7 +1438,7 @@ export class SSHTerminal {
     }
   }
 
-  private rejectAuthChallenge(socket: WebSocket, payload: unknown): void {
+  private rejectAuthChallenge(socket: SessionSocket, payload: unknown): void {
     if (socket !== this.ws) return;
     this.canReconnect = false;
     this.clearReconnectTimeout();
@@ -1655,7 +1692,7 @@ export class SSHTerminal {
     }
   }
 
-  private recoverUnresponsiveConnection(socket: WebSocket): void {
+  private recoverUnresponsiveConnection(socket: SessionSocket): void {
     if (socket !== this.ws) return;
     this.terminal.writeln(`\x1b[31m[!] ${t('terminal.resumeStale')}\x1b[0m`);
     const event = new CloseEvent('close', {
@@ -1803,7 +1840,7 @@ export class SSHTerminal {
   }
 
   private async tryResumeSession(): Promise<boolean> {
-    if (!this.activeSessionId || !this.activeResumeToken) return false;
+    if (LOCAL_APP || !this.activeSessionId || !this.activeResumeToken) return false;
     try {
       const params = new URLSearchParams({
         session: this.activeSessionId,

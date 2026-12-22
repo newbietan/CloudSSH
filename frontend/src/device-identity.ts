@@ -90,6 +90,28 @@ function bufferToBase64Url(buffer: ArrayBuffer): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
+/** Each local connection has its own non-exportable signing key. The one-use
+ * challenge is registered on the loopback origin, never through the cloud site. */
+export async function signLocalDestination(nonce: string, host: string, port: number): Promise<string> {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(nonce) || !/^[0-9a-fA-F:.]+$/.test(host)) {
+    throw new Error('Invalid local connection challenge');
+  }
+  const { privateKey, publicKey } = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']
+  );
+  const spki = bufferToBase64Url(await crypto.subtle.exportKey('spki', publicKey));
+  const response = await fetch('/authorize', {
+    method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+    headers: { 'Content-Type': 'application/octet-stream' }, body: `${nonce}\n${spki}`,
+    signal: AbortSignal.timeout(4000),
+  });
+  if (response.status !== 204) throw new Error('Local authorization unavailable');
+  const message = `cloudssh-local-v1\n${nonce}\n${host}\n${port}`;
+  return bufferToBase64Url(await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, privateKey, new TextEncoder().encode(message)
+  ));
+}
+
 function randomNonce(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   let hex = '';

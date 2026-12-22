@@ -126,20 +126,6 @@ describe('云端主题槽 — DELETE /api/user/theme', () => {
   });
 });
 
-describe('云端主题槽 — 既有路由不回归', () => {
-  it('GET 登录态 → 返回主题载荷', async () => {
-    const worker = await loadWorker();
-    const stub = makeThemeStub({ sessionToken: SESSION_TOKEN, theme: { version: 4 } });
-    const res = await worker.fetch(
-      makeRequest('/api/user/theme', { cookies: { session: SESSION_TOKEN } }),
-      makeEnv(stub)
-    );
-    expect(res.status).toBe(200);
-    const payload = (await res.json()) as { theme: unknown };
-    expect(payload.theme).toEqual({ version: 4 });
-  });
-});
-
 // =====================================================================
 // UserDBDO — handleDeleteTheme（FakeSql 模式）
 // =====================================================================

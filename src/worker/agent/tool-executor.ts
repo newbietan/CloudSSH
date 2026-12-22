@@ -31,12 +31,15 @@ export type ExecCommandFn = (
   signal?: AbortSignal
 ) => Promise<ExecResult>;
 
+export type ReadTerminalFn = (lastLines: number, signal?: AbortSignal) => Promise<string>;
+
 export class ToolExecutor {
   constructor(
     private terminalContext: TerminalContext,
     private execCommand: ExecCommandFn,
     private askConfirmation: (command: string, reason: string, signal?: AbortSignal) => Promise<boolean>,
-    private resetTimeout?: () => void
+    private resetTimeout?: () => void,
+    private readTerminal?: ReadTerminalFn
   ) {}
 
   async execute(toolName: string, args: any, signal?: AbortSignal): Promise<string> {
@@ -44,7 +47,9 @@ export class ToolExecutor {
       case 'execute_command':
         return this.handleExec(args.command, args.timeout_ms ?? 10000, signal);
       case 'read_terminal_context':
-        return this.terminalContext.snapshot(args.last_lines ?? 200);
+        return this.readTerminal
+          ? await this.readTerminal(args.last_lines ?? 200, signal)
+          : this.terminalContext.snapshot(args.last_lines ?? 200);
       case 'list_processes':
         return this.handleListProcesses(signal);
       case 'service_manage':

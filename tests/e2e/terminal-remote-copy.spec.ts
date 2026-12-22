@@ -1,6 +1,5 @@
 import type { WebSocketRoute } from '@playwright/test';
 import { expect, type Page, test } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 const copy = (page: Page) => page.getByRole('button', { name: 'Copy to clipboard', exact: true });
 const action = (page: Page) => page.locator('.terminal-remote-copy');
@@ -22,7 +21,6 @@ const probe = (page: Page) => page.evaluate(() => {
 });
 
 async function setup(page: Page) {
-  await mockAnonymousSession(page);
   await page.route('**/api/known-hosts?**', route => route.request().method() === 'GET'
     ? route.fulfill({ status: 401, json: { error: 'unauthorized' } }) : route.fallback());
   await page.addInitScript(() => {
@@ -69,7 +67,7 @@ async function connect(page: Page, sessions: WebSocketRoute[], host: string) {
   return sessions[count];
 }
 
-test('Herdr: first copy writes directly; only one valid write per trusted terminal operation', async ({ page }) => {
+test('Herdr: trusted keyboard/pointer operations write once; unsolicited and background OSC 52 are ignored', async ({ page }) => {
   const { sessions, inputs, yank } = await setup(page);
   const socket = await connect(page, sessions, 'copy.example.com');
   socket.send(Buffer.from(osc('pre-shell')));
@@ -87,104 +85,21 @@ test('Herdr: first copy writes directly; only one valid write per trusted termin
   await yank();
   socket.send(Buffer.from(osc('next copy', '\x1b\\')));
   await expect.poll(() => probe(page)).toEqual({ writes: [text, 'next copy'], reads: 0, attempts: 2 });
-  expect(inputs).toEqual(['y', 'y']);
-});
 
-test('a denied native write shows only a one-time retry and restores terminal focus', async ({ page }) => {
-  const { sessions, inputs, yank } = await setup(page);
-  const socket = await connect(page, sessions, 'gesture.example.com');
-  ready(socket);
-  await page.evaluate(() => { (window as any).clipboardTest.reject = true; });
-  await yank();
-  socket.send(Buffer.from(osc('retry this')));
-  await expect(copy(page)).toBeVisible();
-  await copy(page).evaluate(button => (button as HTMLButtonElement).click());
-  expect(await probe(page)).toEqual({ writes: [], reads: 0, attempts: 1 });
-  await page.evaluate(() => { (window as any).clipboardTest.reject = false; });
-  await page.keyboard.press('Alt+Shift+KeyC');
-  await expect(copy(page)).toBeFocused();
-  await expect(copy(page)).toHaveCSS('outline-style', 'solid');
-  await page.keyboard.press('Enter');
-  await expect(terminal(page)).toBeFocused();
-  await expect(action(page)).toHaveCount(0);
-  await expect.poll(() => probe(page)).toEqual({ writes: ['retry this'], reads: 0, attempts: 2 });
-  await yank();
-  socket.send(Buffer.from(osc('then straight through')));
-  await expect.poll(() => probe(page)).toEqual({ writes: ['retry this', 'then straight through'], reads: 0, attempts: 3 });
-  expect(inputs).toEqual(['y', 'y']);
-});
-
-test('a second denial gives feedback without another prompt or a clipboard read', async ({ page }) => {
-  const { sessions, yank } = await setup(page);
-  const socket = await connect(page, sessions, 'hard-denial.example.com');
-  ready(socket);
-  await page.evaluate(() => {
-    (window as any).clipboardTest.reject = true;
-    document.execCommand = () => false;
-  });
-  await yank();
-  socket.send(Buffer.from(osc('still denied')));
-  await copy(page).click();
-  await expect(page.getByRole('alert')).toContainText(/browser permissions/i);
-  await expect(action(page)).toHaveCount(0);
-  expect(await probe(page)).toEqual({ writes: [], reads: 0, attempts: 2 });
-});
-
-test('clipboard retry text has sufficient contrast in all built-in themes', async ({ page }) => {
-  const { sessions, yank } = await setup(page);
-  const socket = await connect(page, sessions, 'themes.example.com');
-  ready(socket);
-  await page.evaluate(() => {
-    document.documentElement.style.setProperty('--motion-fast', '0ms');
-    (window as any).clipboardTest.reject = true;
-  });
-  await yank();
-  socket.send(Buffer.from(osc('check the copy button')));
-  await expect(copy(page)).toBeVisible();
-  const ratios = await copy(page).evaluate(async button => {
-    const { applyBuiltInTheme, THEMES } = await (window as any).eval("import('/src/theme.ts')");
-    const luminance = (color: string) => {
-      const rgb = (color.match(/[\d.]+/g) ?? []).map(Number);
-      if (rgb.length !== 3 && !(rgb.length === 4 && rgb[3] === 1)) {
-        throw new Error(`Expected an opaque button color, got ${color}`);
-      }
-      const [r, g, b] = rgb.slice(0, 3).map(channel => {
-        const v = channel / 255;
-        return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-      });
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    };
-    const ratios: Record<string, number> = {};
-    for (const theme of Object.keys(THEMES)) {
-      applyBuiltInTheme(theme);
-      const css = getComputedStyle(button);
-      const [low, high] = [luminance(css.color), luminance(css.backgroundColor)].sort((a, b) => a - b);
-      ratios[theme] = (high + 0.05) / (low + 0.05);
-    }
-    return ratios;
-  });
-  expect(Object.keys(ratios)).toHaveLength(4);
-  for (const [theme, ratio] of Object.entries(ratios)) {
-    expect(ratio, `${theme} fallback button contrast`).toBeGreaterThanOrEqual(4.5);
-  }
-});
-
-test('mouse release in a mouse-tracking TUI can initiate a remote copy', async ({ page }) => {
-  const { sessions, inputs } = await setup(page);
-  const socket = await connect(page, sessions, 'pointer.example.com');
-  ready(socket);
+  // Mouse release in a mouse-tracking TUI also authorizes a remote copy.
   socket.send(Buffer.from('\x1b[?1000h\x1b[?1006h'));
   await expect(page.locator('.xterm:visible')).toHaveClass(/\benable-mouse-events\b/);
   await page.locator('.xterm-screen:visible').click({ position: { x: 40, y: 40 } });
   await expect.poll(() => inputs.join('')).toMatch(/\x1b\[<0;\d+;\d+m/);
   socket.send(Buffer.from(osc('copied with pointer')));
-  await expect.poll(() => probe(page)).toEqual({ writes: ['copied with pointer'], reads: 0, attempts: 1 });
-});
+  await expect.poll(() => probe(page)).toEqual({ writes: [text, 'next copy', 'copied with pointer'], reads: 0, attempts: 3 });
 
-test('background output never replays; foreground copy works again without authorizing', async ({ page }) => {
-  const { sessions, yank } = await setup(page);
-  const socket = await connect(page, sessions, 'tabs.example.com');
-  ready(socket);
+  // Background output never replays; foreground copy works again afterward.
+  await page.evaluate(() => {
+    const state = (window as any).clipboardTest as ClipboardProbe;
+    state.writes.length = 0;
+    state.attempts = 0;
+  });
   await yank();
   await page.evaluate(async hidden => {
     const { getTabManager } = await (window as any).eval("import('/src/main.ts')");
@@ -211,10 +126,83 @@ test('background output never replays; foreground copy works again without autho
   await expect.poll(() => probe(page)).toEqual({ writes: ['foreground again'], attempts: 1, reads: 0 });
 });
 
-test('a late permission denial after leaving cannot resurrect a clipboard action', async ({ page }) => {
-  const { sessions, yank } = await setup(page);
-  const socket = await connect(page, sessions, 'denied.example.com');
+test('denied native write shows accessible one-time retry across all themes and reports hard denial', async ({ page }) => {
+  const { sessions, inputs, yank } = await setup(page);
+  const socket = await connect(page, sessions, 'gesture.example.com');
   ready(socket);
+  await page.evaluate(() => {
+    document.documentElement.style.setProperty('--motion-fast', '0ms');
+    (window as any).clipboardTest.reject = true;
+  });
+  await yank();
+  socket.send(Buffer.from(osc('retry this')));
+  await expect(copy(page)).toBeVisible();
+
+  // Check retry button contrast across all 4 built-in themes.
+  const ratios = await copy(page).evaluate(async button => {
+    const { applyBuiltInTheme, THEMES } = await (window as any).eval("import('/src/theme.ts')");
+    const luminance = (color: string) => {
+      const rgb = (color.match(/[\d.]+/g) ?? []).map(Number);
+      if (rgb.length !== 3 && !(rgb.length === 4 && rgb[3] === 1)) {
+        throw new Error(`Expected an opaque button color, got ${color}`);
+      }
+      const [r, g, b] = rgb.slice(0, 3).map(channel => {
+        const v = channel / 255;
+        return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const out: Record<string, number> = {};
+    for (const theme of Object.keys(THEMES)) {
+      applyBuiltInTheme(theme);
+      const css = getComputedStyle(button);
+      const [low, high] = [luminance(css.color), luminance(css.backgroundColor)].sort((a, b) => a - b);
+      out[theme] = (high + 0.05) / (low + 0.05);
+    }
+    return out;
+  });
+  expect(Object.keys(ratios)).toHaveLength(4);
+  for (const [theme, ratio] of Object.entries(ratios)) {
+    expect(ratio, `${theme} fallback button contrast`).toBeGreaterThanOrEqual(4.5);
+  }
+
+  // Synthetic click is ignored; keyboard shortcut focuses retry button, Enter copies and restores focus.
+  await copy(page).evaluate(button => (button as HTMLButtonElement).click());
+  expect(await probe(page)).toEqual({ writes: [], reads: 0, attempts: 1 });
+  await page.evaluate(() => { (window as any).clipboardTest.reject = false; });
+  await page.keyboard.press('Alt+Shift+KeyC');
+  await expect(copy(page)).toBeFocused();
+  await expect(copy(page)).toHaveCSS('outline-style', 'solid');
+  await page.keyboard.press('Enter');
+  await expect(terminal(page)).toBeFocused();
+  await expect(action(page)).toHaveCount(0);
+  await expect.poll(() => probe(page)).toEqual({ writes: ['retry this'], reads: 0, attempts: 2 });
+  await yank();
+  socket.send(Buffer.from(osc('then straight through')));
+  await expect.poll(() => probe(page)).toEqual({ writes: ['retry this', 'then straight through'], reads: 0, attempts: 3 });
+  expect(inputs).toEqual(['y', 'y']);
+
+  // Second hard denial reports alert without another prompt or clipboard read.
+  await page.evaluate(() => {
+    const state = (window as any).clipboardTest as ClipboardProbe;
+    state.writes.length = 0;
+    state.attempts = 0;
+    state.reject = true;
+    document.execCommand = () => false;
+  });
+  await yank();
+  socket.send(Buffer.from(osc('still denied')));
+  await copy(page).click();
+  await expect(page.getByRole('alert')).toContainText(/browser permissions/i);
+  await expect(action(page)).toHaveCount(0);
+  expect(await probe(page)).toEqual({ writes: [], reads: 0, attempts: 2 });
+});
+
+test('in-flight writes coalesce to latest and late denial after leaving cannot resurrect action', async ({ page }) => {
+  const { sessions, yank } = await setup(page);
+  const socket = await connect(page, sessions, 'burst.example.com');
+  ready(socket);
+
   await page.evaluate(() => Object.assign((window as any).clipboardTest, { hold: true, reject: true }));
   await yank();
   socket.send(Buffer.from(osc('late denial')));
@@ -223,17 +211,8 @@ test('a late permission denial after leaving cannot resurrect a clipboard action
   await page.locator('#back-to-terminal-from-auth-btn').click();
   await page.evaluate(() => { (window as any).clipboardTest.release(); });
   await expect(action(page)).toHaveCount(0);
-  await page.evaluate(() => Object.assign((window as any).clipboardTest, { hold: false, reject: false }));
-  await yank();
-  socket.send(Buffer.from(osc('new copy')));
-  await expect.poll(() => probe(page)).toEqual({ attempts: 2, writes: ['new copy'], reads: 0 });
-});
 
-test('only one browser write in flight and the latest eligible copy waits', async ({ page }) => {
-  const { sessions, yank } = await setup(page);
-  const socket = await connect(page, sessions, 'burst.example.com');
-  ready(socket);
-  await page.evaluate(() => { (window as any).clipboardTest.hold = true; });
+  await page.evaluate(() => Object.assign((window as any).clipboardTest, { hold: true, reject: false, attempts: 0 }));
   await yank();
   socket.send(Buffer.from(osc('in flight')));
   await expect.poll(() => probe(page)).toEqual({ writes: [], attempts: 1, reads: 0 });

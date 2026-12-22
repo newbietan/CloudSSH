@@ -1,0 +1,117 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestFrameProbeBudget(t *testing.T) {
+	b := newBridge(t.TempDir(), func() { t.Fatal("unexpected stop") })
+	defer b.revoke()
+	probe := func(method, site string) int {
+		r := httptest.NewRequest(method, "/", nil)
+		r.Host = address
+		r.Header.Set("Origin", site)
+		if method == "OPTIONS" {
+			r.Header.Set("Access-Control-Request-Method", "HEAD")
+		}
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, r)
+		return w.Code
+	}
+	const next = "https://next.test"
+	if probe("OPTIONS", next) != 204 || len(b.frames) != 0 {
+		t.Fatal("preflight enabled a frame")
+	}
+	for i := 0; i < 32; i++ {
+		if probe("HEAD", "https://site"+strconv.Itoa(i)+".test") != 204 {
+			t.Fatal("probe rejected", i)
+		}
+	}
+	if probe("HEAD", next) != 429 || len(b.frames) != 32 {
+		t.Fatal("unbounded frame grants")
+	}
+	b.frames["https://site0.test"] = time.Now().Add(-time.Second)
+	if probe("HEAD", next) != 204 || len(b.frames) != 32 {
+		t.Fatal("could not reuse expired slot")
+	}
+	if len(b.pending) != 0 {
+		t.Fatal("a probe must not authorize any connection")
+	}
+}
+
+func TestFramePermission(t *testing.T) {
+	const site = "https://cloudssh.test:4433"
+	// Also exercise a clean checkout before the offline builder has run.
+	id, order := buildID, buildOrder
+	defer func() { buildID, buildOrder = id, order }()
+	buildID, buildOrder = "123456789abcdef012345678", "42"
+	for _, input := range []string{"null", "http://a.test", "https://", "https://*.test", "https://user@a.test", site + "/", site + "?q=x", site + "#x", site + " 'unsafe-inline'", "https://a.test;", "https://a.test:70000", "https://a.test:0", "https://a.test\nx"} {
+		if validSite(input) {
+			t.Errorf("unsafe site %q", input)
+		}
+	}
+	b := newBridge(t.TempDir(), func() { t.Fatal("unexpected stop") })
+	defer b.revoke()
+	request := func(method, path, caller, dest string) http.Header {
+		r := httptest.NewRequest(method, path, nil)
+		r.Host = address
+		r.Header.Set("Origin", caller)
+		r.Header.Set("Referer", caller+"/")
+		r.Header.Set("Sec-Fetch-Dest", dest)
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, r)
+		if w.Header().Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatal("credentialed cross-origin access")
+		}
+		if method == "HEAD" && w.Body.Len() != 0 {
+			t.Fatal("status leaked body")
+		}
+		return w.Header()
+	}
+	if request("GET", "/", site, "iframe").Get("X-Frame-Options") != "DENY" {
+		t.Fatal("unsolicited frame")
+	}
+	for _, name := range []string{site, "https://second.test", "http://localhost:8787"} {
+		h := request("HEAD", "/", name, "empty")
+		if h.Get("X-CloudSSH-Local") != "embed-v1" || h.Get("X-CloudSSH-Session") != "single-use" || h.Get("X-CloudSSH-Vault") != "v1" ||
+			h.Get("X-CloudSSH-Credentials") != "browser-key" || h.Get("X-CloudSSH-Features") != "early-pong device-cards device-edit unified-tabs" ||
+			!strings.Contains(h.Get("Access-Control-Expose-Headers"), "X-CloudSSH-Features") {
+			t.Fatal("unavailable", name)
+		}
+		if h.Get("X-CloudSSH-Build") != buildID || h.Get("X-CloudSSH-Build-Order") != buildOrder ||
+			!strings.Contains(h.Get("Access-Control-Expose-Headers"), "X-CloudSSH-Build, X-CloudSSH-Build-Order") {
+			t.Fatal("missing component build", name)
+		}
+		if !strings.Contains(request("GET", "/", name, "iframe").Get("Content-Security-Policy"), "frame-ancestors "+name+";") {
+			t.Fatal("site not isolated", name)
+		}
+	}
+	b.frames["https://second.test"] = time.Now().Add(-time.Second)
+	if request("GET", "/", "https://second.test", "iframe").Get("X-Frame-Options") != "DENY" {
+		t.Fatal("expired frame")
+	}
+	for _, tc := range [][4]string{{"GET", "/", site, "iframe"}, {"GET", "/saved", site, "iframe"}, {"GET", "/saved", site, "document"}, {"GET", "/devices", site, "iframe"}, {"GET", "/devices", site, "document"}, {"GET", "/devices", "https://evil.test", "iframe"}, {"GET", "/", site, "document"}, {"GET", "/", "https://evil.test", "iframe"}, {"GET", "/assets/engine.js", site, "iframe"}, {"HEAD", "/pair", site, "empty"}, {"HEAD", "/?q=1", site, "empty"}, {"POST", "/pair", site, "empty"}, {"POST", "/authorize", site, "empty"}, {"OPTIONS", "/authorize", site, "empty"}, {"GET", "/ssh", site, "empty"}, {"HEAD", "/", "null", "empty"}} {
+		h := request(tc[0], tc[1], tc[2], tc[3])
+		if h.Get("Access-Control-Allow-Origin") != "" || h.Get("X-CloudSSH-Build") != "" || h.Get("X-CloudSSH-Build-Order") != "" {
+			t.Fatal("unexpected CORS or build metadata", tc)
+		}
+		want := "'none'"
+		if (tc[1] == "/" || tc[1] == "/saved" || tc[1] == "/devices") && tc[2] == site && tc[3] == "iframe" {
+			want = site
+		} else if h.Get("X-Frame-Options") != "DENY" {
+			t.Fatal("embedding allowed", tc)
+		}
+		if tc[1] == "/saved" && tc[3] == "iframe" &&
+			!strings.Contains(strings.Join(h.Values("Content-Security-Policy"), ";"), "connect-src 'none'; worker-src 'none'") {
+			t.Fatal("missing read-only policy")
+		}
+		if !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors "+want+";") {
+			t.Fatal("frame policy", tc)
+		}
+	}
+}

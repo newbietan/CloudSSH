@@ -107,6 +107,7 @@
 - **自研 TypeScript SSH-2.0 协议栈**：零外部 SSH 库依赖，基于 Web Crypto API 实现传输、加密与通道多路复用；兼容 `SSH_MSG_NEWKEYS` 同 TCP 分包合并及 Dropbear 等轻量服务端。
 - **多种认证方式与凭据库**：支持密码（含显式空密码）、RFC 4252 §5.2 `none` 无认证、RFC 4256 多轮 `keyboard-interactive`、Ed25519 / ECDSA P-256/P-384/P-521 / RSA-SHA2 私钥、OpenSSH 用户证书，以及 Access 模式下的 Cloudflare 原生短期 SSH CA 证书；内置账户级 **SSH 凭据库**，可集中管理与轮换多机复用的密码/私钥（含指纹校验、引用计数与删除保护）。
 - **多跳 SSH 跳板机**：登录用户可将已保存服务器串联为最多 3 级 `direct-tcpip` 跳板链，无需远端安装 `nc`/`socat`；每一跳独立完成认证并按完整路径隔离 TOFU 指纹。
+- **[本地设备（CloudSSH Local）](docs/local-ssh.md)**：在浏览器所在的 macOS、Windows 或 Linux 电脑安装一次，随用户登录启动。多个 CloudSSH 站点可共用同一组件，无需配对。兼容的旧组件会提示可选更新，只有缺少必需功能时才要求升级。从「添加服务器 → 本地设备」直连私有 IP 的 SSH/SFTP，目标无需额外程序，会话不经 Cloudflare。仅在可信局域网中使用：首次验签通过后自动记录主机指纹，指纹变化仍会阻止登录并要求核对。本地设备与匿名模式统一支持勾选「记住设备」在浏览器内加密保存凭据（无需另设口令，可编辑名称、标签、连接信息和凭据），并在用户空间筛选栏提供「显示本地设备」开关（默认关闭，浏览器按站点记住选择），以带「本地设备」角标的统一服务器卡片按需展示与连接；同站点、同浏览器的其他账号也可使用所存凭据，请勿在公共设备保存。
 - **Cloudflare 隧道直连内网**：通过 Cloudflare Tunnel（`cloudflared`）WebSocket Carrier 直连无公网 IP、无开放端口的内网主机，可选配 Zero Trust Service Token（Client ID / Client Secret），无缝复用 SSH、SFTP 与 AI Agent。
 - **一次性 SSH 分享**：所有者可为已保存 SSH 服务器签发限领一次的临时链接（不含明文凭据），支持接收方终端/SFTP 使用、设备绑定断线 60 秒内恢复、所有者随时撤销及终端输出/SFTP 审计。
 - **智能区域调度与网络状态**：支持 IPv4/IPv6 双栈、直连保存时通过第三方 IPinfo 推断并持久化 DO 区域（`locationHint`，可手动覆盖，跳板下游不外发主机信息）、浏览器 ↔ Worker 与 Worker ↔ SSH 双段延迟显示，以及自动识别已保存服务器操作系统图标。

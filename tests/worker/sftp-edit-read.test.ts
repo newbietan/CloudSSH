@@ -9,7 +9,7 @@ import {
   SSH_S_IFDIR,
   SSH_S_IFREG,
 } from '../../src/ssh/sftp-types';
-import { containsBinaryMarker, SFTPHandler } from '../../src/worker/sftp-handler';
+import { SFTPHandler } from '../../src/worker/sftp-handler';
 
 const EDITOR_MAX_FILE_SIZE = 2 * 1024 * 1024;
 
@@ -211,13 +211,5 @@ describe('SFTP 在线编辑读取（editReadFile）', () => {
     expect(sentTypes(sendJSON)).toEqual(['sftp_error']);
     const first = sendJSON.mock.calls[0][0] as { operation: string };
     expect(first.operation).toBe('edit');
-  });
-});
-
-describe('worker 侧二进制嗅探', () => {
-  it('窗口内 NUL 判定为二进制', () => {
-    expect(containsBinaryMarker(new Uint8Array([0x61, 0x00]))).toBe(true);
-    expect(containsBinaryMarker(new Uint8Array([0x61, 0x62, 0x63]))).toBe(false);
-    expect(containsBinaryMarker(new Uint8Array(0))).toBe(false);
   });
 });

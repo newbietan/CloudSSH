@@ -15,7 +15,7 @@ import {
 } from './prompt';
 import { ResponsesCapabilities, ResponsesClient, ResponsesError } from './responses-client';
 import type { TerminalContext } from './terminal-context';
-import { ToolExecutor } from './tool-executor';
+import { type ReadTerminalFn, ToolExecutor } from './tool-executor';
 import { AGENT_TOOLS, parseToolArguments } from './tools';
 import type { AgentConfig, AgentMemoryProvider, AIConfig, ExecResult, ModelResponse, RunOutcome } from './types';
 
@@ -98,7 +98,8 @@ export class AgentCore {
     askConfirmation: (command: string, reason: string, signal?: AbortSignal) => Promise<boolean>,
     config?: Partial<AgentConfig>,
     private memoryProvider?: AgentMemoryProvider,
-    private waitUntil?: (promise: Promise<unknown>) => void
+    private waitUntil?: (promise: Promise<unknown>) => void,
+    readTerminal?: ReadTerminalFn
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.toolExecutor = new ToolExecutor(this.terminalContext, execCommand,
@@ -107,7 +108,7 @@ export class AgentCore {
         this.pauseTimeout();
         try { return await askConfirmation(command, reason, signal); }
         finally { this.resetTimeout(controller); }
-      }, () => this.resetTimeout(this.abortController));
+      }, () => this.resetTimeout(this.abortController), readTerminal);
   }
 
   getStatus(): string { return this.state.status; }

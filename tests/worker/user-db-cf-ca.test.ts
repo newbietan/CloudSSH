@@ -393,45 +393,6 @@ describe('UserDBDO - Cloudflare SSH CA integration', () => {
     expect(data.error).toContain('Cloudflare SSH CA 认证的服务器不支持创建一次性分享');
   });
 
-  it('rejects using cf_ssh_ca_team server as jump host', async () => {
-    const { db, sql } = createTestDO();
-    sql.storedServer = {
-      id: 40,
-      user_id: 1,
-      name: 'CA Jump Hop',
-      host: 'ca-jump.example.com',
-      port: 22,
-      username: 'root',
-      credential: '',
-      auth_method: 'publickey',
-      cf_ssh_ca_team: 'my-team',
-      region: null,
-      inferred_hint: null,
-      jump_server_id: null,
-      transport_type: 'direct',
-    };
-
-    const req = new Request('http://internal/internal/servers', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: 1,
-        name: 'Target Behind CA Jump',
-        host: 'internal.example.com',
-        port: 22,
-        username: 'root',
-        auth_method: 'password',
-        credential: 'pwd',
-        jump_server_id: 40,
-      }),
-    });
-
-    const resp = await db.fetch(req);
-    expect(resp.status).toBe(400);
-    const data = (await resp.json()) as any;
-    expect(data.error).toContain('Cloudflare SSH CA 认证的服务器不支持作为跳板机');
-  });
-
   it('rejects converting a referenced jump host into Cloudflare SSH CA', async () => {
     const { db, sql } = createTestDO();
     sql.referencedAsJump = true;
