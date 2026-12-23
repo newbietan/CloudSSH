@@ -273,15 +273,16 @@ function installation(): HTMLElement {
   return body;
 }
 
-function showOptionalUpdate(): HTMLDialogElement {
+function showInstallationDialog(mode: 'install' | 'update'): HTMLDialogElement {
   const dialog = document.createElement('dialog');
-  dialog.className = 'app-modal local-update-dialog';
+  dialog.className = `app-modal local-${mode}-dialog`;
   dialog.style.setProperty('--app-modal-width', '30rem');
-  dialog.setAttribute('aria-labelledby', 'local-update-title');
+  const titleId = `local-${mode}-title`;
+  dialog.setAttribute('aria-labelledby', titleId);
   const panel = document.createElement('section');
   panel.className = 'app-modal__panel app-modal__inset';
-  const { header } = createModalHeader('local-update-title', 'local.updateTitle', () => dialog.close());
-  const hint = localizedElement('p', 'local.updateHint');
+  const { header } = createModalHeader(titleId, `local.${mode}Title`, () => dialog.close());
+  const hint = localizedElement('p', `local.${mode}Hint`);
   hint.className = 'text-xs text-muted mt-3 leading-relaxed';
   panel.append(header, hint, installation());
   dialog.append(panel);
@@ -307,7 +308,11 @@ export function mountLocalDevice(
   container: HTMLElement,
   modal: HTMLElement,
   mode: LocalMountMode,
-  options: { initialDetails?: { name: string; tags: string } } = {}
+  options: {
+    initialDetails?: { name: string; tags: string };
+    promptInstall?: boolean;
+    onCardsEmpty?: (empty: boolean) => void;
+  } = {}
 ): LocalDeviceMount {
   const cards = mode === 'cards';
   const hideSaved = mode === 'add';
@@ -323,18 +328,21 @@ export function mountLocalDevice(
   retry.type = 'button';
   retry.className = 'cyber-button px-3 py-2 text-primary text-xs';
   bar.append(status, retry);
-  const update = localizedElement('button', 'local.updateAvailable');
-  update.type = 'button';
-  update.hidden = true;
-  update.className = 'local-update-button text-xs text-primary';
-  update.setAttribute('aria-haspopup', 'dialog');
+  const setup = localizedElement('button', 'local.updateAvailable');
+  setup.type = 'button';
+  setup.hidden = true;
+  setup.className = 'local-update-button text-xs text-primary';
+  setup.setAttribute('aria-haspopup', 'dialog');
   // A banner above a cards iframe would offset that row from adjacent cloud cards.
-  if (cards) document.getElementById('server-device-filter')?.after(update);
-  else bar.append(update);
-  let updateDialog: HTMLDialogElement | undefined;
-  update.addEventListener('click', () => {
-    if (!update.hidden && !updateDialog?.open) updateDialog = showOptionalUpdate();
-  });
+  if (cards) document.getElementById('server-device-filter')?.after(setup);
+  else bar.append(setup);
+  let setupDialog: HTMLDialogElement | undefined;
+  function openSetup(): void {
+    if (!setup.hidden && !setupDialog?.open) {
+      setupDialog = showInstallationDialog(online ? 'update' : 'install');
+    }
+  }
+  setup.addEventListener('click', openSetup);
   const content = document.createElement('div');
   content.className = 'local-device-content';
   container.classList.add('local-device');
@@ -369,10 +377,20 @@ export function mountLocalDevice(
     status.dataset.i18n = key;
     status.textContent = t(key);
     bar.classList.toggle('is-online', ready);
-    bar.hidden = cards && ready;
-    retry.hidden = ready || key === 'local.checking';
-    update.hidden = !ready || !updateAvailable;
-    if (update.hidden) updateDialog?.close();
+    const install = cards && key === 'local.notDetected';
+    bar.hidden = cards && (ready || install);
+    retry.hidden = ready || install || key === 'local.checking';
+    setup.hidden = !install && !(ready && updateAvailable);
+    if (setup.hidden) setupDialog?.close();
+    if (install) {
+      setup.dataset.i18n = 'local.installTitle';
+      setup.textContent = t('local.installTitle');
+      options.onCardsEmpty?.(true);
+      // A restored preference or a late probe must not interrupt another task.
+      if (options.promptInstall && setup.getClientRects().length && !document.querySelector('dialog[open]')) {
+        openSetup();
+      }
+    }
   }
 
   function removeFrame(): void {
@@ -457,8 +475,9 @@ export function mountLocalDevice(
       frame.style.removeProperty('min-height');
       frame.style.height = `${Math.max(240, Math.min(1400, Math.ceil(data.height)))}px`;
     }
-    if (cards && [1, 2, 3].includes(data.span)) {
-      modal.style.setProperty('--card-span', String(data.span));
+    if (cards) {
+      if ([1, 2, 3].includes(data.span)) modal.style.setProperty('--card-span', String(data.span));
+      options.onCardsEmpty?.(!data.terminal && !overlayDialog && data.height === 0);
     }
   }, { signal: events.signal });
 
@@ -551,8 +570,8 @@ export function mountLocalDevice(
     dispose() {
       events.abort();
       pending?.abort();
-      updateDialog?.close();
-      update.remove();
+      setupDialog?.close();
+      setup.remove();
       emptyListeners.clear();
       for (const socket of activeSessions.values()) socket.close();
       removeFrame();

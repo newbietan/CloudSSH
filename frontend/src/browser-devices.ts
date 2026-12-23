@@ -18,6 +18,7 @@ export class BrowserDevices {
   private rows: SavedDevice[] = [];
   private revision = 0;
   private localMount?: LocalDeviceMount;
+  private cardsEmpty = false;
 
   constructor(private signal: AbortSignal, private render: () => void,
     private connect: (row: SavedDevice) => Promise<void>) {
@@ -30,7 +31,7 @@ export class BrowserDevices {
       try {
         localStorage.setItem(SHOW_LOCAL_DEVICES_KEY, String(this.enabled));
       } catch { /* Storage may be blocked. Keep the choice for this page. */ }
-      if (this.enabled) this.show();
+      if (this.enabled) this.show(true);
       else this.stop(false);
       this.render();
     }, { signal });
@@ -39,14 +40,22 @@ export class BrowserDevices {
     if (this.enabled) this.show();
   }
 
-  private show(): void {
+  private show(promptInstall = false): void {
     void this.refresh();
     if (!supportsLocalDevice()) return;
     this.host.hidden = false;
     if (this.localMount) return; // A hidden frame may still own an active terminal.
     const content = document.createElement('div');
     this.host.replaceChildren(content);
-    this.localMount = mountLocalDevice(content, this.host, 'cards');
+    this.cardsEmpty = false;
+    this.localMount = mountLocalDevice(content, this.host, 'cards', {
+      promptInstall,
+      onCardsEmpty: empty => {
+        if (this.cardsEmpty === empty) return;
+        this.cardsEmpty = empty;
+        this.render();
+      },
+    });
     this.localMount.onSessionsEmpty(() => {
       if (!this.enabled) this.stop(true);
     });
@@ -56,7 +65,7 @@ export class BrowserDevices {
 
   get hasAny(): boolean { return this.enabled && this.rows.length > 0; }
 
-  get hasLocalHost(): boolean { return this.enabled && Boolean(this.localMount); }
+  get hasLocalHost(): boolean { return this.enabled && !!this.localMount && !this.cardsEmpty; }
 
   tags(): string[] {
     return this.enabled ? this.rows.flatMap(row => row.tags ?? []) : [];
@@ -94,7 +103,7 @@ export class BrowserDevices {
     // Never send a search term, tag filter or match count to the local origin.
     const active = this.host.classList.contains('local-device-session') ||
       this.host.classList.contains('local-device-dialog');
-    this.host.hidden = !this.enabled || !this.localMount || (!active && (cloudOnly || !!query || !!selectedTag));
+    this.host.hidden = !this.hasLocalHost || (!active && (cloudOnly || !!query || !!selectedTag));
     if (!this.enabled || cloudOnly) return [];
     const tagLower = selectedTag.toLocaleLowerCase();
     return this.rows.filter(row => {

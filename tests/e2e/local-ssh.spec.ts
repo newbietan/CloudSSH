@@ -100,8 +100,10 @@ test('compact anonymous connections use tab labels and support metadata and sort
   await expect(toggle).not.toBeChecked();
   await expect(list).toHaveCount(0);
   expect(probes).toEqual([]);
+  const install = page.locator('dialog.local-install-dialog');
   await toggle.check();
-  await expect(list).toHaveCount(1);
+  await expect(install).toHaveAccessibleName('安装本地组件');
+  await install.locator('.app-modal__close').click();
   await expect(list.locator('.server-card-title')).toHaveText('guest@saved.example');
   await list.locator('.local-saved-edit').click();
   await expect(editDialog.locator('button[type="submit"]')).toBeDisabled();
@@ -114,7 +116,7 @@ test('compact anonymous connections use tab labels and support metadata and sort
   await expect(list.locator('.device-badge')).toHaveText('本地设备');
   await expect(list.locator('.device-tags')).toContainText('#ops');
   await expect(list.locator('[id^="share-"], [id^="clone-"], [id^="edit-"]')).toHaveCount(0);
-  await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
+  await expect(page.locator('#server-local-cards')).toBeHidden();
   expect(probes).toEqual(['HEAD']);
 
   // Time and alphabetical sorts work across cloud and browser cards.
@@ -160,6 +162,7 @@ test('compact anonymous connections use tab labels and support metadata and sort
   await expect(toggle).not.toBeChecked();
   expect(probes).toEqual(['HEAD']);
   await toggle.check();
+  await install.locator('.app-modal__close').click();
   await list.locator('.local-saved-connect').click();
   await expect.poll(() => logins.length).toBe(3);
   expect(logins[2]).toMatchObject({
@@ -172,7 +175,8 @@ test('compact anonymous connections use tab labels and support metadata and sort
   await page.reload();
   await expect(toggle).toBeChecked();
   await expect(list.locator('.server-card-title')).toHaveText('Renamed Jump');
-  await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
+  await expect(page.getByRole('button', { name: '安装本地组件' })).toBeVisible();
+  await expect(install).toHaveCount(0);
   expect(probes).toEqual(['HEAD', 'HEAD', 'HEAD']);
   expect(logins).toHaveLength(3);
 
@@ -209,7 +213,7 @@ test('compact anonymous connections use tab labels and support metadata and sort
   await expect(list).toHaveCount(0);
   await page.reload();
   await expect(toggle).toBeChecked();
-  await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
+  await expect(page.locator('#empty-state')).toBeVisible();
   await expect(list).toHaveCount(0);
 });
 
@@ -242,7 +246,8 @@ test('invalid or blocked local device preferences stay opt-in and do not break t
     expect(probes).toEqual([]);
   }
   await toggle.check();
-  await expect(page.locator('#server-local-cards [data-i18n="local.notDetected"]')).toBeVisible();
+  await expect(page.locator('dialog[open] .local-install a').first()).toHaveAttribute('href', /\/releases\/download\/cloudssh-local\//);
+  await page.keyboard.press('Escape');
   expect(probes).toEqual(['HEAD']);
   await toggle.uncheck();
   await expect(page.locator('#server-local-cards')).toBeHidden();
