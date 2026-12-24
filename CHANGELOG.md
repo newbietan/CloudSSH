@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.17.3] - 2026-12-24
+
+### Fixed
+
+- **本地设备空列表不再占用卡片网格空位**。无已保存局域网设备时自动收起空的回环卡片帧，不再渲染占位文案或影响同站已保存的匿名设备；发生存储异常时仍保留可见错误提示。
+- **「显示本地设备」安装引导改为按操作触发**。手动开启开关且浏览器未检测到本机组件时弹出「安装本地组件」指引弹窗，关闭后在开关旁保留「安装本地组件」按钮供随时重开；刷新恢复开关偏好时不再自动弹窗。
+- **Liquid Glass 主题嵌入表单去除重影背景**。在 Liquid Glass 主题下隐藏内嵌本地设备表单的内层渐变与重复毛玻璃容器，直接复用父弹窗背景。
+
 ## [2.17.2] - 2026-12-22
 
 ### Changed
