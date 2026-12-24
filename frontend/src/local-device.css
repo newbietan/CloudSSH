@@ -73,6 +73,9 @@ html.local-hide-details #connection-form > .device-fields { display: none; }
   border-top-color: currentColor;
 }
 .local-saved-connect[aria-busy="true"] { cursor: progress; }
+/* The parent already paints the Liquid modal. A second viewport gradient
+   under the rounded form would show through at all four corners. */
+html.local-embedded[data-ui-style="liquid"]:not(:has(.terminal-active)) .app-background,
 html.local-cards:not(:has(.terminal-active)) :is(#connection-form, .app-background) {
   display: none;
 }
@@ -84,9 +87,12 @@ html.local-cards:not(:has(.terminal-active)) .app-toast-container {
   right: 8px;
   bottom: auto;
 }
+html.local-embedded:is(.local-cards, [data-ui-style="liquid"]):not(:has(.terminal-active)),
+html.local-embedded:is(.local-cards, [data-ui-style="liquid"]):not(:has(.terminal-active)) :is(body, #app) {
+  background: transparent;
+}
 html.local-cards:not(:has(.terminal-active)),
 html.local-cards:not(:has(.terminal-active)) :is(body, #app) {
-  background: transparent;
   overflow: auto;
   height: 100%;
 }
@@ -101,13 +107,15 @@ html.local-embedded.local-cards #auth-section {
   align-items: stretch;
   height: 100%;
 }
-html.local-embedded.local-cards #auth-section main > .cyber-box {
-  padding: 0;
+html.local-embedded:is(.local-cards, [data-ui-style="liquid"]) #auth-section main > .cyber-box {
   background: transparent;
   border: 0;
   border-radius: 0;
   box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
+html.local-embedded.local-cards #auth-section main > .cyber-box { padding: 0; }
 html.local-cards #local-saved {
   grid-template-columns: repeat(var(--device-columns, 1), minmax(0, 1fr));
   grid-auto-rows: 1fr;

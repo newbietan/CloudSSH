@@ -5,6 +5,9 @@ import { resolve } from 'node:path';
 // context and companion alive across navigations; only the cloud APIs are mocked.
 const sites = ['https://cloudssh.test', 'https://second.test:8443'];
 export async function installCloudPage(page) {
+  await page.addInitScript(() => {
+    if (window === window.top) localStorage.setItem('cloudssh_theme_selection', 'liquid-glass');
+  });
   for (const origin of sites) {
     await page.context().grantPermissions(['local-network-access'], { origin });
   }
@@ -34,9 +37,9 @@ export async function installCloudPage(page) {
 export async function checkInventory(page, phrase) {
   await page.goto(sites[0] + '/');
   await page.check('#show-local-devices');
-  const other = page.frameLocator('#server-local-cards iframe');
-  await other.locator('[data-i18n="local.noLan"]').waitFor();
-  assert.equal(await other.locator('.device-card').count(), 0);
+  const emptyGrid = page.locator('#server-local-cards[hidden] iframe:not([inert])');
+  await emptyGrid.waitFor({ state: 'attached' });
+  assert.equal(await emptyGrid.contentFrame().locator('#local-saved').textContent(), '');
   await page.goto(sites[1] + '/');
   await page.waitForSelector('#show-local-devices');
   assert.equal(await page.locator('#server-local-cards iframe').count(), 0);
@@ -152,7 +155,7 @@ export async function checkInventory(page, phrase) {
   await preview.locator('.device-card .local-saved-remove').click();
   await page.locator('#server-local-cards.local-device-dialog').waitFor({ state: 'attached' });
   await preview.locator('dialog[open] .app-dialog__button--confirm').click();
-  await preview.locator('[data-i18n="local.noLan"]').waitFor();
+  await emptyGrid.waitFor({ state: 'attached' });
   await page.uncheck('#show-local-devices');
   await panel.waitFor({ state: 'detached' });
 }
@@ -165,6 +168,9 @@ export async function checkRememberLabel(page, device) {
   // and the duplicate iframe inputs stay hidden.
   assert.equal(await page.locator('#server-name').isVisible(), true);
   assert.equal(await page.locator('#server-tags').isVisible(), true);
+  assert.equal(await device.locator('html[data-ui-style="liquid"] .app-background').isVisible(), false);
+  assert.equal(await device.locator('#auth-section main > .cyber-box').evaluate(el =>
+    getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
   assert.equal(await device.locator('#device-remember-name').isVisible(), false);
   for (const mode of ['password', 'key', 'none']) {
     await device.click('#auth-tab-' + mode);

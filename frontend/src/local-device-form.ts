@@ -230,11 +230,6 @@ export class BrowserDeviceForm {
     if (revision !== this.revision) return;
     this.saved.hidden = !LOCAL_CARDS && rows.length === 0;
     this.list.replaceChildren();
-    if (LOCAL_CARDS && !rows.length) {
-      const empty = localizedElement('span', 'local.noLan');
-      empty.className = 'text-xs text-muted';
-      this.list.append(empty);
-    }
     const render = LOCAL_APP ? createDeviceCard : createRecentConnection;
     for (const row of rows) {
       const legacy = Boolean(row.secret && row.secret.v !== 2);

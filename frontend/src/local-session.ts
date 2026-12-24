@@ -100,9 +100,9 @@ export function setParentResetHandler(listener: () => void): void {
 }
 
 /** Measure intrinsic card height without feeding back the parent grid's stretch. */
-function measureCardsHeight(span: number): number {
+function measureCardsHeight(span: number): number | null {
   const saved = document.getElementById('local-saved');
-  if (!saved) return 0;
+  if (!saved || saved.hidden) return null; // The initial vault read is still pending.
   let extra = 0;
   const back = document.getElementById('back-to-terminal-from-auth-btn');
   if (back && !back.classList.contains('hidden')) {
@@ -113,7 +113,8 @@ function measureCardsHeight(span: number): number {
   const cards = [...saved.querySelectorAll<HTMLElement>('.device-card')];
   if (!cards.length) {
     const empty = saved.firstElementChild;
-    return extra + (empty ? empty.getBoundingClientRect().height : 32);
+    // Zero collapses the grid slot; storage errors still need a visible row.
+    return extra + (empty ? Math.max(32, empty.getBoundingClientRect().height) : 0);
   }
   const gridStyle = getComputedStyle(saved);
   const gap = parseFloat(gridStyle.rowGap) || 0;
@@ -134,7 +135,8 @@ function measureCardsHeight(span: number): number {
     const rowIndex = Math.floor(index / Math.max(1, span));
     rows[rowIndex] = Math.max(rows[rowIndex] ?? 0, minH, intrinsic);
   });
-  return extra + padY + rows.reduce((sum, h) => sum + h, 0) + Math.max(0, rows.length - 1) * gap;
+  // A newly added card can arrive while the parent still hides the iframe.
+  return Math.max(32, extra + padY + rows.reduce((sum, h) => sum + h, 0) + (rows.length - 1) * gap);
 }
 
 /** The parent is a display surface, never a source of credentials or dial targets.
@@ -160,15 +162,16 @@ export function initLocalFrame(preview?: HTMLElement): void {
       Math.max(1, document.querySelectorAll('#local-saved .device-card').length)) : 1;
     if (LOCAL_CARDS) document.documentElement.style.setProperty('--device-columns', String(span));
     const measured = LOCAL_CARDS ? measureCardsHeight(span) : surface.getBoundingClientRect().height;
-    // A filtered-out card grid can be zero-height but still needs to acknowledge startup.
-    if (!LOCAL_CARDS && !terminal && !dialog && !measured) return;
-    const formHeight = measured || 400;
+    if (measured === null || (!LOCAL_CARDS && !terminal && !dialog && !measured)) return;
+    const formHeight = LOCAL_CARDS ? measured : measured || 400;
     const height = dialog ? Math.max(formHeight, 560) : formHeight;
     window.parent.postMessage({ type: 'cloudssh-local-layout', terminal, dialog, height, span }, site);
   };
   const layout = new ResizeObserver(report);
   layout.observe(surface);
-  if (LOCAL_CARDS) new MutationObserver(report).observe(surface, { childList: true, subtree: true });
+  if (LOCAL_CARDS) new MutationObserver(report).observe(surface, {
+    childList: true, subtree: true, attributeFilter: ['hidden'],
+  });
   new MutationObserver(report).observe(document.body, { childList: true, attributes: true, attributeFilter: ['class'] });
   new MutationObserver(report).observe(document.body, {
     subtree: true, attributes: true, attributeFilter: ['open'],

@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal, SFTP file manager, built-in Windows Remote Desktop (RDP), AI Agent assistant, and external MCP server built on Cloudflare Workers and SQLite Durable Objects.
 
-当前版本：`2.17.2`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.17.3`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 专题设计、用户说明与真机验收清单已拆分至独立文档，勿在本文件重复展开：
 - [docs/local-ssh.md](docs/local-ssh.md)：本地 SSH/SFTP、用户级登录项、跨站复用、浏览器统一凭据库与卡片开关展示
