@@ -138,6 +138,7 @@ export class SFTPPanel {
   private contextMenu: HTMLElement | null = null;
   private contextMenuEvents: AbortController | null = null;
   private progressTitle = '';
+  private downloadStartedAt = 0;
   private readonly keydownHandler = (e: KeyboardEvent): void => {
     if (!this.visible || document.querySelector('dialog[open]')) return;
     const target = e.target as HTMLElement | null;
@@ -156,7 +157,10 @@ export class SFTPPanel {
     }
   };
 
-  constructor(getWebSocketUrl: GetSFTPWebSocketUrlFn) {
+  constructor(
+    getWebSocketUrl: GetSFTPWebSocketUrlFn,
+    private readonly recordTransfer?: (bytes: number, ms: number, direction: 'upload' | 'download') => void
+  ) {
     this.getWebSocketUrl = getWebSocketUrl;
     this.container = this.createPanel();
     document.body.appendChild(this.container);
@@ -1666,6 +1670,7 @@ export class SFTPPanel {
         lastAckBytes = 0;
       }
 
+      const transferStartedAt = performance.now();
       const initialPercent = file.size > 0 ? (acknowledged / file.size) * 100 : 0;
       this.showProgress(t('sftp.uploading', { name: file.name }), initialPercent);
       if (this.uploadCancelRequested) {
@@ -1779,6 +1784,7 @@ export class SFTPPanel {
       this.sendJSON({ type: 'sftp_upload_end', expectedHash });
       await completePromise;
       checkBatch();
+      this.recordTransfer?.(file.size - resumeOffset, performance.now() - transferStartedAt, 'upload');
       return true;
     } catch (e) {
       if (generation !== this.uploadQueueGeneration) return false;
@@ -1986,6 +1992,7 @@ export class SFTPPanel {
     this.downloadWaiter = new Deferred<void>();
     this.downloadChunks = [];
     this.downloadFilename = filename;
+    this.downloadStartedAt = performance.now();
     this.sendJSON({ type: 'sftp_download', path });
     this.showProgress(t('sftp.downloading', { name: filename }), 0);
     try {
@@ -2121,6 +2128,7 @@ export class SFTPPanel {
     const blob = new Blob(this.downloadChunks, {
       type: isArchive ? 'application/zip' : 'application/octet-stream',
     });
+    if (!isArchive) this.recordTransfer?.(blob.size, performance.now() - this.downloadStartedAt, 'download');
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

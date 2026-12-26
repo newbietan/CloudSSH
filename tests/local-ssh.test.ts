@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localAddress, LOCAL_ORIGIN } from '../src/local-protocol';
 import { localUpdateState, supportsLocalDevice } from '../frontend/src/local-platform';
+import { RouteQuality } from '../frontend/src/route-quality';
+import { LocalAgentClient } from '../frontend/src/agent/local-agent-client';
+import type { SessionSocket } from '../frontend/src/local-session';
+import { initRouteFrame } from '../frontend/src/route-frame';
 
 describe('Local Devices platform support', () => {
   it('hides mobile platforms, including desktop-mode iPadOS and Android tablets', () => {
@@ -88,5 +92,161 @@ describe('CloudSSH Local address selection', () => {
       '169.254.169.254', '8.8.8.8', '::', '::1', '::ffff:10.0.0.1', 'fe80::1%en0',
       'fd00::1%lo0', 'fd00::1]@evil.invalid', 'fd00:::1', 'ff00::1',
     ]) expect(localAddress(host)).toBeNull();
+  });
+});
+
+describe('Local Agent and direct route bridges', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([false, true])('relays only cloud activity and clears it on drop or disposal (direct: %s)', direct => {
+    const sockets: any[] = [];
+    vi.stubGlobal('window', { location: { href: 'https://app.example/' } });
+    vi.stubGlobal('WebSocket', class {
+      static OPEN = 1;
+      readyState = 1;
+      send = vi.fn();
+      close = vi.fn();
+      constructor(readonly url: string, readonly protocols?: string[]) { sockets.push(this); }
+    });
+    const setAgentActive = vi.fn();
+    const local = {
+      readyState: WebSocket.OPEN, setAgentActive,
+      smartRoute: direct ? { routeKey: 'route', sessionId: 'session', agentToken: 'cap' } : undefined,
+    } as unknown as SessionSocket;
+    const client = new LocalAgentClient(local, () => '', vi.fn(), vi.fn());
+    client.send('{"type":"agent_sync"}');
+    expect(sockets).toHaveLength(0);
+    client.send('{"type":"agent_start","message":"Inspect"}');
+    const ws = sockets[0];
+    expect(ws.url).toBe('wss://app.example/api/agent/local');
+    expect(ws.protocols).toEqual(direct ? ['cloudssh-agent-v1', 'route.cap'] : undefined);
+    ws.onopen();
+    const receive = (data: object) => ws.onmessage({ data: JSON.stringify(data) });
+    receive({ type: 'agent_frame', subType: 'thinking' });
+    receive({ type: 'agent_activity', active: 'yes' });
+    receive({ type: 'pong' });
+    expect(setAgentActive).not.toHaveBeenCalled();
+    receive({ type: 'agent_activity', active: true });
+    receive({ type: 'agent_activity', active: false });
+    receive({ type: 'agent_activity', active: true });
+    if (direct) client.dispose();
+    else ws.onclose({ code: 1006 });
+    receive({ type: 'agent_activity', active: true });
+    expect(setAgentActive.mock.calls).toEqual([[true], [false], [true], [false]]);
+  });
+
+  it.each([
+    ['host_key_invalid', 'identity', true], ['host_key_changed', 'identity', true],
+    ['remote_closed', 'network', true], ['refused', 'network', false],
+  ] as const)('reduces %s to a fixed pre-handoff failure', (event, reason, opened) => {
+    const parent = { postMessage: vi.fn() };
+    const subscribe = vi.fn();
+    vi.stubGlobal('location', { origin: LOCAL_ORIGIN, pathname: '/route' });
+    vi.stubGlobal('document', { referrer: 'https://app.example/' });
+    vi.stubGlobal('window', { parent, top: parent, isSecureContext: true, addEventListener: subscribe });
+    let engine!: { onmessage: (event: { data: object }) => void };
+    vi.stubGlobal('Worker', class {
+      onmessage = vi.fn();
+      terminate = vi.fn();
+      constructor() { engine = this; }
+    });
+    initRouteFrame();
+    const port = { postMessage: vi.fn(), close: vi.fn() };
+    subscribe.mock.calls[0][1]({ source: parent, origin: 'https://app.example', ports: [port], data: { action: 'dial' } });
+    if (opened) {
+      engine.onmessage({ data: { kind: 'route_connected' } });
+      engine.onmessage({ data: { kind: 'data', channel: 0, data: JSON.stringify({
+        type: 'error', event, message: 'private details', params: { fingerprint: 'private key info' },
+      }) } });
+      engine.onmessage({ data: { kind: 'close', channel: 0, code: 1000 } });
+    } else engine.onmessage({ data: { kind: 'failed', reason: event } });
+    const calls = opened ? [[{ kind: 'connected' }]] : [];
+    expect(port.postMessage.mock.calls).toEqual([...calls, [{ kind: 'failed', reason, opened }]]);
+  });
+});
+
+describe('RouteQuality', () => {
+  const minute = 60_000;
+  let quality: RouteQuality;
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    quality = new RouteQuality('test');
+    await quality.load(); // No IndexedDB in Node: exercise the memory fallback.
+  });
+  afterEach(() => {
+    quality.dispose();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function wins() {
+    for (let i = 0; i < 3; i++) {
+      if (i) vi.advanceTimersByTime(minute);
+      expect(quality.due('a')).toBe(true);
+      quality.recordPair('a', 85, 100);
+      quality.recordPair('a', 85, 100);
+      expect(quality.prefer('a')).toBe(i === 2);
+    }
+  }
+
+  it('requires independent wins, then rechecks every 15m and holds for 30m', () => {
+    wins();
+    vi.advanceTimersByTime(15 * minute - 1);
+    expect(quality.due('a')).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(quality.due('a')).toBe(true);
+    quality.recordPair('a', 120, 100);
+    expect(quality.prefer('a')).toBe(true);
+    vi.advanceTimersByTime(15 * minute);
+    expect(quality.prefer('a')).toBe(false);
+  });
+
+  it('rejects small, jittery and unpaired wins; compares passive data only like-for-like', () => {
+    for (const local of [40, 80, 40]) {
+      quality.recordPair('small', 31, 40);
+      quality.recordPair('relative', 86, 100);
+      quality.recordPair('jitter', local, 100);
+      quality.recordPair('timeout', 20, null);
+      quality.sample('a', 'local', 500);
+      quality.sample('rtt', 'local', 500);
+      quality.sample('rtt', 'worker', 100);
+      quality.transfer('rate', 'local', 300_000, 1000);
+      quality.transfer('rate', 'worker', 1_000_000, 1000);
+      quality.recordPair('rtt', 50, 100);
+      quality.recordPair('rate', 85, 100);
+      vi.advanceTimersByTime(minute);
+    }
+    wins(); // One-sided SSH RTT is not evidence against paired banner times.
+    for (const key of ['small', 'relative', 'jitter', 'timeout', 'rtt', 'rate']) {
+      expect(quality.prefer(key), key).toBe(false);
+    }
+  });
+
+  it('immediately cools down local failures and requires fresh wins', () => {
+    wins();
+    quality.recordPair('a', null, 100);
+    expect(quality.prefer('a')).toBe(false);
+    expect(quality.due('a')).toBe(false);
+    vi.advanceTimersByTime(30 * minute);
+    wins();
+    quality.failure('a', 'local');
+    expect(quality.prefer('a')).toBe(false);
+  });
+
+  it('expires old probes independently of RTT and invalidates removed or offline routes', () => {
+    wins();
+    vi.stubGlobal('navigator', { onLine: false });
+    expect(quality.due('a')).toBe(false);
+    expect(quality.prefer('a')).toBe(false);
+    vi.unstubAllGlobals();
+    vi.advanceTimersByTime(120 * minute);
+    quality.sample('a', 'local', 5);
+    expect(quality.prefer('a')).toBe(false);
+    wins();
+    quality.retain(['b']);
+    expect(quality.prefer('a')).toBe(false);
+    wins();
+    quality.resetNetwork();
+    expect(quality.prefer('a')).toBe(false);
   });
 });

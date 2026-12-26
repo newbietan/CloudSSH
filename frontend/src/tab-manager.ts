@@ -124,6 +124,7 @@ export class TabManager {
       const tab = this.tabs.get(id);
       if (!tab) return;
       tab.state = 'connecting';
+      tab.cfLatency = tab.cfColo = tab.wsLatency = undefined;
       this.renderTabBar();
       if (this.activeTabId === id) this.updateStatusBar(tab);
     });
@@ -165,8 +166,13 @@ export class TabManager {
     terminal.setSessionReadyHandler((resumed = false) => {
       const tab = this.tabs.get(id);
       if (tab) {
+        const localSocket = tab.terminal.getLocalSocket();
+        // Only the Worker SSH transport can resume an existing Agent session.
+        const resumeAgent = resumed && !localSocket;
         let carryover: AgentReconnectCarryover | null = null;
-        if (!resumed && tab.agentPanel) {
+        if (!resumeAgent && tab.agentPanel) {
+          tab.localAgentClient?.dispose();
+          tab.localAgentClient = null;
           carryover = tab.agentPanel.exportReconnectCarryover();
           if (tab.agentPanel.hasActiveTask()) {
             notify(t('agent.previousSessionEnded'), { variant: 'warning' });
@@ -182,40 +188,37 @@ export class TabManager {
 
         // 初始化 SFTP 面板
         if (!tab.sftpPanel) {
-          tab.sftpPanel = new SFTPPanel(() => tab.terminal.getSFTPWebSocketUrl());
+          tab.sftpPanel = new SFTPPanel(
+            () => tab.terminal.getSFTPWebSocketUrl(), tab.hostInfo?.routeObserver?.transfer
+          );
           tab.sftpPanel.bindEvents();
         }
         tab.sftpPanel.handleSSHReady();
 
-        // 初始化 Agent 面板（仅登录用户；本地设备走云端编排 + 本地执行模式）
+        // 本地执行不改变云端服务器身份；仅局域网设备禁用服务器记忆与草稿。
         if (this.githubId !== null && !tab.agentPanel) {
-          const localSocket = tab.terminal.getLocalSocket();
-          const isLocalDevice = Boolean(tab.hostInfo?.isLocal && localSocket);
-          tab.agentPanel = new AgentPanel(
+          const isLocalDevice = Boolean(tab.hostInfo?.isLocal);
+          const panel = new AgentPanel(
             document.body, true, isLocalDevice ? undefined : tab.hostInfo?.serverId,
             this.githubId, carryover, isLocalDevice
           );
+          tab.agentPanel = panel;
           this.syncAgentPresentation(tab);
-          tab.agentPanel.render();
-          if (isLocalDevice && localSocket) {
-            tab.localAgentClient = new LocalAgentClient(
+          panel.render();
+          if (localSocket) {
+            const client = new LocalAgentClient(
               localSocket,
               (lines, chars) => tab.terminal.getRecentOutput(lines, chars),
-              (msg: any) => tab.agentPanel?.handleAgentFrame(msg),
-              unexpected => tab.agentPanel?.onLocalAgentDisconnect(unexpected)
+              msg => panel.handleAgentFrame(msg),
+              unexpected => panel.onLocalAgentDisconnect(unexpected)
             );
-            tab.agentPanel.setWebSocketSend((data: string) => {
-              tab.localAgentClient?.send(data);
-            });
+            tab.localAgentClient = client;
+            panel.setWebSocketSend(data => client.send(data));
           } else {
-            tab.agentPanel.setWebSocketSend((data: string) =>
-              tab.terminal.sendWebSocketMessage(data)
-            );
-            tab.terminal.setAgentFrameHandler((msg: any) => {
-              tab.agentPanel?.handleAgentFrame(msg);
-            });
+            panel.setWebSocketSend(data => tab.terminal.sendWebSocketMessage(data));
+            tab.terminal.setAgentFrameHandler(msg => panel.handleAgentFrame(msg));
           }
-          tab.agentPanel.setTerminalFillHandler(
+          panel.setTerminalFillHandler(
             () => ({
               label: this.getTerminalTargetLabel(tab),
               available: this.activeTabId === tab.id && tab.state === 'connected',
@@ -227,15 +230,15 @@ export class TabManager {
             }
           );
           // 互斥联动：Agent 打开前自动收起 SFTP 面板
-          tab.agentPanel.setBeforeShowHandler(() => {
+          panel.setBeforeShowHandler(() => {
             tab.sftpPanel?.hide();
           });
           // AgentPanel 展开/收起时触发终端重新适配尺寸
-          tab.agentPanel.setLayoutChangeHandler(() => tab.terminal.fit());
+          panel.setLayoutChangeHandler(() => tab.terminal.fit());
           this.updateSelectionAction(tab);
-          if (carryover?.wasVisible) tab.agentPanel.show();
+          if (carryover?.wasVisible) panel.show();
         }
-        if (resumed) tab.agentPanel?.resumeConnection();
+        if (resumeAgent) tab.agentPanel?.resumeConnection();
       }
     });
 
@@ -869,15 +872,27 @@ export class TabManager {
     if (termInfo) {
       if (tab.state === 'connected') {
         const local = LOCAL_APP || tab.hostInfo?.isLocal;
+        const direct = tab.terminal.getLocalSocket()?.smartRoute;
         const latencyItems: { label: string; quality: string }[] = [];
-        if (tab.cfLatency !== undefined) {
+        if (direct) {
+          // A MessagePort ping alone does not measure SSH roundtrip time.
+          if (tab.cfLatency === undefined) {
+            termInfo.textContent = t('routing.direct');
+            return;
+          }
+          const rtt = tab.cfLatency + (tab.wsLatency ?? 0);
+          latencyItems.push({
+            label: `${t('routing.direct')}: ${rtt}ms`,
+            quality: getNetworkQuality(rtt, 'ws'),
+          });
+        } else if (tab.cfLatency !== undefined) {
           latencyItems.push({
             label: local ? `${t('local.title')}: ${tab.cfLatency}ms` :
               `CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
             quality: getNetworkQuality(tab.cfLatency, 'cf'),
           });
         }
-        if (!local && tab.wsLatency !== undefined) {
+        if (!local && !direct && tab.wsLatency !== undefined) {
           latencyItems.push({
             label: `RTT: ${tab.wsLatency}ms`,
             quality: getNetworkQuality(tab.wsLatency, 'ws'),

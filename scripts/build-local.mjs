@@ -48,7 +48,8 @@ for (const chunk of ui.output) {
   }
   assets.set(name, chunk.type === 'chunk' ? chunk.code : chunk.source);
 }
-const engine = await build({ ...common, configFile: false, plugins: [offlineVersion], build: {
+const engine = await build({ ...common, configFile: false, plugins: [offlineVersion],
+  define: { __CLOUDSSH_LOCAL_ENGINE__: 'true' }, build: {
   write: false, target: 'es2022', minify: 'esbuild',
   rollupOptions: { input: join(root, 'src/local/engine.ts'), output: { format: 'iife', inlineDynamicImports: true } },
 } });

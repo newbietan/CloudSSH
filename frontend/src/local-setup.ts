@@ -74,7 +74,7 @@ class BridgedSubChannel implements SessionSocket {
   }
 }
 
-class BridgedLocalSocket implements SessionSocket {
+export class BridgedLocalSocket implements SessionSocket {
   readyState: number = WebSocket.OPEN;
   binaryType: BinaryType = 'arraybuffer';
   onopen: SessionSocket['onopen'] = null;
@@ -91,7 +91,8 @@ class BridgedLocalSocket implements SessionSocket {
 
   constructor(
     private readonly port: MessagePort,
-    private readonly onReleased: () => void
+    private readonly onReleased: () => void,
+    readonly smartRoute?: import('../../src/route-protocol').RouteIdentity
   ) {}
 
   get onmessage(): SessionSocket['onmessage'] {
@@ -137,7 +138,7 @@ class BridgedLocalSocket implements SessionSocket {
       return;
     }
     if (data.kind === 'failed') {
-      notify(t(localFailureKey(data.reason)), { variant: 'danger' });
+      if (!this.smartRoute) notify(t(localFailureKey(data.reason)), { variant: 'danger' });
       this.finishClose(1006);
       return;
     }
@@ -187,6 +188,10 @@ class BridgedLocalSocket implements SessionSocket {
     this.sendToHost({ kind: 'attach', channel: id });
     return sub;
   };
+
+  setAgentActive(active: boolean): void {
+    this.sendToHost({ kind: 'agent_activity', active });
+  }
 
   executeAgentCommand = (execId: string, command: string, timeout: number): Promise<LocalExecResult> => {
     if (this.closed || this.readyState !== WebSocket.OPEN) {

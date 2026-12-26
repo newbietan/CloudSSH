@@ -1,4 +1,4 @@
-// Lazy cloud orchestration WebSocket client for Local LAN AI Agent sessions.
+// Lazy cloud orchestration for LAN devices and direct cloud SSH sessions.
 // Only opens /api/agent/local when the user starts a run.
 // Executes approved SSH exec commands via the tab's browser-hosted local SessionSocket.
 
@@ -18,15 +18,15 @@ export class LocalAgentClient {
   ) {}
 
   send(raw: string): void {
-    if (this.disposed) return;
+    if (this.disposed || this.localSocket.readyState !== WebSocket.OPEN) return;
     let payload = raw;
     try {
       const msg = JSON.parse(raw) as Record<string, unknown>;
       if (msg?.type === 'agent_start') {
         msg.terminalSnapshot = this.readTerminal(200, 4000);
         payload = JSON.stringify(msg);
-      } else if (!this.ws) {
-        // A reset, stop or stale confirmation must never create a new Agent session.
+      } else if (!this.ws || (msg?.type === 'agent_confirm' && this.ws.readyState !== WebSocket.OPEN)) {
+        // Never create a session for a control frame or queue approvals across handshakes.
         return;
       } else if (msg?.type === 'agent_stop' && this.activeExecId) {
         this.localSocket.abortAgentExec?.(this.activeExecId);
@@ -49,11 +49,27 @@ export class LocalAgentClient {
   private ensureSocket(): void {
     const wsUrl = new URL('/api/agent/local', window.location.href);
     wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(wsUrl.toString());
+    const route = this.localSocket.smartRoute;
+    let socket: WebSocket;
+    try {
+      // The server selects only the public protocol name. Keep the session capability
+      // out of URLs and request logs.
+      if (route && !route.agentToken) throw new Error('Missing Agent capability');
+      socket = route
+        ? new WebSocket(wsUrl.toString(), ['cloudssh-agent-v1', `route.${route.agentToken}`])
+        : new WebSocket(wsUrl.toString());
+    } catch {
+      // Do not expose browser diagnostics that could contain protocol parameters.
+      this.queue = [];
+      this.onDisconnect(true);
+      return;
+    }
     this.ws = socket;
+    const connected = () => !this.disposed && this.ws === socket &&
+      socket.readyState === WebSocket.OPEN && this.localSocket.readyState === WebSocket.OPEN;
 
     socket.onopen = () => {
-      if (this.disposed || this.ws !== socket) {
+      if (!connected()) {
         socket.close(1000);
         return;
       }
@@ -63,11 +79,15 @@ export class LocalAgentClient {
     };
 
     socket.onmessage = event => {
-      if (this.disposed || this.ws !== socket || typeof event.data !== 'string') return;
+      if (!connected() || typeof event.data !== 'string') return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(event.data) as Record<string, unknown>;
       } catch {
+        return;
+      }
+      if (msg.type === 'agent_activity' && typeof msg.active === 'boolean') {
+        this.localSocket.setAgentActive?.(msg.active);
         return;
       }
       if (msg.type === 'agent_frame') {
@@ -103,8 +123,8 @@ export class LocalAgentClient {
           return;
         }
         void execute(execId, msg.command, timeout).then(result => {
-          if (this.activeExecId === execId) this.activeExecId = null;
-          if (this.disposed || this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+          if (!connected() || this.activeExecId !== execId) return;
+          this.activeExecId = null;
           socket.send(JSON.stringify({
             type: 'agent_tool_result',
             execId,
@@ -115,8 +135,8 @@ export class LocalAgentClient {
             error: result.error,
           }));
         }, error => {
-          if (this.activeExecId === execId) this.activeExecId = null;
-          if (this.disposed || this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+          if (!connected() || this.activeExecId !== execId) return;
+          this.activeExecId = null;
           socket.send(JSON.stringify({
             type: 'agent_tool_result',
             execId,
@@ -132,6 +152,7 @@ export class LocalAgentClient {
     socket.onclose = event => {
       if (this.disposed || this.ws !== socket) return;
       this.ws = null;
+      this.localSocket.setAgentActive?.(false);
       if (this.activeExecId) {
         this.localSocket.abortAgentExec?.(this.activeExecId);
         this.activeExecId = null;
@@ -149,6 +170,7 @@ export class LocalAgentClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.localSocket.setAgentActive?.(false);
     this.queue = [];
     if (this.activeExecId) {
       this.localSocket.abortAgentExec?.(this.activeExecId);

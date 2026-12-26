@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -45,13 +46,16 @@ type bridge struct {
 	stop     context.CancelFunc
 	slots    chan struct{}
 	dial     func(context.Context, string, string) (net.Conn, error)
+	lookup   func(context.Context, string, string) ([]netip.Addr, error)
+	measures []routeMeasure
 }
 
 func newBridge(dir string, stop context.CancelFunc) *bridge {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &bridge{dir: dir, stop: stop, sessions: ctx, revoke: cancel,
 		pending: make(map[string]*ecdsa.PublicKey), frames: make(map[string]time.Time),
-		slots: make(chan struct{}, 8), dial: (&net.Dialer{Timeout: 10 * time.Second}).DialContext}
+		lookup: (&net.Resolver{PreferGo: true, StrictErrors: true}).LookupNetIP,
+		slots:  make(chan struct{}, 8), dial: (&net.Dialer{Timeout: 10 * time.Second}).DialContext}
 }
 
 func secret() string {
@@ -143,9 +147,10 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.probe(w, r)
 		return
 	}
-	if r.Method == http.MethodGet && r.URL.Path != "/ssh" {
+	socket := r.URL.Path == "/ssh" || r.URL.Path == "/route-ssh"
+	if r.Method == http.MethodGet && !socket {
 		b.frameHeaders(h, r)
-		if (r.URL.Path == "/saved" || r.URL.Path == "/devices") && h.Get("X-Frame-Options") == "DENY" {
+		if frameOnly(r.URL.Path) && h.Get("X-Frame-Options") == "DENY" {
 			deny()
 			return
 		}
@@ -181,7 +186,7 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
-	if r.URL.Path == "/ssh" && r.Method == http.MethodGet {
+	if socket && r.Method == http.MethodGet {
 		select {
 		case b.slots <- struct{}{}:
 			defer func() { <-b.slots }()
@@ -189,7 +194,15 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		b.connect(w, r)
+		if r.URL.Path == "/route-ssh" {
+			b.routeSSH(w, r)
+		} else {
+			b.connect(w, r)
+		}
+		return
+	}
+	if r.Method == http.MethodPost && (r.URL.Path == "/route-allow" || r.URL.Path == "/route-revoke" || r.URL.Path == "/route-status") {
+		b.routePost(w, r)
 		return
 	}
 	if r.URL.Path != "/authorize" || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/octet-stream" {
@@ -207,7 +220,7 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func serveAsset(w http.ResponseWriter, path string) {
 	var mime string
 	switch {
-	case path == "/" || path == "/saved" || path == "/devices":
+	case path == "/" || path == "/route-approve" || frameOnly(path):
 		path = "/index.html"
 		mime = "text/html; charset=utf-8"
 	case strings.HasPrefix(path, "/assets/") && strings.HasSuffix(path, ".js"):
@@ -294,6 +307,10 @@ func (b *bridge) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	openRelay(ctx, ws, conn)
+}
+
+func openRelay(ctx context.Context, ws *websocket.Conn, conn net.Conn) {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	ws.SetReadLimit(32 * 1024)

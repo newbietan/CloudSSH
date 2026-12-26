@@ -1,5 +1,6 @@
 import { emptyAgentSessionState, MAX_AGENT_RESUME_CLIENT_BYTES } from '../agent-session-state';
 import { isHostKeyFingerprint } from '../known-hosts-schema';
+import { LOCAL_AGENT_LEASE_MS } from '../local-protocol';
 import { MCP_CONTEXT_TTL_MS } from '../mcp-schema';
 import {
   type CipherSpec,
@@ -152,7 +153,14 @@ export function terminalPong(id: unknown): string {
 /** Browser sockets and headless operation sinks share only lifecycle notifications. */
 export type SSHSessionClient = Pick<WebSocket, 'send' | 'close' | 'readyState'>;
 
+// Replaced only in the standalone engine build, never selected from client data.
+declare const __CLOUDSSH_LOCAL_ENGINE__: boolean;
+
 export interface SSHSessionOptions {
+  /** Isolated public route: obtain a single userauth packet bound to the verified first KEX. */
+  routeAuthentication?: (proof: {
+    hostKey: Uint8Array; signature: Uint8Array; hash: Uint8Array; algorithms: string[];
+  }) => Promise<Uint8Array>;
   /** Optional first-contact gate, after signature verification but before user authentication. */
   confirmFirstHostKey?: (fingerprint: string, keyType: string) => Promise<boolean>;
   /** Tunnel hops authenticate without allocating a PTY, Shell, SFTP, or Agent. */
@@ -184,6 +192,9 @@ export class SSHSession {
   private mcpContextExpiresAt = 0;
   private sftpWs: SSHSessionClient | null = null;
   private readonly confirmFirstHostKey?: SSHSessionOptions['confirmFirstHostKey'];
+  private readonly routeAuthentication?: SSHSessionOptions['routeAuthentication'];
+  private routeHostProof?: { hostKey: Uint8Array; signature: Uint8Array };
+  private routePacket?: Uint8Array;
   private socket: any;
   private config: SSHConnectionConfig;
   private sftpAttachUrl?: string;
@@ -291,6 +302,7 @@ export class SSHSession {
   // Agent integration
   private terminalContext: TerminalContext = new TerminalContext();
   private agentCore: AgentCore | null = null;
+  private localAgentActiveUntil = 0;
   private activeExecChannels: Map<number, AgentExecChannel> = new Map();
   private directTcpipStreams: Map<number, DirectTcpipStream> = new Map();
   private pendingDirectTcpip: Map<
@@ -382,6 +394,7 @@ export class SSHSession {
     this.openShellOnAuth = options.openShellOnAuth !== false;
     this.ownsWebSocket = options.ownsWebSocket !== false;
     this.confirmFirstHostKey = options.confirmFirstHostKey;
+    this.routeAuthentication = options.routeAuthentication;
     this.allowKeyboardInteractive = options.allowKeyboardInteractive !== false;
     this.allowHostKeyMutation = options.allowHostKeyMutation !== false &&
       config.sessionPolicy?.allowHostKeyMutation !== false;
@@ -997,7 +1010,10 @@ export class SSHSession {
       }
       if (this.idleTimeoutMs > 0 && this.isReady() && this.ownsWebSocket && !this.isDetached()) {
         // AI Agent 执行保护：只要 Agent 仍处于运行状态，视作用户委托任务进行中，自动维持连接
-        if (this.agentCore?.getStatus() === 'running' && !this.pendingAgentConfirmation) {
+        if (
+          (this.agentCore?.getStatus() === 'running' && !this.pendingAgentConfirmation) ||
+          Date.now() < this.localAgentActiveUntil
+        ) {
           this.recordUserActivity();
           return;
         }
@@ -1371,6 +1387,7 @@ export class SSHSession {
 
       if (!this.sessionID) {
         this.sessionID = H;
+        if (this.routeAuthentication) this.routeHostProof = { hostKey, signature };
         this.sendDebug('Session ID set');
       }
 
@@ -1577,13 +1594,34 @@ export class SSHSession {
   }
 
   private async authenticate(): Promise<void> {
+    if (this.routeAuthentication) {
+      if (!this.routeHostProof || !this.sessionID || !this.config.expectedFingerprint) {
+        throw new Error('Missing authenticated route');
+      }
+      const proof = this.routeHostProof;
+      this.routeHostProof = undefined;
+      const packet = await this.routeAuthentication({
+        ...proof, hash: this.sessionID, algorithms: this.serverSigAlgs,
+      });
+      if (this.closed) { packet.fill(0); return; }
+      this.routePacket = packet;
+    }
     // RFC 4252 §5.2: ask the server which methods may continue before
     // sending a password or signature. This avoids wasting a credential
     // attempt on hosts such as Serv00 that expose password verification only
     // through keyboard-interactive.
     this.activeAuthMethod = 'none';
     this.attemptedAuthMethods.add('none');
-    await this.sendEncrypted(SSHAuth.buildNoneAuthRequest(this.config.username));
+    if (this.routeAuthentication && this.config.authMethod === 'none') await this.sendRoutePacket();
+    else await this.sendEncrypted(SSHAuth.buildNoneAuthRequest(this.config.username));
+  }
+
+  private async sendRoutePacket(): Promise<void> {
+    const packet = this.routePacket;
+    this.routePacket = undefined;
+    if (!packet) throw new Error('Missing route authentication packet');
+    try { await this.sendEncrypted(packet); }
+    finally { packet.fill(0); }
   }
 
   private canUseAuthMethod(method: ActiveAuthMethod): boolean {
@@ -1595,7 +1633,7 @@ export class SSHSession {
       case 'publickey':
         return (
           this.config.authMethod === 'publickey' &&
-          Boolean(this.config.privateKey && this.sessionID)
+          Boolean((this.config.privateKey || this.routePacket) && this.sessionID)
         );
       case 'password':
         if (this.config.authMethod === 'publickey') {
@@ -1616,6 +1654,12 @@ export class SSHSession {
       return false;
     }
 
+    if (this.routeAuthentication && method === this.config.authMethod && method !== 'none') {
+      this.activeAuthMethod = method;
+      this.attemptedAuthMethods.add(method);
+      await this.sendRoutePacket();
+      return true;
+    }
     let authRequest: Uint8Array;
     switch (method) {
       case 'none':
@@ -1737,6 +1781,8 @@ export class SSHSession {
         break;
 
       case SSH_MSG_USERAUTH_SUCCESS:
+        this.routePacket?.fill(0);
+        this.routePacket = undefined;
         this.clearPendingAuthChallenge();
         this.activeAuthMethod = null;
         this.clearCredentials();
@@ -3084,6 +3130,8 @@ export class SSHSession {
     requestId?: string,
     resumeContext?: string
   ): Promise<void> {
+    // The isolated engine only owns SSH exec. AgentCore and memory stay in the DO.
+    if (typeof __CLOUDSSH_LOCAL_ENGINE__ !== 'undefined' && __CLOUDSSH_LOCAL_ENGINE__) return;
     if (this.config.sessionPolicy?.source === 'share') {
       this.sendAgentFrame({
         type: 'agent_frame',
@@ -3231,6 +3279,8 @@ export class SSHSession {
     userId: string,
     githubId: string
   ): Promise<{ base_url: string; model: string; api_key: string } | null> {
+    // The standalone bundle retains class methods even when their callers are removed.
+    if (typeof __CLOUDSSH_LOCAL_ENGINE__ !== 'undefined' && __CLOUDSSH_LOCAL_ENGINE__) return null;
     if (!this.env) return null;
     try {
       const stub = this.env.USER_DB.get(this.env.USER_DB.idFromName(githubId));
@@ -3497,6 +3547,15 @@ export class SSHSession {
     return (this.state === 'ready' || this.state === 'rekey') && !this.closed;
   }
 
+  /** Called only by the local engine bridge, never by a terminal WebSocket message. */
+  public setLocalAgentActive(active: boolean): void {
+    if (!this.isReady() || !this.idleTimeoutMs) return;
+    const now = Date.now();
+    // Start a fresh idle budget once on entering confirmation or finishing a run.
+    if (active || this.localAgentActiveUntil > now) this.recordUserActivity();
+    this.localAgentActiveUntil = active ? now + LOCAL_AGENT_LEASE_MS : 0;
+  }
+
   /** 刷新最后一次用户交互活动时间戳（仅由键盘输入、窗口调整、SFTP、Agent 等主动操作触发） */
   public recordUserActivity(): void {
     this.lastUserActivityAt = Date.now();
@@ -3616,6 +3675,8 @@ export class SSHSession {
   close(normal: boolean = false): void {
     if (this.closed) return;
     this.closed = true;
+    this.routePacket?.fill(0);
+    this.routePacket = undefined;
     this.packetParser.clear();
     this.versionRawBuffer = new Uint8Array(0);
     this.versionPreambleBytes = 0;
@@ -3660,6 +3721,7 @@ export class SSHSession {
       this.sftpHandler = null;
     }
     // Cleanup agent
+    this.localAgentActiveUntil = 0;
     this.agentCore?.agentAbort('connection_closed');
     this.agentCore = null;
     for (const [, execCh] of this.activeExecChannels) {

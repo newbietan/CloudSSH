@@ -53,12 +53,12 @@ interface StoredKeyPair {
   privateKey: CryptoKey;
 }
 
-async function loadOrCreateKeyPair(): Promise<StoredKeyPair> {
+export async function loadOrCreateKeyPair(id = KEY_RECORD_ID): Promise<StoredKeyPair> {
   const db = await openDatabase();
   try {
     const existing = await new Promise<StoredKeyPair | undefined>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(KEY_RECORD_ID);
+      const req = tx.objectStore(STORE_NAME).get(id);
       req.onsuccess = () => resolve(req.result as StoredKeyPair | undefined);
       req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
     });
@@ -72,7 +72,7 @@ async function loadOrCreateKeyPair(): Promise<StoredKeyPair> {
     ]);
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(keyPair, KEY_RECORD_ID);
+      tx.objectStore(STORE_NAME).put(keyPair, id);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
       tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'));

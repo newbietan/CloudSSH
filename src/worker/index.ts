@@ -38,6 +38,8 @@ import { bindingAllows, bindingDigest, currentAdminBinding, loadAdminBinding } f
 import { ADMIN_BINDING_ROUTE, canBindAdminGitHub, handleAdminBinding, handleAdminBindingCallback, isAdminBindingCallback } from './admin-binding';
 import { createHtmlResponse } from './html-cache';
 import { servePwaAsset } from './pwa';
+import { parseIdleTimeout } from './idle-timeout';
+import { measureWorkerRoute } from './route-measure';
 import { handleVersionCheck } from './version-check';
 import { handleCloudflareSshCaSign } from './cf-ssh-ca';
 import { handleRdp, isRdpRoute, type RdpAssets } from './rdp-routes';
@@ -496,6 +498,7 @@ export default {
 // ==================== Server management routes ====================
 
 async function handleServersRoute(request: Request, url: URL, env: Env): Promise<Response> {
+  const receivedAt = Date.now();
   // 认证检查
   const user = await getAuthenticatedUser(request, env);
   if (!user) {
@@ -503,6 +506,32 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
   }
 
   const stub = getUserDBStub(env, await userDbRouteKey(user));
+
+  const route = /^\/api\/servers\/([1-9]\d*)\/route$/.exec(url.pathname);
+  if (route && request.method === 'POST') {
+    if (url.protocol !== 'https:' || request.headers.get('Origin') !== url.origin ||
+        request.headers.get('Content-Type') !== 'application/json') return new Response(null, { status: 403 });
+    const input = await readRouteBody(request);
+    if (!input || !['enroll', 'activate', 'revoke', 'dial', 'authenticate', 'measure', 'measurePair', 'release'].includes(input.action)) {
+      return new Response(null, { status: 400 });
+    }
+    const client = request.headers.get('CF-Connecting-IP');
+    if (client && getRateLimitRetryAfter(`route:${input.action}:${client}`)) return new Response(null, { status: 429 });
+    const owner = await routeOwner(request, user, env);
+    const result = await stub.fetch(new Request('https://internal/internal/route', {
+      method: 'POST', body: JSON.stringify({ site: url.origin, owner, userId: user.id, serverId: Number(route[1]), input }),
+    }));
+    const headers = { 'Cache-Control': 'no-store' };
+    if (!result.ok) return new Response(null, { status: result.status, headers });
+    if (input.action === 'measurePair') {
+      const target = await result.json<{host:string;port:number;locationHint?:string}>();
+      const sample = await measureWorkerRoute(env, target);
+      return Response.json({ sample, processingMs: Date.now() - receivedAt }, { headers });
+    }
+    const value = await result.json<Record<string, unknown>>();
+    if (input.action === 'dial') value.idleMs = parseIdleTimeout(env.IDLE_TIMEOUT);
+    return Response.json(value, { headers });
+  }
 
   // GET /api/servers
   if (url.pathname === '/api/servers' && request.method === 'GET') {
@@ -1800,6 +1829,31 @@ const sessionUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12
 const sessionUuidPattern = new RegExp(`^${sessionUuid}$`);
 const sshSessionNamePattern = new RegExp(`^(?:session:\\d{1,16}:|share-session:)${sessionUuid}$`);
 
+async function readRouteBody(request: Request) {
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const decoder = new TextDecoder();
+  let text = '';
+  let remaining = 128 * 1024;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      remaining -= value.length;
+      if (remaining < 0) { void reader.cancel(); return null; }
+      text += decoder.decode(value, { stream: true });
+    }
+    const body = JSON.parse(text + decoder.decode());
+    return typeof body?.action === 'string' ? body as { action: string } : null;
+  } catch { return null; }
+}
+
+async function routeOwner(request: Request, user: UserInfo, env: Env) {
+  const mode = resolveAuthMode(env, request);
+  const session = mode === 'cf_access' ? '' : parseCookies(request).session;
+  return bindingDigest(JSON.stringify([mode, await userDbRouteKey(user), session]));
+}
+
 async function handleLocalAgentConnection(request: Request, env: Env): Promise<Response> {
   const upgradeHeader = request.headers.get('Upgrade');
   if (upgradeHeader !== 'websocket') {
@@ -1828,6 +1882,23 @@ async function handleLocalAgentConnection(request: Request, env: Env): Promise<R
   const headers = new Headers(request.headers);
   headers.delete('x-ssh-config');
   headers.delete('x-share-device-key');
+  headers.delete('x-agent-server-id');
+  headers.delete('x-agent-session-id');
+  const protocols = headers.get('Sec-WebSocket-Protocol');
+  if (url.search) return new Response(null, { status: 400 });
+  if (protocols !== null) {
+    const agentToken = /^cloudssh-agent-v1,\s*route\.([\w-]{43})$/.exec(protocols)?.[1];
+    if (url.protocol !== 'https:' || !agentToken) return new Response(null, { status: 403 });
+    const result = await getUserDBStub(env, routeKey).fetch(new Request('https://internal/internal/route', {
+      method: 'POST', body: JSON.stringify({ site: url.origin, owner: await routeOwner(request, user, env),
+        userId: user.id, input: { action: 'agent', agentToken } }),
+    }));
+    if (!result.ok) return new Response(null, { status: 403 });
+    const {serverId, sessionId} = await result.json<{serverId:number;sessionId:string}>();
+    headers.set('x-agent-server-id', String(serverId));
+    headers.set('x-agent-session-id', sessionId);
+    headers.set('Sec-WebSocket-Protocol', 'cloudssh-agent-v1');
+  }
   headers.set('x-agent-user-id', String(user.id));
   headers.set('x-agent-route-key', routeKey);
   return doStub.fetch(new Request(url.toString(), { headers }));

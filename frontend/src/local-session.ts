@@ -67,7 +67,9 @@ export interface SessionSocket {
   close(code?: number, reason?: string): void;
   openSftp?: () => SessionSocket;
   isLocal?: boolean;
+  smartRoute?: import('../../src/route-protocol').RouteIdentity;
   detectOS?: OSProbe;
+  setAgentActive?: (active: boolean) => void;
   executeAgentCommand?: (execId: string, command: string, timeout: number) => Promise<LocalExecResult>;
   abortAgentExec?: (execId: string) => void;
 }
@@ -310,6 +312,8 @@ export function startBridgedLocalSession(
             worker.postMessage({ kind: 'send', channel: data.channel, data: data.data });
           } else if (data.kind === 'attach' || data.kind === 'close') {
             worker.postMessage({ kind: data.kind, channel: data.channel });
+          } else if (data.kind === 'agent_activity' && typeof data.active === 'boolean') {
+            worker.postMessage({ kind: 'agent_activity', active: data.active });
           } else if (data.kind === 'agent_exec') {
             worker.postMessage({
               kind: 'agent_exec', execId: data.execId, command: data.command, timeout: data.timeout,
@@ -609,7 +613,7 @@ export function localSocket(host: string, port: number): SessionSocket {
       return;
     }
     if (data.kind === 'os_detected') return probe.finish(data.os);
-    if (data.kind === 'agent_exec_result') return;
+    if (!('channel' in data)) return;
     const socket = channels.get(data.channel);
     if (!socket) return;
     if (data.kind === 'open') {

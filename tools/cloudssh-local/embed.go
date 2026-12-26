@@ -90,13 +90,17 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		h.Set("X-CloudSSH-Session", "single-use")
 		h.Set("X-CloudSSH-Vault", "v1")
 		h.Set("X-CloudSSH-Credentials", "browser-key")
-		h.Set("X-CloudSSH-Features", "early-pong device-cards device-edit unified-tabs")
+		h.Set("X-CloudSSH-Features", "early-pong device-cards device-edit unified-tabs smart-route-v1")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func frameOnly(path string) bool {
+	return path == "/saved" || path == "/devices" || path == "/route"
+}
+
 func (b *bridge) frameHeaders(h http.Header, r *http.Request) {
-	if (r.URL.Path != "/" && r.URL.Path != "/saved" && r.URL.Path != "/devices") || r.Header.Get("Sec-Fetch-Dest") != "iframe" {
+	if (r.URL.Path != "/" && !frameOnly(r.URL.Path)) || r.Header.Get("Sec-Fetch-Dest") != "iframe" {
 		return
 	}
 	site, ok := strings.CutSuffix(r.Referer(), "/")

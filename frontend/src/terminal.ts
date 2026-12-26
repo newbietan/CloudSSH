@@ -68,6 +68,11 @@ export interface SSHHostInfo {
   serverId?: number;
   /** Cloudflare Zero Trust SSH CA 团队标识（用于断线重连或克隆时重新签发短期证书） */
   cfSshCaTeam?: string | null;
+  routeObserver?: {
+    rtt(ms: number): void;
+    failure(): void;
+    transfer(bytes: number, ms: number, direction: 'upload' | 'download'): void;
+  };
   /** 是否为通过本地组件桥接的局域网 SSH 会话 */
   isLocal?: boolean;
 }
@@ -1124,7 +1129,9 @@ export class SSHTerminal {
     this.shareResumeDeadline = null;
     this.shareResumeChallengeMissing = false;
     this.sessionRequiresDeviceSig = false;
-    this.canReconnect = Boolean(this.reconnectWebSocketFactory) && !options.verifyLegacyRsa;
+    // A direct socket is handed off before SSH userauth. No automatic second
+    // login is allowed unless this exact transport reached shell_ready.
+    this.canReconnect = Boolean(this.reconnectWebSocketFactory) && !options.verifyLegacyRsa && !ws.smartRoute;
     this.sessionReady = false;
     this.ws = ws;
     ws.binaryType = 'arraybuffer';
@@ -1136,7 +1143,7 @@ export class SSHTerminal {
 
     const handleOpen = () => {
       if (ws !== this.ws) return;
-      this.terminal.writeln(`\x1b[32m[+] ${t(ws.isLocal ? 'local.title' : 'terminal.wsAuthenticating')}\x1b[0m`);
+      this.terminal.writeln(`\x1b[32m[+] ${t(ws.isLocal && !ws.smartRoute ? 'local.title' : 'terminal.wsAuthenticating')}\x1b[0m`);
       this.sendResize();
       this.startHeartbeat();
     };
@@ -1261,7 +1268,9 @@ export class SSHTerminal {
                 this.sessionReady = true;
                 this.reconnectAttempts = 0;
                 if (!wasReady) {
-                  if (verifyLegacyRsa) this.canReconnect = Boolean(this.lastConfig || this.reconnectWebSocketFactory);
+                  if (verifyLegacyRsa || socket.smartRoute) {
+                    this.canReconnect = Boolean(this.lastConfig || this.reconnectWebSocketFactory);
+                  }
                   this.enableRemoteCopy(socket);
                   this.onSessionReady?.(false);
                   if (msg.event === 'shell_ready' && onFirstShellReady) {
@@ -1309,6 +1318,9 @@ export class SSHTerminal {
             case 'rtt':
               this.cfLatency = msg.latency;
               this.cfColo = msg.colo;
+              if (this.sessionReady && this.wsLatency !== null && !document.hidden) {
+                this.lastHostInfo?.routeObserver?.rtt(msg.latency + this.wsLatency);
+              }
               this.onLatencyUpdated?.(this.cfLatency, this.cfColo, this.wsLatency);
               break;
             case 'os_detected':
@@ -1341,6 +1353,7 @@ export class SSHTerminal {
       this.remoteCopy = null;
       this.setMobileSelectionMode(false);
       this.stopHeartbeat();
+      if (event.code !== 1000 && this.sessionReady) this.lastHostInfo?.routeObserver?.failure();
       this.sessionReady = false;
       this.terminal.writeln(
         `\x1b[33m[*] ${t('terminal.connectionClosed', { code: event.code })}\x1b[0m`
@@ -1700,6 +1713,7 @@ export class SSHTerminal {
       reason: 'Heartbeat timeout',
       wasClean: false,
     });
+    if (this.sessionReady) this.lastHostInfo?.routeObserver?.failure();
     const willReconnect = this.hasReconnectStrategy();
     this.onSessionClosed?.(event, willReconnect);
     this.resetActiveConnection();

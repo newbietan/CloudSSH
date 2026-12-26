@@ -8,9 +8,10 @@ import { loadKnownHost } from './known-hosts';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
-import { initLocalFrame, LOCAL_APP } from './local-session';
+import { initLocalFrame, LOCAL_APP, type SessionSocket } from './local-session';
 import { savedLogin, showLocalInventory } from './local-device-form';
 import { registerLocalSessionHandler } from './local-setup';
+import { initRouteFrame } from './route-frame';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
 import { ServerList } from './server-list';
@@ -132,16 +133,12 @@ function getTabManager(): TabManager {
         return;
       }
       try {
-        const ws = await requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam);
+        const route = await serverList?.duplicateRoute(serverId);
+        const ws = route?.socket ?? await requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam);
+        const hostInfo = { ...tab.hostInfo!, routeObserver: route?.routeObserver };
         // A new transfer or account/tab teardown may have happened during token acquisition.
         if (!tab.containerEl.isConnected) { ws.close(1000); return; }
-        getTabManager().runAfterTransferConfirmation(() => {
-          const { terminal } = showTerminalWithNewTab(tab.label, tab.hostInfo);
-          terminal.mount();
-          const reconnectFactory: ReconnectWebSocketFactory = (retry) =>
-            requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam, retry);
-          terminal.connectWithWebSocket(ws, tab.hostInfo, { reconnectFactory });
-        }, undefined, () => ws.close(1000));
+        showTerminalFromServer(ws, tab.label, hostInfo);
       } catch (e) {
         notify(e instanceof Error ? e.message : String(e), { variant: 'danger' });
       }
@@ -410,9 +407,7 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
       showAuthSection();
     },
     // onConnect 回调 — 在当前页面创建新标签
-    (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => {
-      showTerminalFromServer(wsUrl, serverName, hostInfo);
-    },
+    showTerminalFromServer,
     config, async (row, signal) => {
       const login = await savedLogin(row);
       if (!login || signal.aborted || !isLoggedIn) return;
@@ -504,8 +499,8 @@ function showTerminalWithNewTab(
   return { tab, terminal: tab.terminal };
 }
 
-function showTerminalFromServer(wsUrl: string, serverName: string, hostInfo?: SSHHostInfo): void {
-  if (!validateWsUrl(wsUrl)) {
+function showTerminalFromServer(connection: string | SessionSocket, serverName: string, hostInfo?: SSHHostInfo): void {
+  if (typeof connection === 'string' && !validateWsUrl(connection)) {
     notify(t('server.invalidWs'), {
       title: t('server.connectFailed'),
       variant: 'danger',
@@ -513,18 +508,24 @@ function showTerminalFromServer(wsUrl: string, serverName: string, hostInfo?: SS
     return;
   }
 
-  const { terminal } = showTerminalWithNewTab(serverName, hostInfo);
-
-  terminal.mount();
-
-  // 通过 wsUrl（含 one-time-token）建立连接
-  const ws = new WebSocket(wsUrl);
-  ws.binaryType = 'arraybuffer';
-  const serverId = hostInfo?.serverId;
-  const reconnectFactory: ReconnectWebSocketFactory | undefined = serverId
-    ? (retry) => requestSavedServerWebSocket(serverId, hostInfo?.cfSshCaTeam, retry)
-    : undefined;
-  terminal.connectWithWebSocket(ws, hostInfo, { reconnectFactory });
+  // The picker may no longer be visible by the time a route/ticket is ready.
+  // Never hide an active transfer without checking again at tab activation.
+  getTabManager().runAfterTransferConfirmation(() => {
+    const ws = typeof connection === 'string' ? new WebSocket(connection) : connection;
+    const { terminal } = showTerminalWithNewTab(serverName, hostInfo);
+    terminal.mount();
+    const serverId = hostInfo?.serverId;
+    // After a dropped direct shell its path is cooling down. A fresh Worker
+    // ticket is required; never attempt to resume a local transport in a DO.
+    const reconnectFactory: ReconnectWebSocketFactory | undefined = serverId && hostInfo
+      ? async retry => {
+          const socket = await requestSavedServerWebSocket(serverId, hostInfo.cfSshCaTeam, retry);
+          hostInfo.routeObserver = serverList?.workerObserver(serverId);
+          return socket;
+        }
+      : undefined;
+    terminal.connectWithWebSocket(ws, hostInfo, { reconnectFactory });
+  }, undefined, () => { if (typeof connection !== 'string') connection.close(1000); });
 }
 
 function showSharedTerminal(claim: ClaimedShare): void {
@@ -1042,6 +1043,12 @@ function finishAppLoading(): void {
 }
 
 async function init(): Promise<void> {
+  if (LOCAL_APP && (location.pathname === '/route' || location.pathname === '/route-approve')) {
+    initI18n();
+    restoreTheme();
+    initRouteFrame();
+    return;
+  }
   if (LOCAL_APP && location.pathname === '/saved') {
     initI18n();
     restoreTheme();

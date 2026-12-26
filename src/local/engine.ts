@@ -1,4 +1,6 @@
-// Built only into CloudSSH Local. No Worker API, cloud identity or cloud connection fallback.
+// Built only into CloudSSH Local. No cloud fetch, AI API keys or transport fallback.
+import { makeRouteRecipient, openRoutePacket, routeEncode, type RouteBox } from '../route-auth';
+import { normalizeHostKeyType } from '../ssh/algorithms';
 import { LOCAL_ORIGIN, localAddress, type LocalEvent, type LocalRequest } from '../local-protocol';
 import { isRestrictedTcpPort } from '../tcp-port-policy';
 import type { SSHConnectionConfig } from '../types';
@@ -59,13 +61,18 @@ function confirmFirstHostKey(fingerprint: string, keyType: string): Promise<bool
   });
 }
 
-function open(config: SSHConnectionConfig): void {
-  const { host, port } = config;
-  if (localAddress(host) !== host || !Number.isInteger(port) || port < 1 || port > 65535 ||
-      isRestrictedTcpPort(port)) return fail('target');
+type RouteStart = Extract<LocalRequest, { kind: 'route_ticket' }>;
+let acceptRoute: ((request: RouteStart) => void) | undefined;
+let acceptPacket: ((box: RouteBox) => void) | undefined;
+
+function open(config?: SSHConnectionConfig): void {
+  const direct = !config;
+  let authorization: RouteStart | undefined;
+  if (config && (localAddress(config.host) !== config.host || !Number.isInteger(config.port) ||
+      config.port < 1 || config.port > 65535 || isRestrictedTcpPort(config.port))) return fail('target');
   // This entry is typechecked with the shared Worker sources. The browser additionally
   // exposes outbound queue size on its standard WebSocket.
-  const ws = new WebSocket(`${LOCAL_ORIGIN.replace('http:', 'ws:')}/ssh`) as WebSocket & {
+  const ws = new WebSocket(`${LOCAL_ORIGIN.replace('http:', 'ws:')}/${direct ? 'route-ssh' : 'ssh'}`) as WebSocket & {
     readonly bufferedAmount: number;
   };
   ws.binaryType = 'arraybuffer';
@@ -122,17 +129,48 @@ function open(config: SSHConnectionConfig): void {
     if (closed) return;
     if (state === 'challenge' && typeof data === 'string') {
       state = 'signing';
-      sign = proof => {
-        sign = undefined;
-        state = 'connecting';
-        ws.send(JSON.stringify({ host, port, proof }));
-      };
+      if (direct) {
+        acceptRoute = request => {
+          acceptRoute = undefined;
+          const { target, ticket, keyType } = request;
+          if (target.purpose !== 'dial' || target.nonce !== data) return fail('denied');
+          authorization = request;
+          config = {
+            host: target.host, port: target.port, username: target.username, password: '',
+            authMethod: target.authMethod, expectedFingerprint: target.fingerprint,
+            expectedHostKeyType: normalizeHostKeyType(keyType), cols: 80, rows: 24,
+          };
+          state = 'connecting';
+          ws.send(JSON.stringify(ticket));
+        };
+      } else {
+        sign = proof => {
+          sign = undefined;
+          state = 'connecting';
+          ws.send(JSON.stringify({ host: config!.host, port: config!.port, proof }));
+        };
+      }
       post({ kind: 'sign', nonce: data });
     } else if (state === 'connecting' && data === 'open') {
       clearTimeout(timeout);
       state = 'ready';
+      if (!config || (direct && !authorization)) return fail('denied');
+      if (direct) post({ kind: 'route_connected' });
       session = new SSHSession(sink(0), socket, config, false, 'local:sftp', undefined, undefined,
-        undefined, { confirmFirstHostKey, colo: 'LAN' });
+        undefined, authorization ? {
+          colo: 'DIRECT', idleTimeoutMs: authorization.idleMs,
+          routeAuthentication: async ({ hostKey, signature, hash, algorithms }) => {
+            const keys = await makeRouteRecipient();
+            const box = await new Promise<RouteBox>(resolve => {
+              acceptPacket = resolve;
+              post({ kind: 'route_proof', proof: {
+                recipient: keys.recipient, hostKey: routeEncode(hostKey), signature: routeEncode(signature),
+                hash: routeEncode(hash), algorithms,
+              } });
+            });
+            return openRoutePacket(box, keys, authorization!.ticket.signature);
+          },
+        } : { confirmFirstHostKey, colo: 'LAN' });
       void session.startHandshake().catch(() => fail('ssh_handshake'));
     } else if (state === 'ready' && data instanceof ArrayBuffer && data.byteLength <= 32768 && queue.length < 16) {
       queue.push(new Uint8Array(data));
@@ -144,6 +182,11 @@ function open(config: SSHConnectionConfig): void {
 async function receive(message: LocalRequest): Promise<void> {
   if (closed) return;
   switch (message.kind) {
+    case 'route_begin':
+      if (!started) { started = true; open(); }
+      break;
+    case 'route_ticket': acceptRoute?.(message); break;
+    case 'route_auth': acceptPacket?.(message.box); acceptPacket = undefined; break;
     case 'proof': sign?.(message.proof); break;
     case 'trust': trust?.(message.approved); break;
     case 'detect_os': {
@@ -175,6 +218,9 @@ async function receive(message: LocalRequest): Promise<void> {
         session?.detachSFTPWebSocket(attachment.client);
         attachment = undefined;
       }
+      break;
+    case 'agent_activity':
+      if (typeof message.active === 'boolean') session?.setLocalAgentActive(message.active);
       break;
     case 'agent_exec_abort':
       if (activeAgentExec && (!message.execId || activeAgentExec.execId === message.execId)) {

@@ -79,7 +79,7 @@ func TestFramePermission(t *testing.T) {
 	for _, name := range []string{site, "https://second.test", "http://localhost:8787"} {
 		h := request("HEAD", "/", name, "empty")
 		if h.Get("X-CloudSSH-Local") != "embed-v1" || h.Get("X-CloudSSH-Session") != "single-use" || h.Get("X-CloudSSH-Vault") != "v1" ||
-			h.Get("X-CloudSSH-Credentials") != "browser-key" || h.Get("X-CloudSSH-Features") != "early-pong device-cards device-edit unified-tabs" ||
+			h.Get("X-CloudSSH-Credentials") != "browser-key" || h.Get("X-CloudSSH-Features") != "early-pong device-cards device-edit unified-tabs smart-route-v1" ||
 			!strings.Contains(h.Get("Access-Control-Expose-Headers"), "X-CloudSSH-Features") {
 			t.Fatal("unavailable", name)
 		}
@@ -112,6 +112,37 @@ func TestFramePermission(t *testing.T) {
 		}
 		if !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors "+want+";") {
 			t.Fatal("frame policy", tc)
+		}
+	}
+}
+
+func TestRouteFrameBoundary(t *testing.T) {
+	const site = "https://cloudssh.test"
+	b := newBridge(t.TempDir(), nil)
+	defer b.revoke()
+	request := func(method, path, dest string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, nil)
+		r.Host = address
+		r.Header.Set("Origin", site)
+		r.Header.Set("Referer", site+"/")
+		r.Header.Set("Sec-Fetch-Dest", dest)
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, r)
+		return w
+	}
+	if request("GET", "/route", "iframe").Code != 403 || request("HEAD", "/", "empty").Code != 204 || request("GET", "/route", "document").Code != 403 {
+		t.Fatal("route must require a probe and an iframe")
+	}
+	// Before the offline build the embedded index may not exist yet.
+	assetCode := request("GET", "/", "document").Code
+	frame := request("GET", "/route", "iframe")
+	if frame.Code != assetCode || !strings.Contains(frame.Header().Get("Content-Security-Policy"), "frame-ancestors "+site+";") || frame.Header().Get("X-Frame-Options") != "" {
+		t.Fatal("route frame not isolated to probe site")
+	}
+	for _, dest := range []string{"document", "iframe"} {
+		approval := request("GET", "/route-approve", dest)
+		if approval.Code != assetCode || !strings.Contains(approval.Header().Get("Content-Security-Policy"), "frame-ancestors 'none';") || approval.Header().Get("X-Frame-Options") != "DENY" {
+			t.Fatal("approval permitted framing")
 		}
 	}
 }

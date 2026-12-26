@@ -31,6 +31,8 @@ import { requestCloudflareSshCertificate } from './cf-ssh-ca';
 import { populateRegionSelect, regionLabel } from './regions';
 import { ShareManager } from './share-manager';
 import type { SSHHostInfo } from './terminal';
+import type { SessionSocket } from './local-session';
+import { SmartRouting } from './smart-routing';
 import { confirmAction, notify } from './ui-feedback';
 import {
   formatCompactTimestamp,
@@ -243,7 +245,8 @@ export class ServerList {
   private checkingOwner = false;
   private retryOwnerCheck = false;
   private onLogout: () => void;
-  private onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void;
+  private readonly routing?: SmartRouting;
+  private onConnect: (connection: string | SessionSocket, serverName: string, hostInfo?: SSHHostInfo) => void;
   private editingServerId: number | null = null;
   private editingOriginalAuthMethod: ServerConfig['auth_method'] | null = null;
   private editingOriginalCredentialId: number | null = null;
@@ -275,12 +278,14 @@ export class ServerList {
   constructor(
     user: UserInfo,
     onLogout: () => void,
-    onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void,
+    onConnect: (connection: string | SessionSocket, serverName: string, hostInfo?: SSHHostInfo) => void,
     config: AppConfig,
     onBrowserConnect: (row: SavedDevice, signal: AbortSignal) => Promise<void>,
     private readonly openRdp?: (id: string) => void,
   ) {
     this.user = user;
+    this.routing = SmartRouting.create(`${config.authMode}:${serverOwnerKey(user)}:${user.id}`,
+      () => this.servers, this.modalEvents.signal);
     this.browserDevices = new BrowserDevices(this.modalEvents.signal, () => {
       this.currentPage = 1;
       this.renderServerGrid();
@@ -787,6 +792,7 @@ export class ServerList {
           return;
         }
         this.servers = rows.map(server => ({ ...server, tags: Array.isArray(server.tags) ? server.tags : [] }));
+        void this.routing?.refresh();
       } else {
         const rows = await this.rdp!.list(signal);
         if (!current()) return;
@@ -1308,6 +1314,16 @@ export class ServerList {
 
   // ==================== 服务器操作 ====================
 
+  workerObserver(serverId: number) {
+    return this.routing?.routeObserver(serverId, false);
+  }
+
+  async duplicateRoute(serverId: number) {
+    const server = this.servers.find(row => row.id === serverId);
+    const socket = server && !this.disposed ? await this.routing?.connect(server) : null;
+    return { socket, routeObserver: this.routing?.routeObserver(serverId, !!socket) };
+  }
+
   private async connectServer(serverId: number): Promise<void> {
     const server = this.servers.find((s) => s.id === serverId);
     if (!server) return;
@@ -1334,14 +1350,19 @@ export class ServerList {
         ephemeralCredential = `${creds.privateKey}\n${creds.certificate}`;
       }
 
-      const res = await fetch(`/api/servers/${serverId}/connect`, {
-        method: 'POST',
-        redirect: 'manual',
-        headers: ephemeralCredential ? { 'Content-Type': 'application/json' } : undefined,
-        body: ephemeralCredential ? JSON.stringify({ ephemeralCredential }) : undefined,
-      });
-
-      const { wsUrl } = await readApiJson<{ wsUrl: string }>(res, 'api.requestFailed');
+      const direct = await this.routing?.connect(server);
+      if (this.disposed) { direct?.close(); return; }
+      let connection: string | SessionSocket;
+      if (direct) connection = direct;
+      else {
+        const res = await fetch(`/api/servers/${serverId}/connect`, {
+          method: 'POST', redirect: 'manual', signal: this.modalEvents.signal,
+          headers: ephemeralCredential ? { 'Content-Type': 'application/json' } : undefined,
+          body: ephemeralCredential ? JSON.stringify({ ephemeralCredential }) : undefined,
+        });
+        connection = (await readApiJson<{ wsUrl: string }>(res, 'api.requestFailed')).wsUrl;
+      }
+      if (this.disposed) return;
 
       // 连接凭证获取成功：记录最新连接时间并在最近连接排序下就地重置至首屏
       server.last_connected_at = Date.now();
@@ -1350,7 +1371,8 @@ export class ServerList {
       }
 
       // 在当前页面内创建新标签并连接
-      this.onConnect(wsUrl, server.name, {
+      this.onConnect(connection, server.name, {
+        routeObserver: this.routing?.routeObserver(serverId, !!direct),
         host: server.host,
         port: server.port,
         username: server.username,
@@ -1406,6 +1428,7 @@ export class ServerList {
       // 等待动画完成后移除
       await new Promise((r) => setTimeout(r, 300));
       this.servers = this.servers.filter((s) => s.id !== serverId);
+      void this.routing?.refresh();
       this.renderServerGrid();
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), {

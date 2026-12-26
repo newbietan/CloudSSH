@@ -5,6 +5,7 @@ import { ADMIN_BINDING_KEY, ADMIN_BINDING_PATH, handleAdminBindingStore, readAdm
 import { McpConfigError, McpStore } from './mcp-store';
 import { ExpiryStore } from './expiry-store';
 import { RdpStore } from './rdp-store';
+import { RouteStore } from './route-store';
 import { RdpDevices } from './rdp-devices';
 import { executionName } from './mcp-auth';
 import type { McpActivity } from '../mcp-schema';
@@ -93,6 +94,11 @@ const sshConnectionColumns = [
   'region', 'inferred_hint', 'transport_type', 'cf_tunnel_host', 'cf_access_client_id',
   'cf_access_client_secret', 'cf_ssh_ca_team',
 ] as const satisfies readonly (keyof StoredServerRow)[];
+
+// Placement hints affect Worker routing, not the endpoint authorized on the local device.
+const routeConnectionColumns = sshConnectionColumns.filter(
+  column => column !== 'region' && column !== 'inferred_hint'
+);
 
 type ServerConnectInput = {
   user_id: number;
@@ -210,6 +216,7 @@ export class UserDBDO {
   private initialized = false;
   private mcpStore!: McpStore;
   private rdpStore?: RdpStore;
+  private routes?: RouteStore;
   private alarmSchedule: Promise<void> = Promise.resolve();
   private mcpState: DurableObjectState;
   private env: Env;
@@ -378,6 +385,26 @@ export class UserDBDO {
         created_at  TEXT DEFAULT (datetime('now')),
         updated_at  TEXT DEFAULT (datetime('now'))
       );
+
+      CREATE TABLE IF NOT EXISTS ssh_route_grants (
+        id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+        identity TEXT NOT NULL, device TEXT NOT NULL, measured INTEGER NOT NULL,
+        UNIQUE(user_id,server_id,device)
+      );
+      CREATE TABLE IF NOT EXISTS ssh_route_attempts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+        server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+        grant_id TEXT REFERENCES ssh_route_grants(id) ON DELETE CASCADE,
+        identity TEXT NOT NULL, owner TEXT NOT NULL, purpose TEXT NOT NULL, expires INTEGER NOT NULL,
+        signature TEXT UNIQUE, payload TEXT NOT NULL, authority TEXT
+      );
+      CREATE INDEX IF NOT EXISTS ssh_route_attempt_expiry ON ssh_route_attempts(expires);
+      CREATE TABLE IF NOT EXISTS ssh_route_sessions (
+        id TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+        grant_id TEXT NOT NULL REFERENCES ssh_route_grants(id) ON DELETE CASCADE ON UPDATE CASCADE,
+        owner TEXT NOT NULL, session_id TEXT NOT NULL, expires INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS ssh_route_expiry ON ssh_route_sessions(expires);
 
       CREATE TABLE IF NOT EXISTS credentials (
         id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -555,7 +582,37 @@ export class UserDBDO {
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_servers_jump ON servers(jump_server_id)');
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_servers_credential ON servers(user_id, credential_id)');
-    this.db.exec('CREATE INDEX IF NOT EXISTS idx_servers_last_connected ON servers(user_id, last_connected_at DESC)');
+    // Revoke in the same SQLite statement as the change, even if an earlier read went stale
+    // during encryption. Grant deletion cascades to sessions and dial/measure tickets; an
+    // enrollment (including one being verified) has no grant yet and must be removed too.
+    const revokeForPin = `
+      DELETE FROM ssh_route_attempts WHERE user_id=OLD.user_id AND server_id IN
+        (SELECT id FROM servers WHERE user_id=OLD.user_id AND host=OLD.host AND port=OLD.port);
+      DELETE FROM ssh_route_grants WHERE user_id=OLD.user_id AND server_id IN
+        (SELECT id FROM servers WHERE user_id=OLD.user_id AND host=OLD.host AND port=OLD.port);`;
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_servers_last_connected ON servers(user_id, last_connected_at DESC);
+      CREATE TRIGGER IF NOT EXISTS ssh_route_server_change
+      AFTER UPDATE OF ${routeConnectionColumns.join(', ')} ON servers
+      WHEN ${routeConnectionColumns.map(column => `OLD.${column} IS NOT NEW.${column}`).join(' OR ')}
+      BEGIN
+        DELETE FROM ssh_route_attempts WHERE user_id=OLD.user_id AND server_id=OLD.id;
+        DELETE FROM ssh_route_grants WHERE user_id=OLD.user_id AND server_id=OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS ssh_route_credential_change
+      AFTER UPDATE OF credential ON credentials WHEN OLD.credential IS NOT NEW.credential
+      BEGIN
+        DELETE FROM ssh_route_attempts WHERE user_id=OLD.user_id AND server_id IN
+          (SELECT id FROM servers WHERE user_id=OLD.user_id AND credential_id=OLD.id);
+        DELETE FROM ssh_route_grants WHERE user_id=OLD.user_id AND server_id IN
+          (SELECT id FROM servers WHERE user_id=OLD.user_id AND credential_id=OLD.id);
+      END;
+      CREATE TRIGGER IF NOT EXISTS ssh_route_pin_change
+      AFTER UPDATE OF fingerprint ON known_hosts WHEN OLD.fingerprint IS NOT NEW.fingerprint
+      BEGIN ${revokeForPin} END;
+      CREATE TRIGGER IF NOT EXISTS ssh_route_pin_delete AFTER DELETE ON known_hosts
+      BEGIN ${revokeForPin} END;
+    `);
 
     // === Migration: 给既有 ssh_shares 表追加审计清理留痕列（幂等） ===
     // SSHShareDO 清理审计后同步写入；管理端据此隐藏查看入口并集中展示清理记录
@@ -611,6 +668,14 @@ export class UserDBDO {
         return await this.rdpStore.handle(request);
       }
 
+      if (path === '/internal/route' && request.method === 'POST') {
+        this.routes ??= new RouteStore(this.db, async (serverId, userId) => {
+          const response = await this.handleConnectServer(serverId, { user_id: userId }, 'route');
+          return response.ok ? response.json<SSHConnectionConfig>() : null;
+        });
+        return await this.routes.handle(request);
+      }
+
       if (path === '/internal/mcp' && request.method === 'POST') {
         return await this.handleMcp(request);
       }
@@ -623,6 +688,7 @@ export class UserDBDO {
           () => { this.retireStandaloneAdministrator(); retired = true; });
         if (retired && response.ok) {
           this.connectTokens.clear();
+          this.routes = undefined;
           this.derivedKeyCache.clear();
           this.encryptionSecret = null;
         }
@@ -940,14 +1006,15 @@ export class UserDBDO {
       'agent_pending_distillations', 'agent_knowledge_meta', 'agent_memory_state',
       'mcp_activity', 'mcp_configs', 'mcp_tokens', 'sessions', 'server_work_logs', 'server_knowledge',
       'server_expiry', 'expiry_reminder_settings',
-      'ssh_shares', 'servers', 'credentials', 'user_themes', 'user_mobile_shortcuts', 'known_hosts', 'ai_configs', 'command_snippets',
+      'ssh_route_attempts', 'ssh_route_sessions', 'ssh_route_grants', 'ssh_shares', 'servers',
+      'credentials', 'user_themes', 'user_mobile_shortcuts', 'known_hosts', 'ai_configs', 'command_snippets',
     ]) {
       if (this.one('SELECT name FROM sqlite_master WHERE type=\'table\' AND name=?', table)) {
         this.db.exec(`DELETE FROM ${table} WHERE user_id=?`, local.id);
       }
     }
     this.db.exec('DELETE FROM users WHERE id=? AND github_id=-1', local.id);
-    this.db.exec("DELETE FROM system_config WHERE key IN ('encryption_secret', 'session_secret')");
+    this.db.exec("DELETE FROM system_config WHERE key IN ('encryption_secret', 'session_secret', 'ssh_route_signer_v1')");
   }
 
   private async handleOAuthUser(request: Request): Promise<Response> {
@@ -2447,7 +2514,7 @@ export class UserDBDO {
 
   // ==================== One-time-token 连接 ====================
 
-  private async handleConnectServer(serverId: number, body: ServerConnectInput, purpose: 'terminal' | 'share' | 'mcp' = 'terminal'): Promise<Response> {
+  private async handleConnectServer(serverId: number, body: ServerConnectInput, purpose: 'terminal' | 'share' | 'mcp' | 'route' = 'terminal'): Promise<Response> {
     // Resolve the saved relation into one bounded, immutable outer-to-target chain.
     const reversed: StoredServerRow[] = [];
     const seen = new Set<number>();
@@ -2487,6 +2554,9 @@ export class UserDBDO {
 
     const chain = reversed.reverse();
     const target = chain[chain.length - 1];
+    if (purpose === 'route' && (chain.length !== 1 || target.cf_ssh_ca_team || target.transport_type === 'cf_tunnel')) {
+      return new Response(null, { status: 403 });
+    }
     if (purpose === 'mcp' && chain.some(server => server.cf_ssh_ca_team)) {
       return Response.json({ error: 'interactive_auth_required' }, { status: 409 });
     }

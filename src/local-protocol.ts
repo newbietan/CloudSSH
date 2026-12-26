@@ -1,17 +1,27 @@
 import type { DetectedOS } from './os-key';
+import type { RouteProof, RouteBox } from './route-auth';
+import type { RouteTarget, RouteTicket } from './route-protocol';
 
 // Internal messages between the loopback UI and a dedicated per-tab Web Worker.
 // Only the worker sees SSH packet bytes; only the UI can sign a destination.
 export const LOCAL_ORIGIN = 'http://127.0.0.1:37629';
+// Only the cloud Agent renews this lease. A silent/stalled bridge must not pin an SSH session.
+export const LOCAL_AGENT_LEASE_MS = 30_000;
 export type LocalRequest =
+  | { kind: 'route_begin' }
+  | { kind: 'route_ticket'; ticket: RouteTicket; target: RouteTarget; keyType?: string; idleMs: number }
+  | { kind: 'route_auth'; box: RouteBox }
   | { kind: 'send'; channel: number; data: string | ArrayBuffer }
   | { kind: 'attach' | 'close'; channel: number }
   | { kind: 'proof'; proof: string }
   | { kind: 'trust'; approved: boolean }
   | { kind: 'detect_os' }
+  | { kind: 'agent_activity'; active: boolean }
   | { kind: 'agent_exec'; execId: string; command: string; timeout: number }
   | { kind: 'agent_exec_abort'; execId: string };
 export type LocalEvent =
+  | { kind: 'route_connected' }
+  | { kind: 'route_proof'; proof: RouteProof }
   | { kind: 'open'; channel: number }
   | { kind: 'data'; channel: number; data: string | ArrayBuffer }
   | { kind: 'close'; channel: number; code: number }
@@ -34,6 +44,7 @@ export type LocalBridgeToHost =
   | { kind: 'ready' }
   | { kind: 'send'; channel: number; data: string | ArrayBuffer }
   | { kind: 'attach' | 'close'; channel: number }
+  | { kind: 'agent_activity'; active: boolean }
   | { kind: 'agent_exec'; execId: string; command: string; timeout: number }
   | { kind: 'agent_exec_abort'; execId: string };
 

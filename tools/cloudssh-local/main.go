@@ -188,7 +188,7 @@ func run(cmd string) error {
 		if err := stopServer(dir); err != nil {
 			return err
 		}
-		for _, name := range []string{"running", "control", "pair", "browser", "site", filepath.Base(executable(dir))} {
+		for _, name := range []string{"running", "control", "pair", "browser", "site", routeFile, filepath.Base(executable(dir))} {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 				return err
 			}

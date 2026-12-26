@@ -93,7 +93,7 @@
 - **严格主机验签与 TOFU**：支持 Ed25519、ECDSA P-256/P-384/P-521、RSA-SHA2 与 OpenSSH 主机证书校验；仍采用公钥 TOFU 模型，不自动信任证书内嵌 CA，证书续签保持指纹稳定，实际公钥变化须人工确认。
 - **浏览器本地解锁与 MFA**：支持在浏览器内解锁 OpenSSH bcrypt/AES-CTR 与 PKCS#8 PBES2 加密私钥（口令不上传、不持久化，解锁密钥仅用于 Worker 签名；匿名导入默认不保存解锁材料），并支持公钥认证后的密码第二因素与多轮 OTP 交互认证；边界说明见 [SSH 兼容说明](docs/ssh-compatibility.md)。
 - **多层边界防护**：保留 IPv4/IPv6 与 DNS 防重绑定 SSRF 防护、Worker 内存限流、同源 Origin 校验、Turnstile 人机验证与用户级空闲超时；账户凭据在各用户独立 SQLite 中以 AES-256-GCM 加密保存。
-- **凭据访问最小化**：SSH 一键连接使用一次性票据，不向浏览器回传保存的密码或私钥；Windows 远程桌面仅在用户显式点击打开桌面时下发经一次性临时公钥封装的加密登录凭据供 FreeRDP 使用，设备列表绝不返回明文密码。
+- **凭据访问最小化**：Worker 中转的 SSH 使用一次性票据，不向浏览器回传已保存的密码或私钥。授权直连时，私钥仍在云端签名，密码认证包加密交给隔离的本机 SSH 引擎；Windows 远程桌面仅在用户显式点击打开桌面时下发经一次性临时公钥封装的加密登录凭据供 FreeRDP 使用，设备列表绝不返回明文密码。
 
 <a id="features"></a>
 
@@ -107,6 +107,7 @@
 - **自研 TypeScript SSH-2.0 协议栈**：零外部 SSH 库依赖，基于 Web Crypto API 实现传输、加密与通道多路复用；兼容 `SSH_MSG_NEWKEYS` 同 TCP 分包合并及 Dropbear 等轻量服务端。
 - **多种认证方式与凭据库**：支持密码（含显式空密码）、RFC 4252 §5.2 `none` 无认证、RFC 4256 多轮 `keyboard-interactive`、Ed25519 / ECDSA P-256/P-384/P-521 / RSA-SHA2 私钥、OpenSSH 用户证书，以及 Access 模式下的 Cloudflare 原生短期 SSH CA 证书；内置账户级 **SSH 凭据库**，可集中管理与轮换多机复用的密码/私钥（含指纹校验、引用计数与删除保护）。
 - **多跳 SSH 跳板机**：登录用户可将已保存服务器串联为最多 3 级 `direct-tcpip` 跳板链，无需远端安装 `nc`/`socat`；每一跳独立完成认证并按完整路径隔离 TOFU 指纹。
+- **[智能路由](docs/local-ssh.md#智能路由)**：桌面端可逐台授权已验证指纹的公网 SSH 服务器。默认走 Worker，只有本地延迟和稳定性持续占优时，新的 SSH/SFTP 连接才走本机直连。探测和直连会向目标暴露本机的公网出口 IP。AI Agent 与服务器记忆仍在云端。
 - **[本地设备（CloudSSH Local）](docs/local-ssh.md)**：在浏览器所在的 macOS、Windows 或 Linux 电脑安装一次，随用户登录启动。多个 CloudSSH 站点可共用同一组件，无需配对。安装和更新可在站内直接下载，也可前往[官方 Release](https://github.com/newbietan/CloudSSH/releases/tag/cloudssh-local) 获取六个平台的 ZIP 和 SHA256SUMS，无需登录 GitHub。兼容的旧组件会提示可选更新，只有缺少必需功能时才要求升级。登录后从「添加服务器 → 本地设备」直连私有 IP 的 SSH/SFTP，目标无需额外程序，会话不经 Cloudflare。仅在可信局域网中使用：首次验签通过后自动记录主机指纹，指纹变化仍会阻止登录并要求核对。匿名页不提供局域网连接，仅在勾选「保存设备」后将连接加密保存在浏览器，显示在「最近连接」中。登录后可通过用户空间筛选栏的「显示本地设备」开关（默认关闭，浏览器按站点记住选择），查看局域网设备和同站点保存的匿名连接，编辑名称、标签和凭据；同站点、同浏览器的其他账号也可使用所存凭据，请勿在公共设备保存。
 - **Cloudflare 隧道直连内网**：通过 Cloudflare Tunnel（`cloudflared`）WebSocket Carrier 直连无公网 IP、无开放端口的内网主机，可选配 Zero Trust Service Token（Client ID / Client Secret），无缝复用 SSH、SFTP 与 AI Agent。
 - **一次性 SSH 分享**：所有者可为已保存 SSH 服务器签发限领一次的临时链接（不含明文凭据），支持接收方终端/SFTP 使用、设备绑定断线 60 秒内恢复、所有者随时撤销及终端输出/SFTP 审计。

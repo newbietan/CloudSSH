@@ -2,9 +2,20 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  makeRouteRecipient,
+  openRoutePacket,
+  type RouteBox,
+  routeEncode,
+  type RouteProof,
+} from '../../src/route-auth';
+import { deviceChallenge, type RouteTicket } from '../../src/route-protocol';
+import { SSHAuth } from '../../src/ssh/auth';
+import { fingerprintHostKey } from '../../src/ssh/host-key';
 import type { Env, SSHConnectionConfig } from '../../src/types';
 import { UserDBDO } from '../../src/worker/user-db';
 import app from '../../src/worker/index';
+import { createSigningKey } from '../ssh/host-certificate-fixture';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
 import { githubSessionCookie } from './github-session-fixture';
 import { provisionFixtureUser } from './fixtures/provision-user-db';
@@ -56,10 +67,12 @@ function openDatabase(env: Partial<Env> = {}) {
   const waitUntil = (work: Promise<unknown>) => {
     background.push(work);
   };
-  const object = new UserDBDO(
+  const construct = () => new UserDBDO(
     { storage, waitUntil } as unknown as DurableObjectState,
     { DEBUG_MODE: 'false', ...env } as Env
   );
+  let object = construct();
+  const reopen = () => { object = construct(); };
   const req = (path: string, method = 'GET', body?: unknown) =>
     object.fetch(
       new Request(`http://internal${path}`, {
@@ -69,7 +82,7 @@ function openDatabase(env: Partial<Env> = {}) {
       })
     );
 
-  return { database, object, req, background };
+  return { database, get object() { return object; }, reopen, req, background };
 }
 
 async function createFixture(env: Partial<Env> = {}) {
@@ -434,6 +447,239 @@ describe('UserDBDO SSH Credential Library', () => {
 
     expect((await connect()).password).toBe('rotated-password');
   });
+
+  async function routeFixture() {
+    const { req, database, reopen } = await createFixture();
+    const password = 'shared-route-password';
+    const credential = await req('/internal/credentials', 'POST', {
+      user_id: 7, name: 'route-password', kind: 'password', credential: password,
+    });
+    expect(credential.ok).toBe(true);
+    const { id: credentialId } = await credential.json<{ id: number }>();
+    const target = { user_id: 7, host: 'ssh.example.com', port: 22 };
+    const server = await req('/internal/servers', 'POST', {
+      ...target, name: 'route', username: 'deploy',
+      auth_method: 'password', credential_id: credentialId,
+    });
+    expect(server.ok).toBe(true);
+    const { id: serverId } = await server.json<{ id: number }>();
+    const route = (input: Record<string, unknown>, owner = 'session-a') =>
+      req('/internal/route', 'POST', {
+        site: 'https://cloud.example.com', userId: 7, owner, input,
+        serverId: input.action === 'agent' ? undefined : serverId,
+      });
+    expect((await route({ action: 'enroll' })).status).toBe(409);
+    const host = await createSigningKey();
+    const pinBody = { ...target, fingerprint: await fingerprintHostKey(host.blob), keyType: host.algorithm };
+    const pin = await req('/internal/known-hosts', 'POST', pinBody);
+    expect(pin.status).toBe(200);
+
+    const pair = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']
+    ) as CryptoKeyPair;
+    const publicKey = await crypto.subtle.exportKey('raw', pair.publicKey) as ArrayBuffer;
+    const device = routeEncode(new Uint8Array(publicKey));
+    const attest = async (ticket: RouteTicket, proof?: RouteProof) => {
+      const signature = await crypto.subtle.sign(
+        { name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, deviceChallenge(ticket, proof)
+      );
+      const attestation = routeEncode(new Uint8Array(signature));
+      return { ticketId: ticket.signature, device, attestation };
+    };
+    const enroll = async () => {
+      const enrollment = await route({ action: 'enroll' });
+      expect(enrollment.status).toBe(200);
+      return (await enrollment.json<{ ticket: RouteTicket }>()).ticket;
+    };
+    const activationFor = async (ticket: RouteTicket) => {
+      const encoder = new TextEncoder();
+      const key = await crypto.subtle.importKey(
+        'raw', encoder.encode(`route-v1:${password}`),
+        { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+      );
+      const challenge = encoder.encode(`${device}:${ticket.signature}`);
+      const passwordProof = routeEncode(new Uint8Array(await crypto.subtle.sign('HMAC', key, challenge)));
+      return { action: 'activate', ...(await attest(ticket)), passwordProof };
+    };
+    const authorize = async () => {
+      const response = await route(await activationFor(await enroll()));
+      expect(response.status).toBe(200);
+      return (await response.json<{ grant: string }>()).grant;
+    };
+    const dialWith = (grant?: string) => route({
+      action: 'dial', grant, nonce: routeEncode(crypto.getRandomValues(new Uint8Array(32))),
+    });
+    return {
+      database, req, reopen, credentialId, serverId, host, password, pinBody,
+      route, enroll, attest, activationFor, authorize, dialWith,
+    };
+  }
+
+  it.each(['release', 'revoke', 'unpin'])('consumes tickets once across UserDBDO reconstruction and stops agent access on %s', async end => {
+    const { reopen, req, host, pinBody, password, route, enroll, attest, activationFor, dialWith, serverId } =
+      await routeFixture();
+    const withoutPassword = { action: 'activate', ...(await attest(await enroll())) };
+    expect((await route(withoutPassword)).status).toBe(403);
+    const activate = await activationFor(await enroll());
+    reopen();
+    expect((await route(activate, 'session-b')).status).toBe(403);
+    const results = await Promise.all([route(activate), route(activate)]);
+    expect(results.map(r => r.status).sort()).toEqual([200, 403]);
+    const { grant } = await results.find(r => r.ok)!.json<{ grant: string }>();
+    reopen();
+    expect((await route(activate)).status).toBe(403);
+
+    expect((await dialWith()).status).toBe(403);
+    const dial = await dialWith(grant);
+    expect(dial.status).toBe(200);
+    const { ticket: connection } = await dial.json<{ ticket: RouteTicket }>();
+    const keys = await makeRouteRecipient();
+    const hash = crypto.getRandomValues(new Uint8Array(32));
+    const proof = {
+      hostKey: routeEncode(host.blob), signature: routeEncode(await host.sign(hash)),
+      hash: routeEncode(hash), algorithms: ['ssh-ed25519'], recipient: keys.recipient,
+    };
+    const authenticate = {
+      action: 'authenticate', grant, proof, ...(await attest(connection, proof)),
+    };
+    reopen();
+    const auth = await route(authenticate);
+    expect(auth.status).toBe(200);
+    const { box, agentToken, sessionId } = await auth.json<{
+      box: RouteBox; agentToken: string; sessionId: string;
+    }>();
+    expect(await openRoutePacket(box, keys, connection.signature)).toEqual(
+      SSHAuth.buildPasswordAuthRequest('deploy', password)
+    );
+    reopen();
+    expect((await route(authenticate)).status).toBe(403);
+    const agent = { action: 'agent', agentToken };
+    expect((await route(agent, 'session-b')).status).toBe(403);
+    await expect((await route(agent)).json()).resolves.toEqual({ serverId, sessionId });
+    const release = { action: 'release', agentToken };
+    expect((await route(release, 'session-b')).status).toBe(200);
+    expect((await route(agent)).status).toBe(200);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 86_400_000);
+    try {
+      expect((await route(agent)).status).toBe(403);
+    } finally {
+      now.mockRestore();
+    }
+    if (end === 'unpin') {
+      expect((await req('/internal/known-hosts', 'DELETE', pinBody)).status).toBe(200);
+      expect((await req('/internal/known-hosts', 'POST', pinBody)).status).toBe(200);
+    } else {
+      const input = end === 'release' ? release : { action: 'revoke', grant };
+      expect((await route(input)).status).toBe(200);
+    }
+    expect((await route(agent)).status).toBe(403);
+    expect((await dialWith(grant)).status).toBe(end === 'release' ? 200 : 403);
+  });
+
+  it('cancels an in-flight smart route activation even if the pin is restored before verification', async () => {
+    const { route, enroll, activationFor, req, pinBody, database } = await routeFixture();
+    const activate = await activationFor(await enroll());
+    const verify = crypto.subtle.verify.bind(crypto.subtle);
+    const changes: number[] = [];
+    const proof = vi.spyOn(crypto.subtle, 'verify').mockImplementationOnce(async (...args) => {
+      changes.push((await req('/internal/known-hosts', 'DELETE', pinBody)).status);
+      changes.push((await req('/internal/known-hosts', 'POST', pinBody)).status);
+      return verify(...args);
+    });
+    try {
+      expect((await route(activate)).status).toBe(403);
+      expect(changes).toEqual([200, 200]);
+      expect(database.prepare('SELECT id FROM ssh_route_grants').all()).toEqual([]);
+    } finally {
+      proof.mockRestore();
+    }
+  });
+
+  it('bounds concurrent smart route tickets and expires them across reconstruction', async () => {
+    const { database, reopen, route, authorize, enroll, activationFor } = await routeFixture();
+    const grant = await authorize();
+    const measure = () => route({
+      action: 'measure', grant, nonce: routeEncode(crypto.getRandomValues(new Uint8Array(32))),
+    });
+    const { ticket } = await (await measure()).json<{ ticket: RouteTicket }>();
+    const pair = { action: 'measurePair', ticketId: ticket.signature, grant };
+    reopen();
+    expect((await route(pair)).status).toBe(200);
+    expect((await route(pair)).status).toBe(403);
+    expect((await measure()).status).toBe(429);
+
+    const activate = await activationFor(await enroll());
+    const attempts = await Promise.all(Array.from({ length: 256 }, () => route({ action: 'enroll' })));
+    expect(attempts.filter(r => r.status === 200)).toHaveLength(255);
+    expect(attempts.filter(r => r.status === 429)).toHaveLength(1);
+    reopen();
+    expect((await route({ action: 'enroll' })).status).toBe(429);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 240_000);
+    try {
+      expect((await route(activate)).status).toBe(403);
+      expect((await measure()).status).toBe(200);
+      expect(database.prepare('SELECT purpose FROM ssh_route_attempts').all()).toEqual([{ purpose: 'measure' }]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('preserves smart route authorization on metadata edits but not a secret rotation', async () => {
+    const { req, reopen, route, serverId, credentialId, pinBody, authorize, dialWith, enroll, activationFor } =
+      await routeFixture();
+    const grant = await authorize();
+    const credential = `/internal/credentials/${credentialId}`;
+    const update = await req(`/internal/servers/${serverId}`, 'PUT', {
+      user_id: 7, name: 'renamed', username: 'deploy', region: 'weur', tags: ['prod'],
+      credential_id: credentialId, transport_type: 'direct',
+    });
+    expect(update.status).toBe(200);
+    expect((await req(credential, 'PUT', { user_id: 7, name: 'renamed' })).status).toBe(200);
+    expect((await req('/internal/known-hosts', 'POST', pinBody)).status).toBe(200);
+    reopen();
+    expect((await dialWith(grant)).status).toBe(200);
+    const activate = await activationFor(await enroll());
+    for (const value of ['rotated', 'shared-route-password']) {
+      expect((await req(credential, 'PUT', { user_id: 7, credential: value })).status).toBe(200);
+    }
+    expect((await dialWith(grant)).status).toBe(403);
+    expect((await route(activate)).status).toBe(403);
+  });
+
+  it.each(['username', 'inline secret', 'changed pin', 'removed pin'])(
+    'does not resurrect smart route grants or enrollments after restoring a %s', async change => {
+      const { req, database, serverId, pinBody, route, authorize, dialWith, enroll, activationFor } =
+        await routeFixture();
+      const server = `/internal/servers/${serverId}`;
+      const update = async (body: Record<string, unknown>) => {
+        expect((await req(server, 'PUT', { user_id: 7, ...body })).status).toBe(200);
+      };
+      if (change === 'inline secret') await update({ credential_id: null, credential: 'shared-route-password' });
+      const grant = await authorize();
+      const activate = await activationFor(await enroll());
+      expect((await dialWith(grant)).status).toBe(200);
+      if (change === 'username') {
+        await update({ username: 'other' });
+        await update({ username: 'deploy' });
+      } else if (change === 'inline secret') {
+        await update({ credential: 'rotated' });
+        await update({ credential: 'shared-route-password' });
+      } else {
+        const path = '/internal/known-hosts';
+        const result = change === 'removed pin'
+          ? await req(path, 'DELETE', pinBody)
+          : await req(path, 'PUT', {
+              ...pinBody, previousFingerprint: pinBody.fingerprint,
+              fingerprint: await fingerprintHostKey((await createSigningKey()).blob),
+            });
+        expect(result.status).toBe(200);
+        expect((await req(path, 'POST', pinBody)).status).toBe(200);
+      }
+      expect(database.prepare('SELECT id FROM ssh_route_attempts').all()).toEqual([]);
+      expect((await dialWith(grant)).status).toBe(403);
+      expect((await route(activate)).status).toBe(403);
+    }
+  );
 
   it('cleans up credentials table when retiring standalone administrator shard', async () => {
     const { database, object, req } = await createFixture();

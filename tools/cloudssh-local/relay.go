@@ -15,15 +15,19 @@ import (
 
 func destination(host string, port int) (string, bool) {
 	ip, err := netip.ParseAddr(host)
-	if err != nil || ip.Zone() != "" || ip.Is4In6() || !ip.IsPrivate() || port < 1 || port > 65535 {
-		return "", false
-	}
-	// Match src/tcp-port-policy.ts. No DNS resolution or client-supplied dial string.
-	switch port {
-	case 23, 80, 443, 25, 465, 587, 110, 143, 993, 995, 3306, 5432, 6379, 9200, 11211, 27017, 5060:
+	if err != nil || ip.Zone() != "" || ip.Is4In6() || !ip.IsPrivate() || !allowedPort(port) {
 		return "", false
 	}
 	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), true
+}
+
+func allowedPort(port int) bool {
+	// Match src/tcp-port-policy.ts.
+	switch port {
+	case 23, 80, 443, 25, 465, 587, 110, 143, 993, 995, 3306, 5432, 6379, 9200, 11211, 27017, 5060:
+		return false
+	}
+	return port > 0 && port <= 65535
 }
 
 const clientHello = "SSH-2.0-CloudSSH_1.0\r\n"
