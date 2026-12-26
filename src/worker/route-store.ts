@@ -1,10 +1,16 @@
 import { isHostKeyFingerprint } from '../known-hosts-schema';
 import { parseRdpDirectHost } from '../rdp-schema';
-import { routeDecode, routeEncode, type RouteProof } from '../route-auth';
-import { deviceChallenge, type RouteTarget, type RouteTicket } from '../route-protocol';
+import { routeDecode, routeEncode, type RouteBox } from '../route-auth';
+import {
+  deviceChallenge,
+  type LoginProof,
+  type RouteTarget,
+  type RouteTicket,
+} from '../route-protocol';
 import { isRestrictedTcpPort } from '../tcp-port-policy';
 import type { SSHConnectionConfig } from '../types';
 import { buildRoutePacket } from './route-auth';
+import { openRouteLogin } from './route-login';
 
 const encoder = new TextEncoder();
 const curve = { name: 'ECDSA', namedCurve: 'P-256' } as const;
@@ -16,30 +22,29 @@ const validId = (value: unknown): value is string =>
 
 type Endpoint = Omit<RouteTarget, 'purpose' | 'nonce' | 'expires'>;
 type Saved = Omit<Endpoint, 'site'> & { keyType: string | null; locationHint: string | null };
-type Attempt = Pick<RouteTicket, 'authority' | 'payload'> & { id: number; expires: number };
+type Attempt = Pick<RouteTicket, 'authority' | 'payload'> & {
+  id: number;
+  expires: number;
+  grant_id: string;
+};
+interface PendingLogin {
+  recipient: string;
+  binding: string;
+  agentToken: string;
+  sessionId: string;
+}
 interface RouteRequest {
   site: string;
   owner: string;
   userId: number;
   serverId: number;
   input: {
-    action:
-      | 'enroll'
-      | 'activate'
-      | 'dial'
-      | 'measure'
-      | 'measurePair'
-      | 'authenticate'
-      | 'revoke'
-      | 'agent'
-      | 'release';
+    action: 'dial' | 'measure' | 'measurePair' | 'authenticate' | 'agent' | 'release';
     nonce?: string;
-    grant?: string;
     ticketId?: string;
     device?: string;
     attestation?: string;
-    proof?: RouteProof;
-    passwordProof?: string;
+    proof?: LoginProof;
     agentToken?: string;
   };
 }
@@ -109,24 +114,124 @@ export class RouteStore {
     return row;
   }
 
-  private grant(id: string | undefined, user: number, server: number, identity: string) {
-    if (!validId(id)) return null;
+  // Reuse the v1 foreign-key cascade for endpoint generations, not user consent.
+  // Credential and pin replacements invalidate even requests awaiting WebCrypto.
+  private generation(user: number, id: number, site: string, identity: string) {
+    const scope = `v2:${site}`;
+    this.sql.exec(
+      `INSERT OR IGNORE INTO ssh_route_grants (id,user_id,server_id,identity,device,measured)
+       VALUES(?,?,?,?,?,0)`,
+      nonce(),
+      user,
+      id,
+      identity,
+      scope
+    );
     return this.sql
-      .exec<{ device: string }>(
-        `SELECT device FROM ssh_route_grants
-      WHERE id=? AND user_id=? AND server_id=? AND identity=?`,
-        id,
+      .exec<{ id: string }>(
+        'SELECT id FROM ssh_route_grants WHERE user_id=? AND server_id=? AND identity=? AND device=?',
         user,
-        server,
-        identity
+        id,
+        identity,
+        scope
       )
-      .toArray()[0];
+      .toArray()[0]?.id;
+  }
+
+  private async connection(saved: Saved, userId: number) {
+    const config = await this.config(saved.serverId, userId);
+    if (
+      !config ||
+      config.serverId !== saved.serverId ||
+      config.username !== saved.username ||
+      config.host !== saved.host ||
+      config.port !== saved.port ||
+      config.authMethod !== saved.authMethod ||
+      config.expectedFingerprint !== saved.fingerprint ||
+      config.transportType !== 'direct' ||
+      config.jumpHosts?.length
+    )
+      throw Error('Route changed');
+    return config;
+  }
+
+  private connected(userId: number, serverId: number) {
+    this.sql.exec(
+      'UPDATE servers SET last_connected_at=? WHERE id=? AND user_id=?',
+      Date.now(),
+      serverId,
+      userId
+    );
+  }
+
+  // Only a same-origin authenticated upgrade via the Worker may enter this method.
+  async login(request: Request): Promise<Response> {
+    try {
+      const site = request.headers.get('x-route-site')!;
+      const owner = request.headers.get('x-route-owner')!;
+      const userId = Number(request.headers.get('x-route-user'));
+      const serverId = Number(request.headers.get('x-route-server'));
+      const token = request.headers.get('x-route-login');
+      if (!owner || !validId(token) || request.headers.get('Upgrade') !== 'websocket')
+        return denied();
+      const saved = this.saved(userId, serverId);
+      if (!saved || saved.authMethod !== 'password') return denied();
+      const [pending] = this.sql
+        .exec<Attempt>(
+          `DELETE FROM ssh_route_attempts WHERE user_id=? AND server_id=? AND owner=? AND identity=?
+         AND signature=? AND purpose='login' AND expires>? RETURNING payload,grant_id,expires`,
+          userId,
+          serverId,
+          owner,
+          identityOf(site, saved),
+          token,
+          Date.now()
+        )
+        .toArray();
+      if (!pending) return denied();
+      const { binding, recipient, agentToken, sessionId }: PendingLogin = JSON.parse(
+        pending.payload
+      );
+      const config = await this.connection(saved, userId);
+      if (
+        pending.expires <= Date.now() ||
+        !this.sql
+          .exec(
+            `SELECT 1 FROM ssh_route_sessions WHERE id=? AND grant_id=? AND session_id=''`,
+            agentToken,
+            pending.grant_id
+          )
+          .toArray().length
+      )
+        return denied();
+      return openRouteLogin(config, recipient, binding, () => {
+        // Release, account changes or even a rotation back to the old value cancel this login.
+        const changed = this.sql
+          .exec(
+            `UPDATE ssh_route_sessions SET session_id=?,expires=?
+           WHERE id=? AND grant_id=? AND owner=? AND user_id=? AND expires>? AND session_id='' RETURNING id`,
+            sessionId,
+            Date.now() + 86400000,
+            agentToken,
+            pending.grant_id,
+            owner,
+            userId,
+            Date.now()
+          )
+          .toArray();
+        if (!changed.length) return false;
+        this.connected(userId, serverId);
+        return true;
+      });
+    } catch {
+      return denied();
+    }
   }
 
   async handle(request: Request): Promise<Response> {
     try {
       const { site, userId, serverId, owner, input }: RouteRequest = await request.json();
-      const { action, grant = '' } = input;
+      const { action } = input;
       if (!site.startsWith('https://') || new URL(site).origin !== site || !owner) return denied();
       if (action === 'release') {
         if (!validId(input.agentToken)) return denied();
@@ -147,7 +252,7 @@ export class RouteStore {
           .exec<{ server_id: number; session_id: string; identity: string }>(
             `SELECT g.server_id,g.identity,a.session_id
           FROM ssh_route_sessions a JOIN ssh_route_grants g ON g.id=a.grant_id AND g.user_id=a.user_id
-          WHERE a.id=? AND a.owner=? AND g.user_id=? AND a.expires>?`,
+          WHERE a.id=? AND a.owner=? AND g.user_id=? AND a.session_id!='' AND a.expires>?`,
             input.agentToken,
             owner,
             userId,
@@ -159,24 +264,15 @@ export class RouteStore {
         if (!saved || identityOf(site, saved) !== session.identity) return denied();
         return Response.json({ serverId: session.server_id, sessionId: session.session_id });
       }
-      if (action === 'revoke' && validId(grant)) {
-        this.sql.exec(
-          'DELETE FROM ssh_route_grants WHERE user_id=? AND server_id=? AND id=?',
-          userId,
-          serverId,
-          grant
-        );
-        return Response.json({ revoked: true });
-      }
       const saved = this.saved(userId, serverId);
       if (!saved) return denied(409);
       const identity = identityOf(site, saved);
-      const enrollment = action === 'enroll' || action === 'activate';
-      const approved = enrollment ? null : this.grant(grant, userId, serverId, identity);
-      if (enrollment ? grant !== '' : !approved) return denied();
       const now = Date.now();
-      if (action === 'enroll' || action === 'dial' || action === 'measure') {
-        if (action !== 'enroll' && !validId(input.nonce)) return denied();
+      if (action === 'dial' || action === 'measure') {
+        if (!validId(input.nonce)) return denied();
+        if (action === 'dial' && !validDevice(input.device)) return denied();
+        const grant = this.generation(userId, serverId, site, identity);
+        if (!grant) return denied();
         // Reserve before yielding to WebCrypto. Concurrent issuers cannot overrun the
         // account limit, and a connection change during signing removes the reservation.
         this.sql.exec('DELETE FROM ssh_route_attempts WHERE expires<=?', now);
@@ -205,12 +301,12 @@ export class RouteStore {
             return denied(429);
           this.sql.exec('UPDATE ssh_route_grants SET measured=? WHERE id=?', now, grant);
         }
-        const expires = now + (action === 'enroll' ? 240_000 : 45_000);
+        const expires = now + 45_000;
         const target: RouteTarget = {
           ...endpoint(site, saved),
           purpose: action,
           expires,
-          nonce: action === 'enroll' ? nonce() : input.nonce!,
+          nonce: input.nonce,
         };
         const payload = routeEncode(encoder.encode(JSON.stringify(target)));
         const [{ id }] = this.sql
@@ -220,9 +316,9 @@ export class RouteStore {
           VALUES(?,?,?,?,?,?,?,?) RETURNING id`,
             userId,
             serverId,
-            grant || null,
+            grant,
             identity,
-            owner,
+            action === 'dial' ? JSON.stringify([owner, input.device]) : owner,
             action,
             expires,
             payload
@@ -238,7 +334,7 @@ export class RouteStore {
             await crypto.subtle.sign(
               algorithm,
               key,
-              encoder.encode(`cloudssh-smart-route-v1.${payload}`)
+              encoder.encode(`cloudssh-smart-route-v2.${payload}`)
             )
           )
         );
@@ -256,28 +352,22 @@ export class RouteStore {
         return Response.json({ ticket: { payload, signature, authority }, keyType: saved.keyType });
       }
       if (typeof input.ticketId !== 'string') return denied();
-      let purpose: RouteTarget['purpose'];
-      if (action === 'activate') purpose = 'enroll';
-      else if (action === 'measurePair') purpose = 'measure';
-      else if (action === 'authenticate') purpose = 'dial';
-      else return denied();
-      // Atomically consume the signature before any proof verification. An enrollment
-      // keeps only an unusable row so revocation can still cancel the in-flight check.
-      const consume = enrollment
-        ? 'UPDATE ssh_route_attempts SET signature=NULL'
-        : 'DELETE FROM ssh_route_attempts';
+      const paired = action === 'measurePair';
+      if (!paired && (action !== 'authenticate' || !validDevice(input.device))) return denied();
+      // Keep a short, unredeemable slot for the one-use login upgrade while checking the proof.
+      const consume = paired
+        ? 'DELETE FROM ssh_route_attempts'
+        : 'UPDATE ssh_route_attempts SET signature=NULL';
       const [entry] = this.sql
         .exec<Attempt>(
-          `${consume}
-        WHERE signature=? AND user_id=? AND server_id=? AND owner=? AND identity=?
-          AND grant_id IS ? AND purpose=? AND expires>? RETURNING id,authority,payload,expires`,
+          `${consume} WHERE signature=? AND user_id=? AND server_id=? AND owner=? AND identity=?
+         AND purpose=? AND expires>? RETURNING id,authority,payload,expires,grant_id`,
           input.ticketId,
           userId,
           serverId,
-          owner,
+          paired ? owner : JSON.stringify([owner, input.device]),
           identity,
-          grant || null,
-          purpose,
+          paired ? 'measure' : 'dial',
           now
         )
         .toArray();
@@ -294,106 +384,58 @@ export class RouteStore {
           locationHint: saved.locationHint,
         });
       }
-      if (action === 'activate') {
-        let live = false;
-        try {
-          if (!(await verifiedDevice(input, ticket))) return denied();
-          // A website session alone must not enroll a recipient for a vault password.
-          if (saved.authMethod === 'password') {
-            if (!validId(input.passwordProof)) return denied();
-            const limit = `route-password:${userId}`;
-            const previous = this.sql
-              .exec<{ value: string }>('SELECT value FROM system_config WHERE key=?', limit)
-              .toArray()[0];
-            if (previous && Number(previous.value) > Date.now()) return denied(429);
-            this.sql.exec(
-              'INSERT OR REPLACE INTO system_config (key,value) VALUES (?,?)',
-              limit,
-              String(Date.now() + 30_000)
-            );
-            const config = await this.config(serverId, userId);
-            if (!config || config.authMethod !== 'password') return denied();
-            const key = await crypto.subtle.importKey(
-              'raw',
-              encoder.encode(`route-v1:${config.password}`),
-              { name: 'HMAC', hash: 'SHA-256' },
-              false,
-              ['verify']
-            );
-            if (
-              !(await crypto.subtle.verify(
-                'HMAC',
-                key,
-                routeDecode(input.passwordProof, 32),
-                encoder.encode(`${input.device}:${ticket.signature}`)
-              ))
-            )
-              return denied();
-            this.sql.exec('DELETE FROM system_config WHERE key=?', limit);
-          }
-        } finally {
-          live =
-            this.sql
-              .exec('DELETE FROM ssh_route_attempts WHERE id=? RETURNING id', entry.id)
-              .toArray().length === 1;
-        }
-        if (!live || entry.expires <= Date.now()) return denied();
-        const id = nonce();
-        // Re-enrolling must not upgrade old session capabilities to the new grant.
-        this.sql.exec(
-          'DELETE FROM ssh_route_grants WHERE user_id=? AND server_id=? AND device=?',
-          userId,
-          serverId,
-          input.device!
-        );
-        if (
-          this.sql
-            .exec('SELECT 1 FROM ssh_route_grants WHERE user_id=? LIMIT 1 OFFSET 127', userId)
-            .toArray().length
-        )
-          return denied(429);
-        this.sql.exec(
-          `INSERT INTO ssh_route_grants(id,user_id,server_id,identity,device,measured)
-          VALUES(?,?,?,?,?,0)`,
-          id,
-          userId,
-          serverId,
-          identity,
-          input.device!
-        );
-        return Response.json({ grant: id });
-      }
-      if (
-        !approved ||
-        !input.proof ||
-        input.device !== approved.device ||
-        !(await verifiedDevice(input, ticket, input.proof))
-      )
-        return denied();
-      const config = await this.config(serverId, userId);
-      if (
-        !config ||
-        config.serverId !== serverId ||
-        config.username !== saved.username ||
-        config.host !== saved.host ||
-        config.port !== saved.port ||
-        config.authMethod !== saved.authMethod ||
-        config.expectedFingerprint !== saved.fingerprint ||
-        config.transportType !== 'direct' ||
-        config.jumpHosts?.length
-      )
-        return denied();
-      const box = await buildRoutePacket(config, input.proof, ticket.signature);
-      const latest = this.saved(userId, serverId);
-      if (
-        entry.expires <= Date.now() ||
-        !latest ||
-        identityOf(site, latest) !== identity ||
-        !this.grant(grant, userId, serverId, identity)
-      )
-        return denied();
+      const proof = input.proof;
+      if (!proof || !(await verifiedDevice(input, ticket, proof))) return denied();
+      const grant = entry.grant_id;
       const sessionId = crypto.randomUUID();
       const agentToken = nonce();
+      let result: { loginToken: string } | { box: RouteBox };
+      const password = saved.authMethod === 'password';
+      if (password) {
+        // The recipient only gets fresh transport keys AFTER Worker userauth and rekey.
+        if (Object.keys(proof).length !== 1 || !validDevice(proof.recipient)) return denied();
+        await crypto.subtle.importKey(
+          'raw',
+          routeDecode(proof.recipient, 65),
+          { name: 'ECDH', namedCurve: 'P-256' },
+          false,
+          []
+        );
+        const loginToken = nonce();
+        const pending: PendingLogin = {
+          binding: ticket.signature,
+          recipient: proof.recipient,
+          sessionId,
+          agentToken,
+        };
+        const changed = this.sql
+          .exec(
+            `UPDATE ssh_route_attempts SET owner=?,purpose='login',signature=?,payload=?,expires=?
+           WHERE id=? AND expires>? RETURNING id`,
+            owner,
+            loginToken,
+            JSON.stringify(pending),
+            Date.now() + 30000,
+            entry.id,
+            Date.now()
+          )
+          .toArray();
+        if (!changed.length) return denied();
+        result = { loginToken };
+      } else {
+        if (!('hash' in proof)) return denied();
+        const config = await this.connection(saved, userId);
+        const box = await buildRoutePacket(config, proof, ticket.signature);
+        const changed = this.sql
+          .exec(
+            'DELETE FROM ssh_route_attempts WHERE id=? AND expires>? RETURNING id',
+            entry.id,
+            Date.now()
+          )
+          .toArray();
+        if (!changed.length) return denied();
+        result = { box };
+      }
       this.sql.exec('DELETE FROM ssh_route_sessions WHERE expires<=?', Date.now());
       this.sql.exec(
         `DELETE FROM ssh_route_sessions WHERE id IN (SELECT id FROM ssh_route_sessions
@@ -406,16 +448,11 @@ export class RouteStore {
         userId,
         grant,
         owner,
-        sessionId,
-        Date.now() + 86400000
+        password ? '' : sessionId,
+        Date.now() + (password ? 240000 : 86400000)
       );
-      this.sql.exec(
-        'UPDATE servers SET last_connected_at=? WHERE id=? AND user_id=?',
-        Date.now(),
-        serverId,
-        userId
-      );
-      return Response.json({ box, agentToken, sessionId });
+      if (!password) this.connected(userId, serverId);
+      return Response.json({ ...result, agentToken, sessionId });
     } catch {
       return denied();
     }
@@ -432,10 +469,16 @@ function identityOf(site: string, saved: Saved) {
   return JSON.stringify(endpoint(site, saved));
 }
 
+function validDevice(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const point = routeDecode(value, 65);
+  return point.length === 65 && point[0] === 4;
+}
+
 async function verifiedDevice(
   input: RouteRequest['input'],
   ticket: RouteTicket,
-  proof?: RouteProof
+  proof: LoginProof
 ) {
   const device = routeDecode(input.device!, 65);
   if (device.length !== 65 || device[0] !== 4) return false;

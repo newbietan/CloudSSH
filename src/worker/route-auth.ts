@@ -1,7 +1,4 @@
-import {
-  CREDENTIAL_PASSWORD_MAX_LENGTH,
-  CREDENTIAL_PRIVATE_KEY_MAX_BYTES,
-} from '../credential-schema';
+import { CREDENTIAL_PRIVATE_KEY_MAX_BYTES } from '../credential-schema';
 import { isHostKeyFingerprint } from '../known-hosts-schema';
 import { type RouteBox, type RouteProof, routeDecode, sealRoutePacket } from '../route-auth';
 import { SSHAuth } from '../ssh/auth';
@@ -36,7 +33,7 @@ export async function buildRoutePacket(
   proof: RouteProof,
   binding: string
 ): Promise<RouteBox> {
-  const { expectedFingerprint, username, authMethod, password, privateKey, certificate } = config;
+  const { expectedFingerprint, username, authMethod, privateKey, certificate } = config;
   if (!isHostKeyFingerprint(expectedFingerprint)) {
     throw new Error('Missing SSH host pin');
   }
@@ -88,13 +85,11 @@ export async function buildRoutePacket(
         certificate
       );
       break;
+    // Auto-selected devices must never be able to request a saved password,
+    // even in a box sealed for a recipient they control.
     case 'password':
     case undefined:
-      if (typeof password !== 'string' || password.length > CREDENTIAL_PASSWORD_MAX_LENGTH) {
-        throw new Error('Invalid SSH password');
-      }
-      packet = SSHAuth.buildPasswordAuthRequest(username, password);
-      break;
+      throw new Error('Password login must complete in the Worker');
     case 'none':
       packet = SSHAuth.buildNoneAuthRequest(username);
       break;

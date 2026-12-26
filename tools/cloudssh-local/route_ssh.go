@@ -145,13 +145,9 @@ func (b *bridge) routeSSH(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	t := verifyRoute(data, r.URL.Path, nonce)
-	if kind != websocket.MessageText || t == nil {
-		ws.Close(websocket.StatusPolicyViolation, "denied")
-		return
-	}
-	allowed, ok := b.routeGrant(t, "/route-status")
-	if !ok || !allowed || (t.Purpose == "measure" && !b.allowMeasure(t.Host, t.Port, time.Now())) {
+	t := verifyRoute(data, nonce)
+	if kind != websocket.MessageText || t == nil || !b.routeAllowed(t) ||
+		(t.Purpose == "measure" && !b.allowMeasure(t.Host, t.Port, time.Now())) {
 		ws.Close(websocket.StatusPolicyViolation, "denied")
 		return
 	}
@@ -166,8 +162,8 @@ func (b *bridge) routeSSH(w http.ResponseWriter, r *http.Request) {
 		ws.Close(websocket.StatusTryAgainLater, failure)
 		return
 	}
-	// DNS may have stalled while the grant expired or was revoked.
-	if current, ok := b.routeGrant(t, "/route-status"); !ok || !current {
+	// Recheck trust and expiry after potentially slow DNS.
+	if !b.routeAllowed(t) {
 		ws.Close(websocket.StatusPolicyViolation, "denied")
 		return
 	}

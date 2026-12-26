@@ -668,12 +668,15 @@ export class UserDBDO {
         return await this.rdpStore.handle(request);
       }
 
-      if (path === '/internal/route' && request.method === 'POST') {
+      if ((path === '/internal/route' && request.method === 'POST') ||
+          (path === '/internal/route-login' && request.method === 'GET')) {
         this.routes ??= new RouteStore(this.db, async (serverId, userId) => {
           const response = await this.handleConnectServer(serverId, { user_id: userId }, 'route');
           return response.ok ? response.json<SSHConnectionConfig>() : null;
         });
-        return await this.routes.handle(request);
+        return path === '/internal/route-login'
+          ? await this.routes.login(request)
+          : await this.routes.handle(request);
       }
 
       if (path === '/internal/mcp' && request.method === 'POST') {
@@ -1291,6 +1294,8 @@ export class UserDBDO {
 
   private readonly serverSelect = `SELECT s.id, s.user_id, s.name, s.host, s.port, s.username, s.auth_method,
       s.credential_id, c.name AS credential_name,
+      (SELECT k.fingerprint FROM known_hosts k
+         WHERE k.user_id=s.user_id AND k.host=s.host AND k.port=s.port) AS route_fingerprint,
       s.region, s.inferred_hint, s.tags, s.os, s.jump_server_id,
       s.transport_type, s.cf_tunnel_host, s.cf_access_client_id,
       (s.cf_access_client_secret IS NOT NULL AND s.cf_access_client_secret != '') AS has_cf_access_client_secret,

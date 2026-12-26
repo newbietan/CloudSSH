@@ -1,10 +1,14 @@
 // Only the signed, isolated /route document may talk to the public transport.
 // Neither the LAN vault nor the LAN /authorize endpoint participates in routing.
 import { LOCAL_ORIGIN, type LocalEvent, type LocalRequest } from '../../src/local-protocol';
-import { routeDecode, routeEncode, type RouteProof } from '../../src/route-auth';
-import { deviceChallenge, type RouteTarget, type RouteTicket } from '../../src/route-protocol';
+import { routeDecode, routeEncode } from '../../src/route-auth';
+import {
+  deviceChallenge,
+  type LoginProof,
+  type RouteTarget,
+  type RouteTicket,
+} from '../../src/route-protocol';
 import { loadOrCreateKeyPair } from './device-identity';
-import { t } from './i18n';
 
 function readTarget(
   ticket: RouteTicket,
@@ -17,87 +21,6 @@ function readTarget(
   if (target.site !== site || purpose !== target.purpose || target.expires <= Date.now())
     throw Error();
   return target;
-}
-
-async function localPost(action: 'allow' | 'status' | 'revoke', ticket: RouteTicket) {
-  const response = await fetch(`/route-${action}`, {
-    method: 'POST',
-    mode: 'same-origin',
-    credentials: 'omit',
-    redirect: 'error',
-    referrerPolicy: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(ticket),
-    signal: AbortSignal.timeout(3000),
-  });
-  if (!response.ok) throw Error();
-  return response;
-}
-
-function approval(site: string) {
-  const fragment = location.hash.slice(1);
-  history.replaceState(null, '', location.pathname);
-  const dialog = document.createElement('dialog');
-  dialog.className = 'app-modal';
-  const panel = document.createElement('section');
-  panel.className = 'app-modal__panel app-modal__inset space-y-4';
-  const title = document.createElement('h1');
-  title.className = 'app-modal__title';
-  title.textContent = t('routing.approvalTitle');
-  const notice = document.createElement('p');
-  notice.setAttribute('role', 'status');
-  panel.append(title, notice);
-  dialog.append(panel);
-  document.getElementById('app-loading')?.remove();
-  document.body.append(dialog);
-  dialog.showModal();
-  try {
-    if (window !== window.top || !site.startsWith('https://')) throw Error();
-    const ticket: RouteTicket = JSON.parse(decodeURIComponent(fragment));
-    const target = readTarget(ticket, site, 'enroll');
-    const identity = document.createElement('pre');
-    identity.className = 'whitespace-pre-wrap break-all select-all';
-    identity.dir = 'ltr';
-    identity.textContent = [
-      site,
-      `${target.username} @ ${target.host} : ${target.port}`,
-      target.authMethod,
-      target.fingerprint,
-    ].join('\n');
-    if (/[\u202a-\u202e\u2066-\u2069]/.test(identity.textContent)) throw Error();
-    notice.textContent = t('routing.disclosure');
-    const allow = document.createElement('button');
-    allow.className = 'cyber-button p-3 text-primary';
-    allow.textContent = t('routing.approve');
-    allow.onclick = async (event) => {
-      if (!event.isTrusted || allow.disabled) return;
-      allow.disabled = true;
-      try {
-        await localPost('allow', ticket);
-        notice.textContent = t('routing.approved');
-      } catch {
-        notice.textContent = t('routing.failed');
-      }
-      allow.remove();
-    };
-    panel.append(identity, allow);
-  } catch {
-    notice.textContent = t('routing.failed');
-  }
-}
-
-async function attest(ticket: RouteTicket, proof?: RouteProof) {
-  const target: RouteTarget = JSON.parse(
-    new TextDecoder().decode(routeDecode(ticket.payload, 4096))
-  );
-  const pair = await loadOrCreateKeyPair(`route-v1:${target.site}:${ticket.authority}`);
-  const device = routeEncode(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)));
-  const signature = await crypto.subtle.sign(
-    { name: 'ECDSA', hash: 'SHA-256' },
-    pair.privateKey,
-    deviceChallenge(ticket, proof) as BufferSource
-  );
-  return { device, attestation: routeEncode(new Uint8Array(signature)) };
 }
 
 function measure(site: string, port: MessagePort) {
@@ -144,6 +67,9 @@ function dial(site: string, port: MessagePort) {
   const engine = new Worker('/assets/engine.js');
   const channel = new MessageChannel();
   const session = channel.port1;
+  let relay: MessagePort | undefined;
+  let identity: Awaited<ReturnType<typeof loadOrCreateKeyPair>> | undefined;
+  let password = false;
   let nonce = '';
   let ticket: RouteTicket | undefined;
   let opened = false;
@@ -158,6 +84,7 @@ function dial(site: string, port: MessagePort) {
     if (!handedOff) port.postMessage({ kind: 'failed', opened, reason });
     port.close();
     session.close();
+    relay?.close();
     engine.terminate();
   }
   engine.onerror = () => {
@@ -170,15 +97,40 @@ function dial(site: string, port: MessagePort) {
       if (data.kind === 'open' && !data.channel) return send({ kind: 'route_begin' });
       if (data.kind === 'sign') {
         nonce = data.nonce;
-        return port.postMessage({ kind: 'nonce', nonce });
+        identity = await loadOrCreateKeyPair(`route-v2:${site}`);
+        const raw = await crypto.subtle.exportKey('raw', identity.publicKey);
+        return port.postMessage({ kind: 'nonce', nonce, device: routeEncode(new Uint8Array(raw)) });
       }
       if (data.kind === 'route_connected') {
         opened = true;
         return port.postMessage({ kind: 'connected' });
       }
-      if (data.kind === 'route_proof' && ticket && opened && !handedOff) {
-        const identity = await attest(ticket, data.proof);
-        if (!stopped) port.postMessage({ kind: 'proof', proof: data.proof, ...identity });
+      if (
+        (data.kind === 'route_proof' || data.kind === 'route_password') &&
+        ticket &&
+        opened &&
+        !handedOff &&
+        identity
+      ) {
+        password = data.kind === 'route_password';
+        const proof: LoginProof =
+          data.kind === 'route_proof' ? data.proof : { recipient: data.recipient };
+        const signature = await crypto.subtle.sign(
+          { name: 'ECDSA', hash: 'SHA-256' },
+          identity.privateKey,
+          deviceChallenge(ticket, proof) as BufferSource
+        );
+        if (!stopped)
+          port.postMessage({
+            kind: 'proof',
+            proof,
+            attestation: routeEncode(new Uint8Array(signature)),
+          });
+        return;
+      }
+      if (data.kind === 'route_login') {
+        if (!relay) return stop('identity');
+        relay.postMessage(data.data);
         return;
       }
       // Only classify trusted SSH control envelopes. Never include messages or fingerprints in failures.
@@ -205,7 +157,7 @@ function dial(site: string, port: MessagePort) {
         session.postMessage(data);
       if (data.kind === 'failed' || (data.kind === 'close' && !data.channel)) stop();
     } catch {
-      stop(data.kind === 'route_proof' ? 'identity' : 'network');
+      stop(data.kind === 'route_proof' || data.kind === 'route_password' ? 'identity' : 'network');
     }
   };
   port.onmessage = async ({ data }) => {
@@ -227,8 +179,22 @@ function dial(site: string, port: MessagePort) {
           if (['send', 'attach', 'close', 'agent_exec', 'agent_exec_abort'].includes(msg.kind))
             send(msg);
         };
-        port.postMessage({ kind: 'ready' }, [channel.port2]);
-        send({ kind: 'route_auth', box: data.box });
+        if (password) {
+          const login = new MessageChannel();
+          relay = login.port1;
+          relay.onmessage = ({ data }) => {
+            if (data?.kind === 'login_closed') {
+              session.postMessage({ kind: 'close', channel: 0, code: data.code });
+              stop();
+            } else if (typeof data === 'string' || data instanceof ArrayBuffer) {
+              send({ kind: 'route_login', data });
+            }
+          };
+          port.postMessage({ kind: 'ready' }, [channel.port2, login.port2]);
+        } else {
+          port.postMessage({ kind: 'ready' }, [channel.port2]);
+          send({ kind: 'route_auth', box: data.box });
+        }
       } else if (data.kind === 'cancel') stop();
     } catch {
       stop('identity');
@@ -239,22 +205,15 @@ function dial(site: string, port: MessagePort) {
 export function initRouteFrame() {
   if (location.origin !== LOCAL_ORIGIN || !window.isSecureContext) return;
   const site = document.referrer ? new URL(document.referrer).origin : '';
-  if (location.pathname === '/route-approve') return approval(site);
   if (!site.startsWith('https://') || window === window.top || window.parent !== window.top) return;
-  window.addEventListener('message', async (event) => {
+  window.addEventListener('message', (event) => {
     if (event.source !== window.parent || event.origin !== site || event.ports.length !== 1) return;
     const [port] = event.ports;
-    const { action, ticket } = event.data ?? {};
+    const { action } = event.data ?? {};
     try {
       if (action === 'measure') return measure(site, port);
       if (action === 'dial') return dial(site, port);
-      if (action !== 'status' && action !== 'revoke') throw Error();
-      readTarget(ticket, site, 'enroll');
-      const response = await localPost(action, ticket);
-      if (action === 'revoke') port.postMessage({ kind: 'revoked' });
-      else if ((await response.json()).allowed === true) {
-        port.postMessage({ kind: 'allowed', ...(await attest(ticket)) });
-      } else port.postMessage({ kind: 'pending' });
+      port.close();
     } catch {
       port.postMessage(
         action === 'dial'

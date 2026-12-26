@@ -507,12 +507,29 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
 
   const stub = getUserDBStub(env, await userDbRouteKey(user));
 
+  const login = /^\/api\/servers\/([1-9]\d*)\/route-login$/.exec(url.pathname);
+  if (login && request.method === 'GET') {
+    const token = /^cloudssh-login-v2,\s*route\.([\w-]{43})$/.exec(
+      request.headers.get('Sec-WebSocket-Protocol') ?? ''
+    )?.[1];
+    if (!token || url.search || url.protocol !== 'https:' || !hasSameWebSocketOrigin(request, url) ||
+        request.headers.get('Upgrade') !== 'websocket') return new Response(null, { status: 403 });
+    if (getRateLimitRetryAfter(request.headers.get('CF-Connecting-IP')) !== null) {
+      return new Response(null, { status: 429 });
+    }
+    // No browser-supplied identity headers, cookies, URLs or bearer subprotocol in the upgrade.
+    return stub.fetch(new Request('https://internal/internal/route-login', { headers: {
+      Upgrade: 'websocket', 'Sec-WebSocket-Protocol': 'cloudssh-login-v2',
+      'x-route-user': String(user.id), 'x-route-site': url.origin, 'x-route-server': login[1],
+      'x-route-owner': await routeOwner(request, user, env), 'x-route-login': token,
+    } }));
+  }
   const route = /^\/api\/servers\/([1-9]\d*)\/route$/.exec(url.pathname);
   if (route && request.method === 'POST') {
     if (url.protocol !== 'https:' || request.headers.get('Origin') !== url.origin ||
         request.headers.get('Content-Type') !== 'application/json') return new Response(null, { status: 403 });
     const input = await readRouteBody(request);
-    if (!input || !['enroll', 'activate', 'revoke', 'dial', 'authenticate', 'measure', 'measurePair', 'release'].includes(input.action)) {
+    if (!input || !['dial', 'authenticate', 'measure', 'measurePair', 'release'].includes(input.action)) {
       return new Response(null, { status: 400 });
     }
     const client = request.headers.get('CF-Connecting-IP');

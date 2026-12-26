@@ -1,5 +1,5 @@
 // CloudSSH Local runs as the current desktop user. Installing the login item
-// requires explicit user action; no site or browser is registered.
+// can optionally trust a site for public SSH without binding LAN access.
 package main
 
 import (
@@ -123,7 +123,7 @@ func stopServer(dir string) error {
 	return errors.New("cannot stop CloudSSH Local; close the previous process and retry")
 }
 
-func run(cmd string) error {
+func run(cmd, site string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -167,6 +167,12 @@ func run(cmd string) error {
 		}
 		for i := 0; i < 80; i++ {
 			if running(dir) {
+				// A failed startup must not leave new public routing permissions behind.
+				if site != "" {
+					if err := registerRouteSite(dir, site); err != nil {
+						return err
+					}
+				}
 				fmt.Println("CloudSSH Local is running. Starts at login for this user.")
 				return nil
 			}
@@ -188,7 +194,7 @@ func run(cmd string) error {
 		if err := stopServer(dir); err != nil {
 			return err
 		}
-		for _, name := range []string{"running", "control", "pair", "browser", "site", routeFile, filepath.Base(executable(dir))} {
+		for _, name := range []string{"running", "control", "pair", "browser", "site", legacyRouteFile, routeSitesFile, filepath.Base(executable(dir))} {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 				return err
 			}
@@ -207,11 +213,18 @@ func run(cmd string) error {
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Println("CloudSSH Local | install | status | uninstall")
+	var site string
+	if len(os.Args) == 3 && os.Args[1] == "install" {
+		site = os.Args[2]
+		if !validRouteSite(site) {
+			fmt.Fprintln(os.Stderr, "expected a canonical HTTPS origin")
+			os.Exit(1)
+		}
+	} else if len(os.Args) != 2 {
+		fmt.Println("CloudSSH Local | install [https://host[:port]] | status | uninstall")
 		return
 	}
-	if err := run(os.Args[1]); err != nil {
+	if err := run(os.Args[1], site); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

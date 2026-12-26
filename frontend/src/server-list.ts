@@ -57,6 +57,7 @@ export interface ServerConfig {
   port: number;
   username: string;
   auth_method: 'password' | 'publickey' | 'none';
+  route_fingerprint?: string | null;
   credential_id?: number | null;
   credential_name?: string | null;
   region?: string | null;
@@ -753,6 +754,7 @@ export class ServerList {
       if (userInfo) userInfo.replaceChildren();
     }
     this.servers = [];
+    void this.routing?.refresh();
     this.rdpProfiles = [];
     for (const kind of ['ssh', 'rdp'] as const) {
       this.listState[kind].loaded = false;

@@ -20,6 +20,21 @@ const targets = [
 ];
 const repo = 'https://github.com/newbietan/CloudSSH';
 
+// A background request must never be the operation that asks for local-network
+// access. On engines without a queryable permission, reuse a successful check
+// from the ordinary Local UI in this tab. This hint cannot authorize a socket.
+let observedLocal = false;
+export async function canCheckLocalSilently(): Promise<boolean> {
+  for (const name of ['loopback-network', 'local-network-access', 'local-network']) {
+    try {
+      const access = await navigator.permissions.query({ name: name as PermissionName });
+      return access.state === 'granted';
+    } catch { /* unsupported permission name */ }
+  }
+  if (observedLocal) return true;
+  try { return sessionStorage.getItem('cloudssh_local_seen') === 'true'; } catch { return false; }
+}
+
 export interface BridgedLocalSession {
   sessionId: string;
   label: string;
@@ -267,8 +282,10 @@ function installation(): HTMLElement {
     download.textContent = t('local.download', { name });
     download.href = `${repo}/releases/download/cloudssh-local/${name}`;
     if (preview) preview.href = `${repo}/actions/runs/${run}/artifacts/${ids[platform.selectedIndex]}`;
-    command.textContent = target.startsWith('windows') ? '.\\cloudssh-local.exe install' :
-      'chmod +x ./cloudssh-local\n./cloudssh-local install';
+    // Pin a literal origin at install time. Never put URL paths or shell metacharacters here.
+    const site = /^https:\/\/[a-z0-9.-]+(?::[0-9]+)?$/.test(location.origin) ? ` ${location.origin}` : '';
+    command.textContent = target.startsWith('windows') ? `.\\cloudssh-local.exe install${site}` :
+      `chmod +x ./cloudssh-local\n./cloudssh-local install${site}`;
   };
   update();
   platform.addEventListener('change', update);
@@ -509,6 +526,8 @@ export function mountLocalDevice(
         unavailable('local.notDetected');
         return;
       }
+      observedLocal = true;
+      try { sessionStorage.setItem('cloudssh_local_seen', 'true'); } catch { /* tab memory only */ }
       const state = localUpdateState(response.headers, __LOCAL_BUILD__);
       if (state === 'required') {
         unavailable('local.update');

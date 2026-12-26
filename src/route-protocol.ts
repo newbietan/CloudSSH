@@ -15,20 +15,21 @@ export interface RouteTarget {
   username: string;
   fingerprint: string;
   authMethod: 'password' | 'publickey' | 'none';
-  purpose: 'enroll' | 'dial' | 'measure';
+  purpose: 'dial' | 'measure';
   nonce: string;
   expires: number;
 }
 
-export function deviceChallenge(ticket: RouteTicket, proof?: RouteProof): Uint8Array {
+export type LoginProof = RouteProof | Pick<RouteProof, 'recipient'>;
+
+export function deviceChallenge(ticket: RouteTicket, proof: LoginProof): Uint8Array {
   return new TextEncoder().encode(
     JSON.stringify([
-      'cloudssh-route-device-v1',
+      'cloudssh-route-device-v2',
       ticket.authority,
       ticket.signature,
-      ...(proof
-        ? [proof.recipient, proof.hash, proof.hostKey, proof.signature, proof.algorithms]
-        : []),
+      proof.recipient,
+      ...('hash' in proof ? [proof.hash, proof.hostKey, proof.signature, proof.algorithms] : []),
     ])
   );
 }

@@ -201,10 +201,6 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if r.Method == http.MethodPost && (r.URL.Path == "/route-allow" || r.URL.Path == "/route-revoke" || r.URL.Path == "/route-status") {
-		b.routePost(w, r)
-		return
-	}
 	if r.URL.Path != "/authorize" || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/octet-stream" {
 		deny()
 		return
@@ -220,7 +216,7 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func serveAsset(w http.ResponseWriter, path string) {
 	var mime string
 	switch {
-	case path == "/" || path == "/route-approve" || frameOnly(path):
+	case path == "/" || frameOnly(path):
 		path = "/index.html"
 		mime = "text/html; charset=utf-8"
 	case strings.HasPrefix(path, "/assets/") && strings.HasSuffix(path, ".js"):

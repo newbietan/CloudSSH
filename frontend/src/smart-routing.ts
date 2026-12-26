@@ -1,22 +1,18 @@
+import { isHostKeyFingerprint } from '../../src/known-hosts-schema';
 import { LOCAL_ORIGIN } from '../../src/local-protocol';
 import { parseRdpDirectHost } from '../../src/rdp-schema';
 import { routeDecode, routeEncode, type RouteBox } from '../../src/route-auth';
 import type { RouteSample, RouteTarget, RouteTicket } from '../../src/route-protocol';
 import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
-import { localizedElement, t } from './i18n';
+import { t } from './i18n';
 import { supportsLocalDevice } from './local-platform';
-import { BridgedLocalSocket } from './local-setup';
-import { createModalHeader } from './modal-ui';
+import { BridgedLocalSocket, canCheckLocalSilently } from './local-setup';
 import { RouteQuality } from './route-quality';
-import { mountRouteSettings } from './route-settings';
 import type { ServerConfig } from './server-list';
-import { requestText } from './ui-feedback';
 
-interface Grant {
+interface Candidate {
   id: number;
-  revision: string;
-  grant: string;
-  placement: string;
+  key: string;
 }
 class RouteDenied extends Error {}
 interface Issued {
@@ -24,20 +20,18 @@ interface Issued {
   keyType?: string;
   idleMs?: number;
 }
-interface Approved {
-  device: string;
-  attestation: string;
-}
 interface Connected {
-  box: RouteBox;
+  box?: RouteBox;
+  loginToken?: string;
   agentToken: string;
   sessionId: string;
 }
 const encoder = new TextEncoder();
-const unavailable = () => new Error(t('routing.unavailable'));
+const unavailable = () => new Error(t('terminal.connectionError'));
 const hash = async (key: string) =>
   routeEncode(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(key))));
 const eligible = (row: ServerConfig) =>
+  isHostKeyFingerprint(row.route_fingerprint) &&
   !row.jump_server_id &&
   !row.cf_ssh_ca_team &&
   row.transport_type !== 'cf_tunnel' &&
@@ -45,11 +39,31 @@ const eligible = (row: ServerConfig) =>
   !!parseRdpDirectHost(row.host);
 const revision = (row: ServerConfig) =>
   hash(
-    JSON.stringify([row.id, row.host, row.port, row.username, row.auth_method, row.credential_id])
+    JSON.stringify([
+      row.id,
+      row.host,
+      row.port,
+      row.username,
+      row.auth_method,
+      row.credential_id,
+      row.route_fingerprint,
+      row.region || row.inferred_hint || '',
+    ])
   );
-const placement = (row: ServerConfig) => row.region || row.inferred_hint || '';
-const targetOf = (ticket: RouteTicket): RouteTarget =>
-  JSON.parse(new TextDecoder().decode(routeDecode(ticket.payload, 4096)));
+function matches(ticket: RouteTicket, row: ServerConfig) {
+  const target: RouteTarget = JSON.parse(
+    new TextDecoder().decode(routeDecode(ticket.payload, 4096))
+  );
+  return (
+    target.site === location.origin &&
+    target.serverId === row.id &&
+    target.host === row.host &&
+    target.port === row.port &&
+    target.fingerprint === row.route_fingerprint &&
+    target.username === row.username &&
+    target.authMethod === row.auth_method
+  );
+}
 
 function latency(sample?: RouteSample | null) {
   if (
@@ -64,7 +78,7 @@ function latency(sample?: RouteSample | null) {
   return (sample.tcpMs + sample.bannerMs) / 2 + (sample.relayMs ?? 0);
 }
 
-/** This document is not the LAN UI. No browser probe without a grant or explicit enrollment. */
+/** Separate from the LAN UI. Do not trigger an OS/browser permission dialog. */
 class RouteFrame {
   private frame?: HTMLIFrameElement;
   private opening?: Promise<HTMLIFrameElement>;
@@ -72,6 +86,14 @@ class RouteFrame {
     signal.addEventListener('abort', () => this.frame?.remove(), { once: true });
   }
   async open() {
+    if (
+      !(await canCheckLocalSilently()) ||
+      this.signal.aborted ||
+      document.hidden ||
+      !navigator.onLine
+    ) {
+      throw unavailable();
+    }
     if (this.frame?.isConnected) return this.frame;
     this.opening ??= this.mount().finally(() => {
       this.opening = undefined;
@@ -91,7 +113,7 @@ class RouteFrame {
     if (
       head.status !== 204 ||
       head.headers.get('X-CloudSSH-Local') !== 'embed-v1' ||
-      !head.headers.get('X-CloudSSH-Features')?.split(/\s+/).includes('smart-route-v1')
+      !head.headers.get('X-CloudSSH-Features')?.split(/\s+/).includes('smart-route-v2')
     )
       throw unavailable();
     const frame = document.createElement('iframe');
@@ -122,92 +144,52 @@ class RouteFrame {
     this.frame = frame;
     return frame;
   }
-  channel(action: string, ticket?: RouteTicket) {
+  channel(action: 'measure' | 'dial') {
     if (!this.frame?.contentWindow || this.signal.aborted) throw unavailable();
     const { port1, port2 } = new MessageChannel();
-    this.frame.contentWindow.postMessage({ action, ticket }, LOCAL_ORIGIN, [port2]);
+    this.frame.contentWindow.postMessage({ action }, LOCAL_ORIGIN, [port2]);
     return port1;
-  }
-  async request(action: 'status' | 'revoke', ticket: RouteTicket): Promise<Approved | null> {
-    const port = this.channel(action, ticket);
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        port.close();
-        reject(unavailable());
-      }, 4000);
-      port.onmessage = ({ data }) => {
-        clearTimeout(timer);
-        port.close();
-        if (data.kind === 'failed') reject(unavailable());
-        else
-          resolve(
-            data.kind === 'allowed' ? { device: data.device, attestation: data.attestation } : null
-          );
-      };
-    });
   }
 }
 
-function awaitApproval(
-  frame: RouteFrame,
-  ticket: RouteTicket,
-  signal: AbortSignal
-): Promise<Approved | null> {
-  const dialog = document.createElement('dialog');
-  dialog.className = 'app-modal';
-  dialog.setAttribute('aria-labelledby', 'route-approve-title');
-  const panel = document.createElement('section');
-  panel.className = 'app-modal__panel app-modal__inset space-y-4';
-  const { header } = createModalHeader('route-approve-title', 'routing.approvalTitle', () =>
-    dialog.close()
-  );
-  const hint = localizedElement('p', 'routing.approvalHint');
-  const link = localizedElement('a', 'routing.approvalLink');
-  link.href = `${LOCAL_ORIGIN}/route-approve#${encodeURIComponent(JSON.stringify(ticket))}`;
-  link.rel = 'noopener';
-  link.referrerPolicy = 'origin';
-  link.target = '_blank';
-  link.className = 'block text-primary underline';
-  panel.append(header, hint, link);
-  dialog.append(panel);
-  document.body.append(dialog);
-  dialog.showModal();
-  return new Promise((resolve, reject) => {
-    const abort = () => dialog.close();
-    const deadline = setTimeout(() => {
-      reject(new Error(t('routing.failed')));
-      abort();
-    }, 230_000);
-    let timer: ReturnType<typeof setTimeout>;
-    const checkApproval = async () => {
+// The page only carries opaque SSH bytes and the sealed handoff after rekey.
+// The one-use capability stays out of URLs, storage and the loopback frame.
+function relayLogin(id: number, token: string, port: MessagePort): () => void {
+  const ws = new WebSocket(`wss://${location.host}/api/servers/${id}/route-login`, [
+    'cloudssh-login-v2',
+    `route.${token}`,
+  ]);
+  ws.binaryType = 'arraybuffer';
+  let completed = false;
+  const close = () => {
+    port.close();
+    ws.close();
+  };
+  ws.onmessage = ({ data }) => {
+    if (completed) return;
+    if (typeof data === 'string') {
       try {
-        const approved = !document.hidden && (await frame.request('status', ticket));
-        if (!dialog.open || signal.aborted) return;
-        if (approved) {
-          resolve(approved);
-          dialog.close();
-        } else timer = setTimeout(checkApproval, 1200);
+        completed = JSON.parse(data).type === 'route_handoff';
       } catch {
-        reject(unavailable());
-        abort();
+        ws.close();
+        return;
       }
-    };
-    signal.addEventListener('abort', abort, { once: true });
-    dialog.onclose = () => {
-      clearTimeout(deadline);
-      clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
-      dialog.remove();
-      resolve(null);
-    };
-    void checkApproval();
-  });
+    }
+    port.postMessage(data);
+  };
+  ws.onclose = ({ code }) => {
+    if (!completed) port.postMessage({ kind: 'login_closed', code });
+    port.close();
+  };
+  port.onmessage = ({ data }) => {
+    if (ws.readyState === WebSocket.OPEN && !completed) ws.send(data);
+  };
+  return close;
 }
 
 export class SmartRouting {
-  private grants = new Map<number, Grant>();
+  private candidates = new Map<number, Candidate>();
   private quality?: RouteQuality;
-  private storageKey = '';
   private frame: RouteFrame;
   private loaded: Promise<void>;
   private generation = 0;
@@ -217,7 +199,6 @@ export class SmartRouting {
   private ready = false;
   private retry = 0;
   private sessions = new Set<BridgedLocalSocket>();
-  private stopped = new Set<string>();
   private next = new Map<number, number>();
 
   static create(scope: string, rows: () => ServerConfig[], signal: AbortSignal) {
@@ -233,20 +214,8 @@ export class SmartRouting {
     this.frame = new RouteFrame(signal);
     this.loaded = hash(scope).then(async (digest) => {
       if (signal.aborted) return;
-      this.storageKey = `cloudssh_routes_v1:${digest}`;
       this.quality = new RouteQuality(digest);
-      this.grants = this.readGrants();
-      if (this.grants.size) {
-        this.quality.retain([...this.grants.values()].map((entry) => entry.grant));
-        await this.quality.load();
-      }
-    });
-    mountRouteSettings({
-      signal,
-      servers: () => rows().filter(eligible),
-      enabled: (id) => this.grants.has(id),
-      enroll: (id) => this.enroll(id),
-      revoke: (id) => this.revoke(id),
+      await this.quality.load();
     });
     const reset = () => {
       this.network++;
@@ -272,18 +241,6 @@ export class SmartRouting {
       { signal }
     );
     window.addEventListener('online', reset, { signal });
-    window.addEventListener(
-      'storage',
-      (event) => {
-        if (!this.storageKey || (event.key !== this.storageKey && event.key !== null)) return;
-        // A storage event can withdraw consent, never start probing another tab's newly added targets.
-        const stored = this.readGrants();
-        for (const item of this.grants.values()) {
-          if (stored.get(item.id)?.grant !== item.grant) this.forget(item, false);
-        }
-      },
-      { signal }
-    );
     document.addEventListener('visibilitychange', () => void this.collectDue(), { signal });
     const timer = setInterval(() => void this.collectDue(), 8000);
     signal.addEventListener(
@@ -297,76 +254,32 @@ export class SmartRouting {
     );
   }
 
-  private readGrants() {
-    const result = new Map<number, Grant>();
-    try {
-      const stored = JSON.parse(localStorage.getItem(this.storageKey) || '[]');
-      for (const entry of stored.slice(0, 128)) {
-        if (
-          Number.isSafeInteger(entry?.id) &&
-          /^[\w-]{43}$/.test(entry.grant) &&
-          /^[\w-]{43}$/.test(entry.revision)
-        ) {
-          result.set(entry.id, entry);
-        }
-      }
-    } catch {
-      /* storage is optional */
-    }
-    return result;
-  }
-
-  private persist(entry: Grant, action: 'add' | 'update' | 'remove') {
-    const stored = this.readGrants();
-    if (action !== 'add' && stored.get(entry.id)?.grant !== entry.grant) return;
-    if (action === 'remove') stored.delete(entry.id);
-    else stored.set(entry.id, entry);
-    try {
-      localStorage.setItem(this.storageKey, JSON.stringify([...stored.values()]));
-    } catch {
-      /* this tab only */
-    }
-  }
-
-  private forget(entry: Grant, persist = true) {
-    if (this.grants.get(entry.id) !== entry) return;
-    this.grants.delete(entry.id);
-    this.next.delete(entry.id);
-    this.quality?.forget(entry.grant);
-    if (persist) this.persist(entry, 'remove');
-  }
-
   async refresh() {
     const generation = ++this.generation;
+    this.listed = false;
+    if (!this.rows().length) {
+      this.candidates.clear();
+      this.next.clear();
+      return;
+    }
     await this.loaded;
     if (this.signal.aborted || generation !== this.generation) return;
-    this.listed = false;
-    const entries = [...this.grants.values()];
-    const rows = new Map(this.rows().map((row) => [row.id, row]));
-    const stale = await Promise.all(
-      entries.map(async (entry) => {
-        const row = rows.get(entry.id);
-        return !row || !eligible(row) || entry.revision !== (await revision(row));
-      })
+    const entries = await Promise.all(
+      this.rows()
+        .filter(eligible)
+        .map(async (row) => {
+          const old = this.candidates.get(row.id);
+          const key = await revision(row);
+          return old?.key === key ? old : { id: row.id, key };
+        })
     );
-    if (generation !== this.generation || this.signal.aborted) return;
-    for (const [i, entry] of entries.entries()) {
-      if (this.grants.get(entry.id) !== entry) continue;
-      const row = rows.get(entry.id);
-      if (!row || stale[i]) {
-        this.forget(entry);
-        continue;
-      }
-      const region = placement(row);
-      if (region !== entry.placement) {
-        // A region change moves the Worker leg but never changes the approved SSH identity.
-        this.quality?.forget(entry.grant);
-        this.next.delete(entry.id);
-        const updated = { ...entry, placement: region };
-        this.grants.set(entry.id, updated);
-        this.persist(updated, 'update');
-      }
+    if (this.signal.aborted || generation !== this.generation) return;
+    const next = new Map(entries.map((entry) => [entry.id, entry]));
+    for (const [id, old] of this.candidates) {
+      if (next.get(id) !== old) this.next.delete(id);
     }
+    this.candidates = next;
+    this.quality?.retain(entries.map((entry) => entry.key));
     this.listed = true;
     void this.collectDue();
   }
@@ -386,100 +299,10 @@ export class SmartRouting {
       signal: AbortSignal.any([this.signal, AbortSignal.timeout(8000)]),
     });
     if (!response.ok) {
-      if ([401, 403, 409].includes(response.status)) {
-        const entry = this.grants.get(id);
-        if (
-          entry &&
-          fields.grant === entry.grant &&
-          response.status !== 401 &&
-          (action === 'dial' || action === 'measure')
-        )
-          this.forget(entry);
-        throw new RouteDenied(t(response.status === 409 ? 'routing.notPinned' : 'routing.failed'));
-      }
-      throw new Error(t('routing.failed'));
+      if ([401, 403, 409].includes(response.status)) throw new RouteDenied(t('routing.denied'));
+      throw unavailable();
     }
     return response.json();
-  }
-
-  private async enroll(id: number) {
-    await this.loaded;
-    const row = this.rows().find((item) => item.id === id);
-    if (!row || !eligible(row)) throw unavailable();
-    await this.frame.open().catch(() => {
-      throw unavailable();
-    });
-    const { ticket } = await this.api<Issued>(id, 'enroll');
-    const target = targetOf(ticket);
-    if (
-      target.site !== location.origin ||
-      target.serverId !== id ||
-      target.host !== row.host ||
-      target.port !== row.port ||
-      target.username !== row.username
-    )
-      throw new Error(t('routing.failed'));
-    const approval = await awaitApproval(this.frame, ticket, this.signal);
-    if (!approval || this.signal.aborted) return;
-    let passwordProof: string | undefined;
-    if (target.authMethod === 'password') {
-      const password = await requestText({
-        title: t('routing.title'),
-        message: t('routing.passwordProof'),
-        inputType: 'password',
-        required: false,
-        maxLength: 4096,
-      });
-      if (password === null || this.signal.aborted) return;
-      const key = await crypto.subtle.importKey(
-        'raw',
-        encoder.encode(`route-v1:${password}`),
-        { name: 'HMAC', hash: 'SHA-256' },
-        false,
-        ['sign']
-      );
-      passwordProof = routeEncode(
-        new Uint8Array(
-          await crypto.subtle.sign(
-            'HMAC',
-            key,
-            encoder.encode(`${approval.device}:${ticket.signature}`)
-          )
-        )
-      );
-    }
-    const { grant } = await this.api<{ grant: string }>(id, 'activate', {
-      ...approval,
-      passwordProof,
-      ticketId: ticket.signature,
-    });
-    await this.quality?.load();
-    const entry = { id, grant, revision: await revision(row), placement: placement(row) };
-    if (this.signal.aborted) return;
-    this.grants.set(id, entry);
-    this.persist(entry, 'add');
-    this.ready = true;
-    this.next.delete(id);
-    void this.collectDue();
-  }
-
-  private async revoke(id: number) {
-    const entry = this.grants.get(id);
-    if (!entry) return;
-    this.stopped.add(entry.grant);
-    try {
-      await this.api(id, 'revoke', { grant: entry.grant });
-      this.forget(entry);
-    } finally {
-      this.stopped.delete(entry.grant);
-    }
-    try {
-      const { ticket } = await this.api<Issued>(id, 'enroll');
-      await this.frame.open();
-      await this.frame.request('revoke', ticket);
-    } catch {
-      /* Cloud authorization is already revoked even if the service is offline. */
-    }
   }
 
   private async collectDue() {
@@ -487,7 +310,7 @@ export class SmartRouting {
     if (
       !quality ||
       !this.listed ||
-      !this.grants.size ||
+      !this.candidates.size ||
       this.measuring ||
       this.signal.aborted ||
       document.hidden ||
@@ -495,18 +318,13 @@ export class SmartRouting {
       this.retry > Date.now()
     )
       return;
-    const entry = [...this.grants.values()]
-      .filter(
-        (entry) =>
-          quality.due(entry.grant) &&
-          !this.stopped.has(entry.grant) &&
-          (this.next.get(entry.id) ?? 0) <= Date.now()
-      )
+    const entry = [...this.candidates.values()]
+      .filter((entry) => quality.due(entry.key) && (this.next.get(entry.id) ?? 0) <= Date.now())
       .sort((a, b) => this.rankServer(b.id) - this.rankServer(a.id))[0];
     // A warm cache still needs a live isolated transport, not an extra target probe.
     if (
       !entry &&
-      (this.ready || ![...this.grants.values()].some((item) => quality.prefer(item.grant)))
+      (this.ready || ![...this.candidates.values()].some((item) => quality.prefer(item.key)))
     )
       return;
     const network = this.network;
@@ -514,17 +332,24 @@ export class SmartRouting {
     try {
       await this.frame.open();
       this.ready = true;
-      if (!entry || this.signal.aborted || document.hidden || this.grants.get(entry.id) !== entry)
+      if (
+        !entry ||
+        !this.listed ||
+        this.signal.aborted ||
+        document.hidden ||
+        this.candidates.get(entry.id) !== entry
+      )
         return;
       const [local, worker] = await this.measurePair(entry);
-      if (!document.hidden && network === this.network && this.grants.get(entry.id) === entry) {
-        quality.recordPair(entry.grant, local, worker);
+      if (!document.hidden && network === this.network && this.candidates.get(entry.id) === entry) {
+        quality.recordPair(entry.key, local, worker);
       }
     } catch {
       if (!this.ready) this.retry = Date.now() + 60000;
     } finally {
       this.measuring = false;
-      if (entry && this.grants.get(entry.id) === entry) this.next.set(entry.id, Date.now() + 60000);
+      if (entry && this.candidates.get(entry.id) === entry)
+        this.next.set(entry.id, Date.now() + 60000);
     }
   }
 
@@ -535,7 +360,7 @@ export class SmartRouting {
     );
   }
 
-  private async measurePair({ id, grant }: Grant): Promise<[number | null, number | null]> {
+  private async measurePair({ id, key }: Candidate): Promise<[number | null, number | null]> {
     const port = this.frame.channel('measure');
     let comparison: Promise<number | null> | undefined;
     const local = await new Promise<number | null>((resolve, reject) => {
@@ -550,14 +375,30 @@ export class SmartRouting {
       port.onmessage = async ({ data }) => {
         if (data.kind === 'nonce') {
           try {
-            const { ticket } = await this.api<Issued>(id, 'measure', { grant, nonce: data.nonce });
-            if (document.hidden || this.grants.get(id)?.grant !== grant) throw unavailable();
+            if (
+              !this.listed ||
+              this.candidates.get(id)?.key !== key ||
+              document.hidden ||
+              !navigator.onLine
+            ) {
+              throw unavailable();
+            }
+            const { ticket } = await this.api<Issued>(id, 'measure', { nonce: data.nonce });
+            const row = this.rows().find((row) => row.id === id);
+            if (
+              document.hidden ||
+              !navigator.onLine ||
+              this.candidates.get(id)?.key !== key ||
+              !row ||
+              !matches(ticket, row)
+            )
+              throw unavailable();
             port.postMessage({ kind: 'ticket', ticket });
             const started = performance.now();
             comparison = this.api<{ sample: RouteSample | null; processingMs: number }>(
               id,
               'measurePair',
-              { grant, ticketId: ticket.signature }
+              { ticketId: ticket.signature }
             )
               .then(({ sample, processingMs }) => {
                 const measured = latency(sample);
@@ -581,27 +422,32 @@ export class SmartRouting {
 
   /** Only a failure before TCP/KEX may transparently select Worker. Never retry userauth. */
   async connect(row: ServerConfig): Promise<BridgedLocalSocket | null> {
-    const entry = this.grants.get(row.id);
+    const entry = this.candidates.get(row.id);
     if (
       !entry ||
       !this.listed ||
       !eligible(row) ||
       !this.ready ||
-      !this.quality?.prefer(entry.grant) ||
-      entry.revision !== (await revision(row))
+      !this.quality?.prefer(entry.key) ||
+      entry.key !== (await revision(row)) ||
+      !(await canCheckLocalSilently())
     )
       return null;
-    const { id, grant } = entry;
-    if (this.stopped.has(grant)) throw new Error(t('routing.denied'));
-    const withdrawn = () =>
-      this.signal.aborted || this.grants.get(id) !== entry || this.stopped.has(grant);
+    const { id, key } = entry;
+    const withdrawn = () => this.signal.aborted || this.candidates.get(id) !== entry;
     if (withdrawn()) throw new RouteDenied(t('routing.denied'));
     const port = this.frame.channel('dial');
     return new Promise((resolve, reject) => {
       let opened = false;
       let settled = false;
       let ticket: RouteTicket | undefined;
+      let device: string | undefined;
       let connection: Connected | undefined;
+      const release = () => {
+        if (!this.signal.aborted && connection) {
+          void this.api(id, 'release', { agentToken: connection.agentToken }).catch(() => {});
+        }
+      };
       const cancel = () => stop(false);
       const timer = setTimeout(cancel, 25000);
       const done = () => {
@@ -614,10 +460,10 @@ export class SmartRouting {
         if (settled) return;
         port.postMessage({ kind: 'cancel' });
         done();
+        release();
         if (denied || withdrawn()) return reject(new RouteDenied(t('routing.denied')));
-        this.quality?.failure(grant, 'local');
+        this.quality?.failure(key, 'local');
         // After TCP has opened, leave a new login to an explicit user action.
-        // A transport failure is not a permanent denial of this grant.
         if (opened) reject(new Error(t('terminal.connectionError')));
         else resolve(null);
       };
@@ -631,35 +477,37 @@ export class SmartRouting {
         }
         try {
           if (data.kind === 'nonce') {
-            const issued = await this.api<Issued>(id, 'dial', { grant, nonce: data.nonce });
-            if (settled || withdrawn()) return stop(true);
+            device = data.device;
+            const issued = await this.api<Issued>(id, 'dial', { device, nonce: data.nonce });
+            if (settled || withdrawn() || !matches(issued.ticket, row)) return stop(true);
             ticket = issued.ticket;
             port.postMessage({ kind: 'ticket', ...issued });
           } else if (data.kind === 'connected') opened = true;
           else if (data.kind === 'proof' && ticket && opened) {
             connection = await this.api<Connected>(id, 'authenticate', {
-              grant,
               ticketId: ticket.signature,
-              device: data.device,
+              device,
               attestation: data.attestation,
               proof: data.proof,
             });
-            if (settled || withdrawn()) {
-              if (!this.signal.aborted)
-                void this.api(id, 'release', { agentToken: connection.agentToken }).catch(() => {});
-              return stop(true);
-            }
+            if (settled) return release();
+            if (withdrawn()) return stop(true);
             port.postMessage({ kind: 'authenticated', box: connection.box });
-          } else if (data.kind === 'ready' && connection && ports.length === 1) {
-            const { agentToken, sessionId } = connection;
+          } else if (
+            data.kind === 'ready' &&
+            connection &&
+            ports.length === (connection.loginToken ? 2 : 1)
+          ) {
+            const { agentToken, sessionId, loginToken } = connection;
+            const closeLogin = loginToken ? relayLogin(id, loginToken, ports[1]) : undefined;
             const socket = new BridgedLocalSocket(
               ports[0],
               () => {
+                closeLogin?.();
                 this.sessions.delete(socket);
-                if (!this.signal.aborted)
-                  void this.api(id, 'release', { agentToken }).catch(() => {});
+                release();
               },
-              { routeKey: grant, agentToken, sessionId }
+              { routeKey: key, agentToken, sessionId }
             );
             this.sessions.add(socket);
             done();
@@ -673,15 +521,15 @@ export class SmartRouting {
   }
 
   routeObserver(id: number, direct: boolean) {
-    const grant = this.grants.get(id)?.grant;
-    if (!grant) return;
+    const key = this.candidates.get(id)?.key;
+    if (!key) return;
     const route = direct ? 'local' : 'worker';
-    const current = () => (this.grants.get(id)?.grant === grant ? this.quality : undefined);
+    const current = () => (this.candidates.get(id)?.key === key ? this.quality : undefined);
     return {
-      rtt: (ms: number) => current()?.sample(grant, route, ms),
-      failure: () => current()?.failure(grant, route),
+      rtt: (ms: number) => current()?.sample(key, route, ms),
+      failure: () => current()?.failure(key, route),
       transfer: (bytes: number, ms: number, direction: 'upload' | 'download') =>
-        current()?.transfer(grant, route, bytes, ms, direction),
+        current()?.transfer(key, route, bytes, ms, direction),
     };
   }
 }

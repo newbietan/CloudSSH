@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,8 +68,10 @@ func TestRouteSSH(t *testing.T) {
 	b := newBridge(t.TempDir(), cancel)
 	defer b.revoke()
 	key, lanKey := device(t)
+	var lookups atomic.Int32
 	peers := make(chan net.Conn, 2)
 	b.lookup = func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		lookups.Add(1)
 		if network != "ip" || host != "ssh.example.com." {
 			t.Error("unexpected lookup", network, host)
 		}
@@ -134,14 +137,22 @@ func TestRouteSSH(t *testing.T) {
 		}
 	}
 	denied(request("dial", nil))
-	enroll := signedRoute(t, key, nil)
-	if postRoute(b, "/route-allow", enroll, nil).Code != 204 {
-		t.Fatal("could not enroll")
+	denied(request("measure", nil))
+	// An unrelated legacy grant permits frame discovery, not arbitrary tickets.
+	legacy, _ := json.Marshal(map[string]bool{secret(): true})
+	if err := save(b.dir, legacyRouteFile, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := registerRouteSite(b.dir, "https://cloudssh.test"); err != nil {
+		t.Fatal(err)
 	}
 	denied(request("enroll", nil))
 	denied(request("dial", map[string]any{"nonce": secret()}))
-	denied(request("dial", map[string]any{"expires": time.Now().Add(2 * time.Minute).UnixMilli()}))
-	denied(request("measure", map[string]any{"host": "another.example.com"}))
+	denied(request("dial", map[string]any{"site": "https://untrusted.test"}))
+	denied(request("measure", map[string]any{"site": "https://untrusted.test"}))
+	if lookups.Load() != 0 {
+		t.Fatal("unauthorized ticket caused DNS lookup")
+	}
 	c := request("measure", nil)
 	var peer net.Conn
 	select {
@@ -168,7 +179,7 @@ func TestRouteSSH(t *testing.T) {
 		t.Fatal("measurement not closed", err)
 	}
 	denied(request("measure", nil))
-	c = request("dial", nil)
+	c = request("dial", map[string]any{"serverId": 2, "username": "admin"})
 	if kind, data, err := c.Read(ctx); err != nil || kind != websocket.MessageText || string(data) != "open" {
 		t.Fatal("missing open", err)
 	}
@@ -187,10 +198,6 @@ func TestRouteSSH(t *testing.T) {
 	if _, _, err = c.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
 		t.Fatal("banner guard bypassed", err)
 	}
-	if postRoute(b, "/route-revoke", enroll, nil).Code != 204 {
-		t.Fatal("revocation failed")
-	}
-	denied(request("dial", nil))
 }
 
 func TestMeasureRouteRejectsInvalidIdentification(t *testing.T) {

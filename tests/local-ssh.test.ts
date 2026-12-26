@@ -5,6 +5,8 @@ import { RouteQuality } from '../frontend/src/route-quality';
 import { LocalAgentClient } from '../frontend/src/agent/local-agent-client';
 import type { SessionSocket } from '../frontend/src/local-session';
 import { initRouteFrame } from '../frontend/src/route-frame';
+import { SmartRouting } from '../frontend/src/smart-routing';
+import type { ServerConfig } from '../frontend/src/server-list';
 
 describe('Local Devices platform support', () => {
   it('hides mobile platforms, including desktop-mode iPadOS and Android tablets', () => {
@@ -97,6 +99,43 @@ describe('CloudSSH Local address selection', () => {
 
 describe('Local Agent and direct route bridges', () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it('checks only pinned public targets by default, without prompting or requiring local cards', async () => {
+    const query = vi.fn();
+    const probe = vi.fn(async () => new Response(null, { status: 204, headers: {
+      'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Features': 'smart-route-v1',
+    } }));
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true, permissions: { query } });
+    vi.stubGlobal('location', { protocol: 'https:' });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+    vi.stubGlobal('fetch', probe);
+    const row = { id: 1, host: 'ssh.example.com', port: 22, username: 'ops', auth_method: 'password',
+      route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+    for (const state of ['prompt', 'denied', 'granted']) {
+      query.mockResolvedValue({ state });
+      const lifetime = new AbortController();
+      const rows: ServerConfig[] = [{ ...row, route_fingerprint: null }, { ...row, jump_server_id: 2 },
+        { ...row, host: '192.168.1.1' }, { ...row, transport_type: 'cf_tunnel' as const }];
+      const routing = SmartRouting.create('test', () => rows, lifetime.signal)!;
+      try {
+        await routing.refresh();
+        expect(query).not.toHaveBeenCalled();
+        rows.push(row);
+        await routing.refresh();
+        expect(query).toHaveBeenCalledOnce();
+        if (state === 'granted') await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+        else expect(probe).not.toHaveBeenCalled();
+        expect(await routing.connect(row)).toBeNull(); // old component never asks for authorization
+      } finally {
+        lifetime.abort();
+        query.mockClear();
+      }
+    }
+    expect(probe).toHaveBeenCalledWith(`${LOCAL_ORIGIN}/`, expect.objectContaining({
+      method: 'HEAD', credentials: 'omit', redirect: 'error',
+    }));
+  });
 
   it.each([false, true])('relays only cloud activity and clears it on drop or disposal (direct: %s)', direct => {
     const sockets: any[] = [];

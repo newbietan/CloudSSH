@@ -7,9 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"maps"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,7 +20,7 @@ func signedRoute(t *testing.T, key *ecdsa.PrivateKey, changes map[string]any) []
 	fields := map[string]any{
 		"site": "https://cloudssh.test", "serverId": 1, "host": "ssh.example.com", "port": 22,
 		"username": "root", "fingerprint": "SHA256:" + base64.RawStdEncoding.EncodeToString(digest("pin")), "authMethod": "password",
-		"purpose": "enroll", "nonce": secret(), "expires": time.Now().Add(50 * time.Second).UnixMilli(),
+		"purpose": "dial", "nonce": secret(), "expires": time.Now().Add(50 * time.Second).UnixMilli(),
 	}
 	for k, v := range changes {
 		fields[k] = v
@@ -33,7 +30,7 @@ func signedRoute(t *testing.T, key *ecdsa.PrivateKey, changes map[string]any) []
 		t.Fatal(err)
 	}
 	payload := base64.RawURLEncoding.EncodeToString(data)
-	r, s, err := ecdsa.Sign(rand.Reader, key, digest("cloudssh-smart-route-v1."+payload))
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest("cloudssh-smart-route-v2."+payload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,137 +42,118 @@ func signedRoute(t *testing.T, key *ecdsa.PrivateKey, changes map[string]any) []
 	return ticket
 }
 
-func postRoute(b *bridge, path string, data []byte, headers map[string]string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("POST", path, bytes.NewReader(data))
-	r.Host = address
-	r.Header.Set("Origin", origin)
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Sec-Fetch-Site", "same-origin")
-	r.Header.Set("Referer", origin+"/route")
-	if path == "/route-allow" {
-		r.Header.Set("Referer", origin+"/route-approve")
-	}
-	for k, v := range headers {
-		r.Header.Set(k, v)
-	}
-	w := httptest.NewRecorder()
-	b.ServeHTTP(w, r)
-	return w
-}
-
-func TestRouteGrants(t *testing.T) {
+func TestRouteSites(t *testing.T) {
 	dir := t.TempDir()
+	for _, site := range []string{"", "http://localhost:8787", "http://127.0.0.1", "https://user@host", "https://UPPER.test", "https://*.test", "https://a..test", "https://a.test/", "https://a.test?q", "https://a.test#x", "https://a.test:443", "https://a.test:080", "https://[a.test]:8443", "https://127.1", "https://0x7f000001"} {
+		if registerRouteSite(dir, site) == nil {
+			t.Errorf("registered noncanonical origin %q", site)
+		}
+	}
+	const first, second = "https://cloudssh.test", "https://other.test:8443"
+	for _, site := range []string{first, second, first} {
+		if err := registerRouteSite(dir, site); err != nil {
+			t.Fatal(err)
+		}
+	}
 	b := newBridge(dir, nil)
 	defer b.revoke()
-	key, _ := device(t)
-	other, _ := device(t)
-	enroll := signedRoute(t, key, nil)
-	dial := signedRoute(t, key, map[string]any{"purpose": "dial"})
-	status := func(ticket []byte, allowed bool) {
-		t.Helper()
-		w := postRoute(b, "/route-status", ticket, nil)
-		var got map[string]bool
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || !maps.Equal(got, map[string]bool{"allowed": allowed}) ||
-			w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Access-Control-Allow-Origin") != "" {
-			t.Fatal("unexpected status", w.Code)
+	if !b.trustedRouteSite(first) || !b.trustedRouteSite(second) || b.trustedRouteSite("https://other.test") || b.trustedRouteSite("https://sub.cloudssh.test") {
+		t.Fatal("did not persist exact origins")
+	}
+	file := filepath.Join(dir, routeSitesFile)
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(file); err != nil || info.Mode().Perm() != 0600 {
+			t.Fatal("insecure site file", err)
+		}
+		if err := os.Chmod(file, 0644); err != nil || b.trustedRouteSite(first) || registerRouteSite(dir, first) == nil {
+			t.Fatal("unsafe permissions accepted", err)
 		}
 	}
-	status(enroll, false)
-	for _, action := range []string{"/route-allow", "/route-revoke"} {
-		if postRoute(b, action, dial, nil).Code != 403 {
-			t.Fatal("dial used as enrollment", action)
-		}
+	if err := save(dir, routeSitesFile, []byte("corrupt")); err != nil || b.trustedRouteSite(first) || registerRouteSite(dir, first) == nil {
+		t.Fatal("corrupt file accepted or overwritten", err)
 	}
-	if postRoute(b, "/route-status", signedRoute(t, key, map[string]any{"purpose": "measure"}), nil).Code != 403 {
-		t.Fatal("measurement exposed grant")
+	ids := make(map[string]bool)
+	for i := 0; i < maxRoutes; i++ {
+		ids[routeSiteID("https://site"+strconv.Itoa(i)+".test")] = true
 	}
-	allow := func() {
-		w := postRoute(b, "/route-allow", enroll, nil)
-		if w.Code != 204 || w.Body.Len() != 0 {
-			t.Fatal("allow", w.Code)
-		}
-	}
-	allow()
-	status(enroll, true)
-	file := filepath.Join(dir, routeFile)
-	if info, err := os.Stat(file); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
-		t.Fatal("insecure grant file", err)
-	}
-	b = newBridge(dir, nil)
-	defer b.revoke()
-	status(dial, true)
-	allow()
-	status(enroll, true)
-	for _, path := range []string{"/route-allow", "/route-status", "/route-revoke"} {
-		for k, v := range map[string]string{"Origin": "https://cloudssh.test", "Content-Type": "text/plain", "Sec-Fetch-Site": "cross-site", "Referer": origin + "/devices"} {
-			w := postRoute(b, path, enroll, map[string]string{k: v})
-			if w.Code != http.StatusForbidden || w.Body.Len() != 0 {
-				t.Fatal("untrusted request", path, k)
-			}
-		}
-	}
-	status(signedRoute(t, other, nil), false)
-	for field, value := range map[string]any{"site": "https://other.test", "serverId": 2, "host": "other.example.com", "port": 2222, "username": "admin", "fingerprint": "SHA256:" + base64.RawStdEncoding.EncodeToString(digest("other")), "authMethod": "none"} {
-		mismatch := signedRoute(t, key, map[string]any{field: value})
-		status(mismatch, false)
-		if postRoute(b, "/route-revoke", mismatch, nil).Code != 204 {
-			t.Fatal("revoke", field)
-		}
-	}
-	status(dial, true)
-	if postRoute(b, "/route-revoke", enroll, nil).Code != 204 {
-		t.Fatal("revoke")
-	}
-	status(dial, false)
-	if err := os.WriteFile(file, []byte("not a grant"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{"/route-allow", "/route-status", "/route-revoke"} {
-		if postRoute(b, path, enroll, nil).Code != 403 {
-			t.Fatal("corrupt grant file accepted", path)
-		}
+	data, _ := json.Marshal(ids)
+	if err := save(dir, routeSitesFile, data); err != nil || registerRouteSite(dir, "https://site0.test") != nil || registerRouteSite(dir, first) == nil {
+		t.Fatal("site limit not enforced", err)
 	}
 }
 
-func TestRouteGrantLimit(t *testing.T) {
+func TestLegacyRouteGrant(t *testing.T) {
 	b := newBridge(t.TempDir(), nil)
 	defer b.revoke()
-	grants := make(map[string]bool)
-	for i := 0; i < maxRoutes; i++ {
-		grants[base64.RawURLEncoding.EncodeToString(digest(strconv.Itoa(i)))] = true
+	key, _ := device(t)
+	nonce := secret()
+	ticket := verifyRoute(signedRoute(t, key, map[string]any{"nonce": nonce}), nonce)
+	if ticket == nil {
+		t.Fatal("invalid fixture")
 	}
-	data, _ := json.Marshal(grants)
-	if err := save(b.dir, routeFile, data); err != nil {
+	// Write the original v1 format independently of the new authorization check.
+	identity, _ := json.Marshal([]any{ticket.Site, ticket.Authority, ticket.ServerID, ticket.Host, ticket.Port, ticket.Fingerprint, ticket.Username, ticket.AuthMethod})
+	id := base64.RawURLEncoding.EncodeToString(digest(string(identity)))
+	data, _ := json.Marshal(map[string]bool{id: true})
+	if err := save(b.dir, legacyRouteFile, data); err != nil {
 		t.Fatal(err)
 	}
-	key, _ := device(t)
-	if postRoute(b, "/route-allow", signedRoute(t, key, nil), nil).Code != 403 {
-		t.Fatal("unbounded grants")
+	if !b.canFrameRoute(ticket.Site) || !b.routeAllowed(ticket) || b.trustedRouteSite(ticket.Site) {
+		t.Fatal("legacy grant lost or promoted to site-wide trust")
+	}
+	ticket.Purpose = "measure"
+	if !b.routeAllowed(ticket) {
+		t.Fatal("legacy measurement denied")
+	}
+	for field, change := range map[string]func(*routeTicket){
+		"site":        func(v *routeTicket) { v.Site = "https://other.test" },
+		"authority":   func(v *routeTicket) { v.Authority = secret() },
+		"serverId":    func(v *routeTicket) { v.ServerID++ },
+		"host":        func(v *routeTicket) { v.Host = "other.example.com" },
+		"port":        func(v *routeTicket) { v.Port++ },
+		"username":    func(v *routeTicket) { v.Username = "admin" },
+		"fingerprint": func(v *routeTicket) { v.Fingerprint = "SHA256:" + secret() },
+		"authMethod":  func(v *routeTicket) { v.AuthMethod = "none" },
+	} {
+		changed := *ticket
+		change(&changed)
+		if b.routeAllowed(&changed) {
+			t.Error("widened legacy grant", field)
+		}
+	}
+	if err := save(b.dir, legacyRouteFile, []byte("corrupt")); err != nil || b.routeAllowed(ticket) || b.canFrameRoute(ticket.Site) {
+		t.Fatal("corrupt grant accepted", err)
 	}
 }
 
 func TestRouteTicketValidation(t *testing.T) {
 	key, _ := device(t)
-	for k, v := range map[string]any{"site": "https://bad..site", "serverId": 1.5, "host": "10.1.1.1", "port": 443, "username": "a\nb", "fingerprint": "SHA256:invalid", "authMethod": "interactive", "purpose": "unexpected", "nonce": "bad", "expires": time.Now().Add(6 * time.Minute).UnixMilli(), "unknown": true} {
-		if verifyRoute(signedRoute(t, key, map[string]any{k: v}), "/route-allow", "") != nil {
+	nonce := secret()
+	sign := func(k string, v any) []byte {
+		fields := map[string]any{"nonce": nonce}
+		fields[k] = v
+		return signedRoute(t, key, fields)
+	}
+	for k, v := range map[string]any{"site": "https://bad..site", "serverId": 1.5, "host": "10.1.1.1", "port": 443, "username": "a\nb", "fingerprint": "SHA256:invalid", "authMethod": "interactive", "purpose": "enroll", "nonce": "bad", "expires": time.Now().Add(2 * time.Minute).UnixMilli(), "unknown": true} {
+		if verifyRoute(sign(k, v), nonce) != nil {
 			t.Error("accepted invalid field", k)
 		}
 	}
-	if verifyRoute(signedRoute(t, key, map[string]any{"expires": time.Now().UnixMilli()}), "/route-allow", "") != nil {
-		t.Error("expired enrollment")
+	if verifyRoute(sign("expires", time.Now().UnixMilli()), nonce) != nil {
+		t.Error("expired ticket")
 	}
+	data := sign("purpose", "dial")
 	for _, field := range []string{"payload", "authority", "signature"} {
 		var ticket map[string]string
-		json.Unmarshal(signedRoute(t, key, nil), &ticket)
+		json.Unmarshal(data, &ticket)
 		ticket[field] = secret()
 		raw, _ := json.Marshal(ticket)
-		if verifyRoute(raw, "/route-allow", "") != nil {
+		if verifyRoute(raw, nonce) != nil {
 			t.Error("accepted modified", field)
 		}
 	}
-	data := signedRoute(t, key, nil)
 	for _, raw := range [][]byte{append(bytes.Clone(data), 'x'), append([]byte(`{"authority":"",`), data[1:]...), append([]byte(`{"Authority":"",`), data[1:]...)} {
-		if verifyRoute(raw, "/route-allow", "") != nil {
+		if verifyRoute(raw, nonce) != nil {
 			t.Error("accepted ambiguous envelope")
 		}
 	}

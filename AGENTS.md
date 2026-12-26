@@ -16,7 +16,7 @@ CloudSSH is a serverless Web SSH terminal, SFTP file manager, built-in Windows R
 当前版本：`2.17.3`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 专题设计、用户说明与真机验收清单已拆分至独立文档，勿在本文件重复展开：
-- [docs/local-ssh.md](docs/local-ssh.md)：本地 SSH/SFTP、公网智能路由、用户级登录项、跨站复用、浏览器统一凭据库与卡片开关展示
+- [docs/local-ssh.md](docs/local-ssh.md)：本地 SSH/SFTP、用户级登录项、跨站复用、浏览器统一凭据库与卡片开关展示
 - [docs/ssh-compatibility.md](docs/ssh-compatibility.md)：SSH 主机密钥/证书 TOFU、MFA、浏览器私钥解锁与互操作边界
 - [docs/rdp.md](docs/rdp.md) / [docs/rdp-peer.md](docs/rdp-peer.md)：内置 Windows RDP、虚拟通道、FreeRDP WASM 与 WebRTC 常驻连接器
 - [docs/agent-context-memory.md](docs/agent-context-memory.md)：Responses Agent 上下文压缩、提示词缓存统计、短线恢复与服务器记忆
@@ -50,7 +50,7 @@ src/
 │   ├── auth.ts / admin-binding.ts / admin-binding-state.ts / cf-ssh-ca.ts / dns-check.ts / ip-geo.ts
 │   ├── os-detect.ts / server-memory-store.ts / server-tags.ts / share-audit-writer.ts
 │   ├── expiry-store.ts / expiry-notify.ts    # 服务器到期/自动续期存储与 Telegram/飞书 Alarm 提醒
-│   ├── route-store.ts / route-auth.ts / route-measure.ts  # 公网直连授权、单次认证包与无凭据测量
+│   ├── route-{store,auth,measure,login}.ts  # 公网直连票据、认证、测量与换钥交接
 │   ├── pwa.ts / html-cache.ts / version-check.ts
 │   ├── mcp.ts / mcp-auth.ts / mcp-tools.ts / mcp-store.ts / mcp-sftp.ts  # 无状态 MCP 与加密配置存储
 │   ├── rdp-routes.ts / rdp-store.ts / rdp-relay.ts / rdp-direct-dns.ts / rdp-transport.ts
@@ -60,7 +60,7 @@ src/
 │   │   │                     # context / context-limits / checkpoint / memory / memory-provider / local-agent-session /
 │   │   │                     # tools / tool-executor / prompt / safety / ssrf / terminal-context / exec-channel / types
 │   │   └── html.ts           # 自动生成，禁止手工修改
-│   ├── local/                # engine.ts（独立构建进 CloudSSH Local 的离线 SSH/SFTP/Agent-exec Web Worker）
+│   ├── local/                # engine.ts / route-login.ts（独立构建进 CloudSSH Local 的离线 SSH/SFTP/Agent-exec Web Worker）
 │   ├── ssh/                  # transport / packet / kex / kex-curve25519 / kex-ecdh / algorithms / auth / channel /
 │   │                         # crypto / der / exec-error / keys / host-key / pkcs / user-cert / sftp / sftp-reader / sftp-types / utils
 │   └── *.ts                  # 前后端共享 Schema 与策略（types, version, ai-endpoint, ai-model-policy,
@@ -84,7 +84,7 @@ frontend/
     ├── mcp-{manager,client-config,config-draft,permission-editor,activity,activity-view}.ts / mcp-manager.css / server-removal.ts
     ├── anonymous-devices.ts / browser-devices.ts / device-{card,fields}.ts
     ├── local-{device-form,platform,session,setup,vault}.ts / local-device.css
-    ├── smart-routing.ts / route-{frame,quality,settings}.ts
+    ├── smart-routing.ts / route-{frame,quality}.ts
     ├── agent/                # agent-panel / code-actions / local-agent-client / response-errors / session-draft / terminal-selection-context
     ├── ai-config.ts / theme.ts / theme-segmented.ts / drawer-segmented.ts / drawer-swipe.ts / spring.ts
     ├── custom-theme-manager.ts / app-modal.css / modal-ui.ts / assistant-{icons.ts,ui.css} / style.css
@@ -171,7 +171,8 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 | `/api/auth/admin/github[/start]` | GET/POST/DELETE | Yes | 管理员 GitHub 绑定状态查询、重验密码发起、确认或取消 |
 | `/api/servers` / `/api/servers/:id` | GET/POST / PUT/DELETE | Yes | 保存服务器 CRUD；删除事务级联清理记忆、MCP 授权与近期活动 |
 | `/api/servers/:id/connect` | POST | Yes | 签发一次性 SSH 连接票据（可选显式单次 RSA-SHA2 原指纹验证） |
-| `/api/servers/:id/route` | POST | Yes (HTTPS + Same-Origin) | 智能路由授权、撤销、测量、拨号、认证封装及释放会话能力 |
+| `/api/servers/:id/route` | POST | Yes (HTTPS + Same-Origin) | 自动测量、拨号、认证封装及释放会话能力 |
+| `/api/servers/:id/route-login` | WebSocket | Yes (HTTPS + Same-Origin) | 一次性子协议票据，云端密码认证、换钥与交接 |
 | `/api/servers/:id/memory` | GET | Yes | 读取服务器工作历程与知识库 |
 | `/api/servers/:id/work-logs[/:logId]` | POST / DELETE | Yes | 手动新增或删除工作历程 |
 | `/api/servers/:id/knowledge[/:kId\|/batch]` | POST / DELETE | Yes | 新增、更新、删除或批量删除服务器知识/凭据 |
@@ -219,8 +220,8 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 - **跳板链、Tunnel 与 SSRF**：跳板链最多 3 跳且不可成环/删除被引用节点；公网 SSRF 与 DoH DNS 防重绑定（`dns-check.ts`）作用于最外层直连目标与 AI `base_url`；`DirectTcpipStream` 正常 EOF/CLOSE 须先排空缓冲区。Tunnel `TunnelWebSocketStream` 必须在 **SSH 加密后**限制单条 WS 二进制消息 ≤16KiB，出站握手 `redirect: 'manual'`，且禁用自动 IPinfo 推断（跳板下游同样禁止 IPinfo 查询）。
 - **背压与解析有界性**：SSH 前导 ≤64KiB、单行 ≤255B；GCM/CTR 解密错误立即断开并标 `packet_error`（前端不自动重连）。`TerminalOutputGuard` 限制已连接终端未确认输出 ≤4MiB 且 60s 无 ACK 进展时正常关闭（不自动重连）；保活每会话最多 1 个在途探针、按真实出站序号匹配 `81/82/UNIMPLEMENTED`。
 - **SFTP**：共享前后端策略（`sftp-upload-policy.ts` / `sftp-download-policy.ts` / `sftp-drop-policy.ts`）；流式 SHA-256 校验与断点续传、下载/上传 500MiB 上限、流式 ZIP 打包与有界递归删除（`SFTPDeleteBudget`）、按需软链接 `STAT`（删除链接本身绝不递归）、混合拖放先扫描后父级优先创建、CodeMirror 在线编辑（≤2MB、冲突检测、UTF-8 可存 / GB18030 只读）。
-- **智能路由**：仅桌面 HTTPS 登录账户逐台授权已固定指纹的公网直连目标。启用或已授权后才为此功能检测组件，经独立 `/route` 帧、顶层 `/route-approve` 与 `/route-ssh` 传输；禁用跳板、Tunnel、SSH CA、分享与 MCP。测量只读 SSH 标识，默认 Worker，不在身份校验或认证失败时自动换线。私钥只在云端签名，密码授权另需持有证明，认证包只给隔离引擎。AgentCore、模型、审批与记忆始终在云端；直连仍保留服务器身份，凭经账户校验的会话能力启用记忆，禁止客户端传入身份。详见 [docs/local-ssh.md](docs/local-ssh.md#智能路由)。
-- **本地设备**：匿名页不提供局域网入口、不检测组件、不接入回环会话。局域网功能仅在桌面端登录后选择本地设备或用户空间「显示本地设备」已开启（含刷新恢复）时，对固定回环根地址发起无凭据 HEAD 检测；组件不绑定站点、不人工配对；对 HTTPS 或本机开发来源按短时检测记录和精确 CSP 限制嵌入（`/`、`/devices` 及兼容 `/saved`），展示不代表信任。跨帧仅同步白名单语言、内置主题与布局（含列宽、对话框及会话全屏态），禁止云端传入连接参数、搜索词、标签或凭据。仅本机表单或 `/devices` 卡片用户操作可发起连接，授权接口和 WS 严格同源，临时公钥按单次挑战登记。禁止用 URL 或配置切换本地构建模式；本地 UI 无第三方脚本、不走云端 API，按签名目标限制私有 IP、校验 Host/Origin 与 SSH 标识，本地组件须在 KEX 验签后、认证前按目标 IP 与端口自动登记并回读首个指纹（无需人工弹窗），存储失败或指纹损坏时拒绝登录；已有指纹变化仍须拦截并提示人工核对。连接表单与卡片帧要求 `early-pong`、`device-cards`、`device-edit` 及 `unified-tabs` 能力；用户点击建立的单条本地会话在 KEX 与 TOFU 完成后通过 `MessageChannel` 桥接到父页统一 `TabManager`（凭据、凭据库、`/authorize` 签名与已知主机指纹仍严格留在回环源）；登录用户可在本地标签按需启用云端编排 / 本地执行的 AI Agent（`/api/agent/local` 同源鉴权 WS，API Key 留在服务端，命令在本地 `engine.js` `exec` 通道执行，不写入云端服务器记忆）。本地引擎在 SSHSession 建立前也必须回传有界心跳 ID，不延长拨号超时或替代 SSH 保活。网页构建通过 `scripts/build-local.mjs --print-build` 计算组件内容标识（`scripts/component-build-id.js`：生产 Go 源码、模块依赖与未压缩离线资产，排除站点版本与 Artifact ID），仅在既有 HEAD 读取 `X-CloudSSH-Build` 与可选官方顺序 `X-CloudSSH-Build-Order`。缺能力必须升级，标识缺失或不匹配仅提示可选更新，禁止按哈希排序或引导降级。本地组件安装和更新统一直达官方 GitHub Release `cloudssh-local` 的最新 ZIP；回环响应不可控制下载 URL。生产构建校验 `CLOUDSSH_LOCAL_PUBLISHED_BUILD` 与本地计算的组件内容标识一致并清空预览 ID；test CI 另注入本次构建的 GitHub Artifact 数字 ID 供预览，不将本地引擎或各平台程序打入 Worker。
+- **公网 SSH 传输**：桌面 HTTPS 登录后仅对已固定指纹的普通直连目标静默择路；没有静默访问条件或组件时走 Worker。独立 `/route` 帧和 `/route-ssh` 要求 `smart-route-v2`、安装时登记的精确站点（兼容旧版单目标记录）、限时签名票据、公网地址和 SSH 标识校验。后台测量只读 SSH 标识，排除跳板、Tunnel、SSH CA、分享和 MCP。身份或认证失败禁止自动换线。私钥只在云端签名；密码认证由 Worker 完成，必须在新一轮 KEX 双向 NEWKEYS 后才能交接新密钥、序号和未读数据，禁止向浏览器交出密码、认证阶段密钥或可解密密码的认证包。AgentCore、模型、审批与记忆始终在云端，服务器身份只取自已验证的会话能力。
+- **本地设备**：匿名页不提供局域网入口、不检测组件、不接入回环会话。局域网功能仅在桌面端登录后选择本地设备或用户空间「显示本地设备」已开启（含刷新恢复）时，对固定回环根地址发起无凭据 HEAD 检测；局域网功能不绑定站点、不人工配对；对 HTTPS 或本机开发来源按短时检测记录和精确 CSP 限制嵌入（`/`、`/devices` 及兼容 `/saved`），展示不代表信任。跨帧仅同步白名单语言、内置主题与布局（含列宽、对话框及会话全屏态），禁止云端传入连接参数、搜索词、标签或凭据。仅本机表单或 `/devices` 卡片用户操作可发起连接，授权接口和 WS 严格同源，临时公钥按单次挑战登记。禁止用 URL 或配置切换本地构建模式；本地 UI 无第三方脚本、不走云端 API，按签名目标限制私有 IP、校验 Host/Origin 与 SSH 标识，本地组件须在 KEX 验签后、认证前按目标 IP 与端口自动登记并回读首个指纹（无需人工弹窗），存储失败或指纹损坏时拒绝登录；已有指纹变化仍须拦截并提示人工核对。连接表单与卡片帧要求 `early-pong`、`device-cards`、`device-edit` 及 `unified-tabs` 能力；用户点击建立的单条本地会话在 KEX 与 TOFU 完成后通过 `MessageChannel` 桥接到父页统一 `TabManager`（凭据、凭据库、`/authorize` 签名与已知主机指纹仍严格留在回环源）；登录用户可在本地标签按需启用云端编排 / 本地执行的 AI Agent（`/api/agent/local` 同源鉴权 WS，API Key 留在服务端，命令在本地 `engine.js` `exec` 通道执行，不写入云端服务器记忆）。本地引擎在 SSHSession 建立前也必须回传有界心跳 ID，不延长拨号超时或替代 SSH 保活。网页构建通过 `scripts/build-local.mjs --print-build` 计算组件内容标识（`scripts/component-build-id.js`：生产 Go 源码、模块依赖与未压缩离线资产，排除站点版本与 Artifact ID），仅在既有 HEAD 读取 `X-CloudSSH-Build` 与可选官方顺序 `X-CloudSSH-Build-Order`。缺能力必须升级，标识缺失或不匹配仅提示可选更新，禁止按哈希排序或引导降级。本地组件安装和更新统一直达官方 GitHub Release `cloudssh-local` 的最新 ZIP；回环响应不可控制下载 URL。生产构建校验 `CLOUDSSH_LOCAL_PUBLISHED_BUILD` 与本地计算的组件内容标识一致并清空预览 ID；test CI 另注入本次构建的 GitHub Artifact 数字 ID 供预览，不将本地引擎或各平台程序打入 Worker。
 - **浏览器设备卡片与统一凭据库**：`local-vault.ts` / `local-device-form.ts` / `device-fields.ts` / `device-card.ts` 统一承载局域网（回环源 `cloudssh-local-vault`）与匿名模式（站点源 `cloudssh-anonymous-vault`）的「保存设备」生命周期与服务器卡片展示（右上角标 `本地设备`，无云端管理 ID，不混入云端服务器表）。局域网表单支持名称与标签；匿名页「保存设备」仅展示紧凑「最近连接」列表（填入、直连、编辑、删除），不显示名称与标签输入框，匿名标签页及用户空间未命名匿名卡片使用 `用户名@主机`，匿名编辑和重存凭据保留已有名称与标签。使用每条记录独立的不可导出 AES-256-GCM CryptoKey，绑定站点、目标、用户名、认证方式和 `savedAt`，仅在首次 `shell_ready` 后同事务提交；支持纯元数据版本校验编辑（不解密重写密文）与确认删除，旧版 `localStorage` 仅迁移含 `encryptedCred` 的记录且不导入普通历史，旧版 v1 仅保留重存或删除路径。用户空间本地编辑使用与云端共用的 `server-modal-*` 布局，只含名称标签、主机端口、用户、认证方式及凭据，不显示网络连接方式、凭据库、连接区域、跳板或到期设置；仅匿名连接页可改匿名区域偏好。用户空间移除独立「此浏览器」分组，改为在筛选栏（保留搜索、标签与全套时间/名称排序）提供「显示本地设备」开关（默认关闭，仅 `localStorage.cloudssh_show_local_devices` 为 `true` 时恢复开启，移动端仍禁止回环探测）：站点源匿名卡片参与排序/搜索/标签并可直连，局域网卡片仍在回环 `/devices` 隔离帧内渲染与交互，严禁跨帧传递清单或凭据。禁止存储私钥口令、解锁后的私钥或向表单回填明文。
 - **一次性分享**：必须先完成目标及全部跳板指纹验证；禁用 Agent/OS 检测/换信/交互认证/完整重连；仅允许绑定非可导出 P-256 设备公钥的接收端在 60s 宽限期内挑战签名恢复；撤销/到期须同时终止 `detachedSessions`；审计上限 5MiB/5000 条，写满或写失败即停会话，支持终态手动或按保留期自动清理并记录墓碑。
 

@@ -6,6 +6,7 @@ import { isRestrictedTcpPort } from '../tcp-port-policy';
 import type { SSHConnectionConfig } from '../types';
 import { DETECT_OS_COMMAND, isDetectedOS, parseDetectedOS } from '../worker/os-detect';
 import { SSHSession, type SSHSessionClient, terminalPong } from '../worker/ssh-session';
+import { passwordLogin } from './route-login';
 
 const page = globalThis as unknown as {
   onmessage: (event: { data: LocalRequest }) => void;
@@ -64,6 +65,7 @@ function confirmFirstHostKey(fingerprint: string, keyType: string): Promise<bool
 type RouteStart = Extract<LocalRequest, { kind: 'route_ticket' }>;
 let acceptRoute: ((request: RouteStart) => void) | undefined;
 let acceptPacket: ((box: RouteBox) => void) | undefined;
+let login: Awaited<ReturnType<typeof passwordLogin>> | undefined;
 
 function open(config?: SSHConnectionConfig): void {
   const direct = !config;
@@ -159,7 +161,7 @@ function open(config?: SSHConnectionConfig): void {
       session = new SSHSession(sink(0), socket, config, false, 'local:sftp', undefined, undefined,
         undefined, authorization ? {
           colo: 'DIRECT', idleTimeoutMs: authorization.idleMs,
-          routeAuthentication: async ({ hostKey, signature, hash, algorithms }) => {
+          routeAuthentication: config.authMethod === 'password' ? undefined : async ({ hostKey, signature, hash, algorithms }) => {
             const keys = await makeRouteRecipient();
             const box = await new Promise<RouteBox>(resolve => {
               acceptPacket = resolve;
@@ -171,7 +173,11 @@ function open(config?: SSHConnectionConfig): void {
             return openRoutePacket(box, keys, authorization!.ticket.signature);
           },
         } : { confirmFirstHostKey, colo: 'LAN' });
-      void session.startHandshake().catch(() => fail('ssh_handshake'));
+      if (authorization && config.authMethod === 'password') {
+        const abort = () => fail('ssh_handshake');
+        void passwordLogin(socket, session, authorization.ticket.signature, post, abort,
+          () => { login = undefined; }).then(value => { login = value; }, abort);
+      } else void session.startHandshake().catch(() => fail('ssh_handshake'));
     } else if (state === 'ready' && data instanceof ArrayBuffer && data.byteLength <= 32768 && queue.length < 16) {
       queue.push(new Uint8Array(data));
       deliver();
@@ -186,6 +192,7 @@ async function receive(message: LocalRequest): Promise<void> {
       if (!started) { started = true; open(); }
       break;
     case 'route_ticket': acceptRoute?.(message); break;
+    case 'route_login': login?.receive(message.data); break;
     case 'route_auth': acceptPacket?.(message.box); acceptPacket = undefined; break;
     case 'proof': sign?.(message.proof); break;
     case 'trust': trust?.(message.approved); break;
@@ -273,7 +280,9 @@ async function receive(message: LocalRequest): Promise<void> {
       if (message.channel) {
         if (attachment?.channel === message.channel) await session?.handleSFTPWebSocketMessage(message.data);
       } else if (session) {
-        await session.handleWebSocketMessage(message.data);
+        if (login && typeof message.data === 'string' && JSON.parse(message.data).type?.startsWith('auth_')) {
+          login.reply(message.data);
+        } else await session.handleWebSocketMessage(message.data);
       } else if (typeof message.data === 'string') {
         // The terminal probes as soon as this worker opens, before the signed
         // loopback dial creates SSHSession. Never send those probes over SSH.

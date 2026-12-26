@@ -6,9 +6,10 @@ import (
 	"crypto/elliptic"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
-	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,9 +21,10 @@ import (
 )
 
 const (
-	routeFile = "smart-route-v1"
-	maxRoutes = 128
-	maxTicket = 8192
+	legacyRouteFile = "smart-route-v1"
+	routeSitesFile  = "smart-route-v2"
+	maxRoutes       = 128
+	maxTicket       = 8192
 )
 
 type routeTicket struct {
@@ -69,24 +71,29 @@ func routeBytes(encoding *base64.Encoding, value string, size int) []byte {
 }
 
 func validRouteSite(site string) bool {
-	if !validSite(site) {
+	if !strings.HasPrefix(site, "https://") || !validSite(site) {
 		return false
 	}
 	u, _ := url.Parse(site)
-	if len(u.Hostname()) > 253 {
+	if u.Port() == "443" || strings.Contains(u.Host, "[") || len(u.Hostname()) > 253 {
 		return false
 	}
-	for _, label := range strings.Split(u.Hostname(), ".") {
+	labels := strings.Split(u.Hostname(), ".")
+	for _, label := range labels {
 		if !routeLabel.MatchString(label) {
 			return false
 		}
 	}
+	// Browsers normalize short, octal and hexadecimal IPv4 addresses.
+	last := labels[len(labels)-1]
+	if strings.Trim(last, "0123456789") == "" || (strings.HasPrefix(last, "0x") && strings.Trim(last[2:], "0123456789abcdef") == "") {
+		ip, err := netip.ParseAddr(u.Hostname())
+		return err == nil && ip.Is4()
+	}
 	return true
 }
 
-// Status may also bind the local frame to a signed dial. Only the socket
-// accepts measurements, and always requires its own single-use challenge.
-func verifyRoute(data []byte, path, challenge string) *routeTicket {
+func verifyRoute(data []byte, challenge string) *routeTicket {
 	var t routeTicket
 	var payload, signature string
 	if len(data) > maxTicket || !readRouteObject(data, map[string]any{
@@ -100,7 +107,7 @@ func verifyRoute(data []byte, path, challenge string) *routeTicket {
 		return nil
 	}
 	pub := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
-	if !ecdsa.Verify(pub, digest("cloudssh-smart-route-v1."+payload), new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
+	if !ecdsa.Verify(pub, digest("cloudssh-smart-route-v2."+payload), new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
 		return nil
 	}
 	if !readRouteObject(routeBytes(base64.RawURLEncoding, payload, 0), map[string]any{
@@ -110,25 +117,12 @@ func verifyRoute(data []byte, path, challenge string) *routeTicket {
 	}) {
 		return nil
 	}
-	lifetime := time.Minute
-	switch t.Purpose {
-	case "enroll":
-		if path == "/route-ssh" || len(t.Nonce) < 16 || len(t.Nonce) > 128 || routeBytes(base64.RawURLEncoding, t.Nonce, 0) == nil {
-			return nil
-		}
-		lifetime = 5 * time.Minute
-	case "dial", "measure":
-		status := path == "/route-status" && t.Purpose == "dial"
-		socket := path == "/route-ssh" && challenge == t.Nonce
-		if (!status && !socket) || routeBytes(base64.RawURLEncoding, t.Nonce, 32) == nil {
-			return nil
-		}
-	default:
+	if (t.Purpose != "dial" && t.Purpose != "measure") || t.Nonce != challenge || routeBytes(base64.RawURLEncoding, t.Nonce, 32) == nil {
 		return nil
 	}
 	now := time.Now().UnixMilli()
 	fp, ok := strings.CutPrefix(t.Fingerprint, "SHA256:")
-	if t.Expires <= now || t.Expires > now+lifetime.Milliseconds() || !validRouteSite(t.Site) ||
+	if t.Expires <= now || t.Expires > now+time.Minute.Milliseconds() || !validRouteSite(t.Site) ||
 		t.ServerID < 1 || t.ServerID > 1<<53-1 || !validRouteHost(t.Host) || !allowedPort(t.Port) ||
 		len(t.Username) > 256 || strings.TrimSpace(t.Username) == "" || strings.ContainsRune(t.Username, utf8.RuneError) || strings.IndexFunc(t.Username, unicode.IsControl) >= 0 ||
 		!ok || routeBytes(base64.RawStdEncoding, fp, 32) == nil ||
@@ -138,96 +132,76 @@ func verifyRoute(data []byte, path, challenge string) *routeTicket {
 	return &t
 }
 
-// Persist only hashes of exact identities, never tickets, usernames or targets.
-func (t *routeTicket) grantID() string {
+// v1 grants are read-only. Keep the original identity and serialization exact:
+// a grant cannot be upgraded to site-wide trust without an explicit install.
+func (t *routeTicket) legacyGrantID() string {
 	data, _ := json.Marshal([]any{t.Site, t.Authority, t.ServerID, t.Host, t.Port, t.Fingerprint, t.Username, t.AuthMethod})
 	return base64.RawURLEncoding.EncodeToString(digest(string(data)))
 }
 
-func (b *bridge) routeGrants() (map[string]bool, bool) {
-	path := filepath.Join(b.dir, routeFile)
+func routeSiteID(site string) string {
+	return base64.RawURLEncoding.EncodeToString(digest("cloudssh-smart-route-v2.site:" + site))
+}
+
+// Both files contain only hashes. Missing means empty; nil means corrupt or unsafe.
+func readRouteIDs(dir, name string) map[string]bool {
+	path := filepath.Join(dir, name)
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return make(map[string]bool), true
+		return make(map[string]bool)
 	}
 	if err != nil || !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) ||
 		info.Size() == 0 || info.Size() > maxRoutes*52 {
-		return nil, false
+		return nil
 	}
 	data, err := os.ReadFile(path)
-	var grants map[string]bool
-	if err != nil || json.Unmarshal(data, &grants) != nil || grants == nil || len(grants) > maxRoutes {
-		return nil, false
+	var ids map[string]bool
+	if err != nil || json.Unmarshal(data, &ids) != nil || ids == nil || len(ids) > maxRoutes {
+		return nil
 	}
-	for id, value := range grants {
+	for id, value := range ids {
 		if routeBytes(base64.RawURLEncoding, id, 32) == nil || !value {
-			return nil, false
+			return nil
 		}
 	}
-	// Reject duplicate keys or anything other than the format written below.
-	canonical, _ := json.Marshal(grants)
-	return grants, bytes.Equal(data, canonical)
+	canonical, _ := json.Marshal(ids)
+	if !bytes.Equal(data, canonical) {
+		return nil
+	}
+	return ids
 }
 
-func (b *bridge) routeGrant(t *routeTicket, action string) (bool, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	grants, ok := b.routeGrants()
-	if !ok || t.Expires <= time.Now().UnixMilli() {
-		return false, false
+func registerRouteSite(dir, site string) error {
+	if !validRouteSite(site) {
+		return errors.New("expected a canonical HTTPS origin")
 	}
-	id := t.grantID()
-	switch action {
-	case "/route-allow":
-		if grants[id] {
-			return true, true
-		}
-		if len(grants) >= maxRoutes {
-			return false, false
-		}
-		grants[id] = true
-	case "/route-revoke":
-		if !grants[id] {
-			return false, true
-		}
-		delete(grants, id)
-	case "/route-status":
-		return grants[id], true
-	default:
-		return false, false
+	sites := readRouteIDs(dir, routeSitesFile)
+	if sites == nil {
+		return errors.New("unsafe or corrupt smart route site file")
 	}
-	data, _ := json.Marshal(grants)
-	saved := save(b.dir, routeFile, data) == nil
-	return saved && grants[id], saved
+	id := routeSiteID(site)
+	if sites[id] {
+		return nil
+	}
+	if len(sites) >= maxRoutes {
+		return errors.New("too many smart route sites")
+	}
+	sites[id] = true
+	data, _ := json.Marshal(sites)
+	return save(dir, routeSitesFile, data)
 }
 
-func routeSource(r *http.Request, path string) bool {
-	return len(r.Header.Values("Sec-Fetch-Site")) == 1 && r.Header.Get("Sec-Fetch-Site") == "same-origin" &&
-		len(r.Header.Values("Referer")) == 1 && r.Referer() == origin+path
+func (b *bridge) trustedRouteSite(site string) bool {
+	return readRouteIDs(b.dir, routeSitesFile)[routeSiteID(site)]
 }
 
-func (b *bridge) routePost(w http.ResponseWriter, r *http.Request) {
-	if len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" ||
-		(r.URL.Path == "/route-allow" && !routeSource(r, "/route-approve")) ||
-		(r.URL.Path != "/route-allow" && !routeSource(r, "/route")) {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTicket))
-	t := verifyRoute(data, r.URL.Path, "")
-	if err != nil || t == nil {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	allowed, ok := b.routeGrant(t, r.URL.Path)
-	if !ok {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	if r.URL.Path == "/route-status" {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]bool{"allowed": allowed})
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+// A v1 hash cannot be queried by site alone. Only advertise the frame here;
+// the socket still requires an exact grant for every legacy measurement or dial.
+func (b *bridge) canFrameRoute(site string) bool {
+	return validRouteSite(site) && (b.trustedRouteSite(site) || len(readRouteIDs(b.dir, legacyRouteFile)) != 0)
+}
+
+func (b *bridge) routeAllowed(t *routeTicket) bool {
+	allowed := b.trustedRouteSite(t.Site) || readRouteIDs(b.dir, legacyRouteFile)[t.legacyGrantID()]
+	return allowed && t.Expires > time.Now().UnixMilli()
 }

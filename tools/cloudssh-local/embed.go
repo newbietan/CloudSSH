@@ -90,7 +90,11 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		h.Set("X-CloudSSH-Session", "single-use")
 		h.Set("X-CloudSSH-Vault", "v1")
 		h.Set("X-CloudSSH-Credentials", "browser-key")
-		h.Set("X-CloudSSH-Features", "early-pong device-cards device-edit unified-tabs smart-route-v1")
+		features := "early-pong device-cards device-edit unified-tabs"
+		if b.canFrameRoute(site) {
+			features += " smart-route-v2"
+		}
+		h.Set("X-CloudSSH-Features", features)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -110,7 +114,7 @@ func (b *bridge) frameHeaders(h http.Header, r *http.Request) {
 	b.mu.Lock()
 	until := b.frames[site]
 	b.mu.Unlock()
-	if !time.Now().Before(until) {
+	if !time.Now().Before(until) || (r.URL.Path == "/route" && !b.canFrameRoute(site)) {
 		return
 	}
 	// Restrict the complete ancestor chain to this exact origin, never '*'.

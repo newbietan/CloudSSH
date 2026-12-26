@@ -11,6 +11,7 @@ export type LocalRequest =
   | { kind: 'route_begin' }
   | { kind: 'route_ticket'; ticket: RouteTicket; target: RouteTarget; keyType?: string; idleMs: number }
   | { kind: 'route_auth'; box: RouteBox }
+  | { kind: 'route_login'; data: string | ArrayBuffer }
   | { kind: 'send'; channel: number; data: string | ArrayBuffer }
   | { kind: 'attach' | 'close'; channel: number }
   | { kind: 'proof'; proof: string }
@@ -22,6 +23,8 @@ export type LocalRequest =
 export type LocalEvent =
   | { kind: 'route_connected' }
   | { kind: 'route_proof'; proof: RouteProof }
+  | { kind: 'route_password'; recipient: string }
+  | { kind: 'route_login'; data: string | ArrayBuffer }
   | { kind: 'open'; channel: number }
   | { kind: 'data'; channel: number; data: string | ArrayBuffer }
   | { kind: 'close'; channel: number; code: number }

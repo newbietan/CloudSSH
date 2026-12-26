@@ -1,13 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeRouteRecipient, openRoutePacket, routeDecode, routeEncode } from '../../src/route-auth';
 import { SSHAuth } from '../../src/ssh/auth';
 import { fingerprintHostKey } from '../../src/ssh/host-key';
 import type { Env, SSHConnectionConfig } from '../../src/types';
 import { buildRoutePacket } from '../../src/worker/route-auth';
+import { openRouteLogin } from '../../src/worker/route-login';
 import { handleRouteMeasure, measureWorkerRoute } from '../../src/worker/route-measure';
+import { SSHSession } from '../../src/worker/ssh-session';
 import { createHostCertificate, createSigningKey } from '../ssh/host-certificate-fixture';
+import { installWebSocketUpgradeShim, type MockWebSocket } from './fixtures/ws-upgrade-shim';
 
 const { connect } = vi.hoisted(() => ({ connect: vi.fn() }));
 vi.mock('cloudflare:sockets', () => ({ connect }));
@@ -82,16 +85,20 @@ describe('buildRoutePacket', () => {
     await expect(openRoutePacket({ ...box, ciphertext: routeEncode(bytes) }, keys, binding)).rejects.toThrow();
   });
 
-  it('keeps explicit empty passwords distinct from none', async () => {
+  it('never exports a password, even an empty one, but supports explicit none', async () => {
     const { config, proof, keys } = await exchange();
-    const password = await buildRoutePacket(config, proof, binding);
+    for (const password of ['', 'saved-secret']) {
+      await expect(buildRoutePacket({ ...config, password }, proof, binding)).rejects.toThrow(
+        'Password login must complete in the Worker'
+      );
+    }
     const none = await buildRoutePacket({ ...config, authMethod: 'none' }, proof, binding);
-    expect(await openRoutePacket(password, keys, binding)).toEqual(SSHAuth.buildPasswordAuthRequest('alice', ''));
     expect(await openRoutePacket(none, keys, binding)).toEqual(SSHAuth.buildNoneAuthRequest('alice'));
   });
 
   it('rejects missing or wrong pins, forged or malformed proofs, and legacy host signatures', async () => {
     const { config, proof, hash } = await exchange();
+    config.authMethod = 'none';
     const legacy = await createSigningKey('ssh-rsa');
     const pin = await fingerprintHostKey(legacy.blob);
     for (const expectedFingerprint of [undefined, pin]) {
@@ -107,5 +114,92 @@ describe('buildRoutePacket', () => {
     await expect(buildRoutePacket({ ...config, expectedFingerprint: pin }, {
       ...proof, hostKey: routeEncode(legacy.blob), signature: routeEncode(await legacy.sign(hash)),
     }, binding)).rejects.toThrow();
+  });
+});
+
+describe('openRouteLogin', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  async function login(allowed = true) {
+    installWebSocketUpgradeShim();
+    const { config, keys } = await exchange();
+    const authorize = vi.fn(() => allowed);
+    const response = openRouteLogin(
+      { ...config, transportType: 'direct' }, keys.recipient, binding, authorize
+    );
+    expect(response.status).toBe(101);
+    expect(response.headers.get('Sec-WebSocket-Protocol')).toBe('cloudssh-login-v2');
+    const ws = (response.webSocket as unknown as MockWebSocket).peer!;
+    function receive(data: string | ArrayBuffer) {
+      for (const listener of ws['listeners'].get('message')!) listener({ data });
+    }
+    return { ws, receive, authorize, keys };
+  }
+
+  it('requires a direct pinned password config before upgrading', async () => {
+    const { config, keys } = await exchange();
+    for (const change of [
+      { transportType: 'cf_tunnel' }, { authMethod: 'none' }, { expectedFingerprint: undefined },
+    ] as const) {
+      const invalid: SSHConnectionConfig = { ...config, transportType: 'direct', ...change };
+      expect(openRouteLogin(invalid, keys.recipient, binding, () => true).status).toBe(403);
+    }
+  });
+
+  it.each(['extra', 'oversized', 'empty', 'terminal'])('rejects %s input', async (kind) => {
+    const { ws, receive, authorize } = await login();
+    const credit = '{"type":"route_read"}';
+    await vi.waitFor(() => expect(ws.sent).toContain(credit));
+    expect(ws.sent.some((frame) => frame instanceof ArrayBuffer)).toBe(true);
+    if (kind === 'extra') receive(new ArrayBuffer(1));
+    if (kind === 'terminal') receive('{"type":"resize","cols":80,"rows":24}');
+    else if (kind === 'oversized') receive(new ArrayBuffer(32769));
+    else receive(new ArrayBuffer(kind === 'empty' ? 0 : 1));
+    expect(ws.closeCode).toBe(1008);
+    expect(ws.sent.filter((frame) => frame === credit)).toHaveLength(1);
+    expect(authorize).not.toHaveBeenCalled();
+  });
+
+  it('forwards only challenge replies and suppresses debug and terminal data', async () => {
+    const start = vi.spyOn(SSHSession.prototype, 'startHandshake').mockResolvedValue(undefined);
+    const { ws, receive } = await login();
+    const session = start.mock.contexts[0] as SSHSession;
+    const handle = vi.spyOn(session, 'handleWebSocketMessage').mockResolvedValue(undefined);
+    const challenge = '{"type":"auth_challenge","id":"current"}';
+    session['ws'].send('{"type":"debug","message":"private"}');
+    session['ws'].send(Uint8Array.of(1));
+    session['ws'].send(challenge);
+    const ack = '{"type":"auth_challenge_ack","id":"current"}';
+    const response = '{"type":"auth_response","id":"current","useStoredPassword":true}';
+    receive(ack);
+    receive(response);
+    receive(response);
+    expect(ws.sent).toEqual([challenge]);
+    expect(handle.mock.calls).toEqual([[ack], [response]]);
+    expect(ws.closeCode).toBe(1008);
+  });
+
+  it.each(['allowed', 'revoked', 'disconnected'])('rechecks %s handoff and wipes', async (kind) => {
+    const start = vi.spyOn(SSHSession.prototype, 'startHandshake').mockResolvedValue(undefined);
+    const { ws, authorize, keys } = await login(kind === 'allowed');
+    const session = start.mock.contexts[0] as SSHSession;
+    const state = Uint8Array.of(1, 2, 3);
+    const pending = session['onRouteHandoff']!(state);
+    if (kind === 'disconnected') ws.close();
+    await pending;
+    // A successful handoff detaches the SSH session without calling the facade's close.
+    if (kind === 'allowed') expect(ws.closeCode).toBe(1000);
+    session.close(true);
+    expect(state).toEqual(new Uint8Array(3));
+    expect(authorize).toHaveBeenCalledTimes(kind === 'disconnected' ? 0 : 1);
+    if (kind !== 'allowed') {
+      expect(ws.sent).toEqual([]);
+      return;
+    }
+    expect(ws.sent).toHaveLength(1);
+    const { type, box } = JSON.parse(ws.sent[0] as string);
+    expect(type).toBe('route_handoff');
+    expect(await openRoutePacket(box, keys, `handoff:${binding}`)).toEqual(Uint8Array.of(1, 2, 3));
+    await expect(openRoutePacket(box, keys, binding)).rejects.toThrow();
   });
 });

@@ -2,7 +2,7 @@
 
 **在运行浏览器的电脑上安装一次，不要在目标服务器上安装。** 电脑必须能直接访问目标 SSH 端口（例如处于同一局域网或已连上单位 VPN）。如果人在外网且没有到目标的路由，请使用 Cloudflare Tunnel 或跳板机。
 
-> Install once on the desktop running your browser, **not** on the SSH server. Verify and extract the matching build, run `install` without a site argument, then select **Add Server → Local Devices**. Compatible deployments share the same local service without pairing. Use trusted sites and networks. The first verified host key is pinned automatically before login; a changed key blocks login until you confirm it. Use `uninstall` to remove the login item and app.
+> Install once on the desktop running your browser, **not** on the SSH server. Verify and extract the matching build, run the install command shown by your trusted deployment, then select **Add Server → Local Devices**. Compatible deployments share the same local service without pairing. Use trusted sites and networks. The first verified host key is pinned automatically before login; a changed key blocks login until you confirm it. Use `uninstall` to remove the login item and app.
 
 ## 下载安装
 
@@ -16,21 +16,21 @@
 | Windows | 常见 PC `windows-amd64`，ARM 设备 `windows-arm64` | 当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `CloudSSH Local` |
 | Linux | x86-64 `linux-amd64`，ARM64 `linux-arm64` | `systemctl --user` 的 `cloudssh-local.service`，需可用的 systemd 用户会话 |
 
-安装命令不接受站点地址。多个兼容的 CloudSSH 部署可以共用一份组件，不需要配对码或切换绑定。浏览器可能按站点分别请求本地网络访问权限。
+按站内显示的命令安装。以下示例里的 `https://ssh.example.com` 请换成你的可信站点来源（不含路径）。多个站点可以共用一份组件，浏览器可能按站点分别请求本地网络访问权限。
 
 macOS / Linux（先确认 ZIP 摘要与 Release 页面的 `SHA256SUMS` 一致，并核对解压后程序与包内 `SHA256SUMS` 一致）：
 
 ```sh
 shasum -a 256 ./cloudssh-local  # Linux 也可用 sha256sum ./cloudssh-local
 chmod +x ./cloudssh-local
-./cloudssh-local install
+./cloudssh-local install https://ssh.example.com
 ```
 
 Windows PowerShell：
 
 ```powershell
 Get-FileHash .\cloudssh-local.exe -Algorithm SHA256
-.\cloudssh-local.exe install
+.\cloudssh-local.exe install https://ssh.example.com
 ```
 
 4. 返回 **本地设备**，点击 **重新检测**。浏览器能访问组件时，直接显示本机连接表单，无需另行注册浏览器。
@@ -41,23 +41,6 @@ Get-FileHash .\cloudssh-local.exe -Algorithm SHA256
 本地标签的 AI 连接与 SSH 连接独立。AI 连接断开或空闲超时后，旧的命令确认立即失效，不会自动重试。只要标签还在，下一次提问会随请求携带有界的近期对话摘要，不会恢复旧命令或把本地设备写入云端服务器记忆。
 
 本地标签不显示外部 MCP 入口，切换回云端服务器标签后恢复；用户空间的账户级 MCP 设置不受影响。内置 AI 助手仍可用，提问、按需读取的终端片段及获批输出会经云端发往你配置的 AI 服务商。
-
-## 智能路由
-
-**公网服务器默认仍走 Worker。** 智能路由是可选的，和「显示本地设备」开关互不影响。它不会把云端服务器变成局域网卡片，也不会修改现有 SSH 会话的线路。
-
-1. 在桌面浏览器登录 **HTTPS** 站点，使用支持 `smart-route-v1` 的 CloudSSH Local。测试站的新功能需要同次测试构建的预览包，仅更新网页不够。首次使用某台已保存的公网 SSH 服务器时，先通过 Worker 连接并独立核对主机指纹。
-2. 打开服务器列表筛选栏的 **智能路由**，选中服务器，点击 **启用智能路由 → 打开本机授权页面**。只在地址为 `http://127.0.0.1:37629/route-approve` 的独立页面核对站点、用户名、目标、端口和指纹，确认后返回站点。使用密码的服务器还需确认一次 SSH 密码（空密码留空），浏览器提交的是本次授权的证明，不保存这次输入。
-3. 照常点击连接。无需手动测速或等候；只有本地线路有明确优势时，**新连接**的终端延迟栏才显示「本地直连」。首次 SSH 往返测量完成前只显示线路名。SFTP 和获批命令复用同一条 SSH 连接。
-4. 在同一入口选择 **撤销授权** 可停止后续测量与直连。已建立的 SSH 连接不会被迁移，需要立即结束时请关闭标签。改动目标、登录身份、凭据或指纹后需重新授权；只修改名称和标签不影响授权。更换浏览器配置文件或清除站点数据后也要重新启用。
-
-**隐私与测量。** 本机主动探测和直连都会让目标看到本机的公网出口 IP，可能触发 SSH 日志或连接频率限制。授权前不会为智能路由访问本地组件。页面可见且在线时，浏览器对已授权服务器低频比较两条线路：建立 TCP 并读取 SSH 标识，不发送登录凭据或执行命令。后台样本按账户和服务器授权隔离保存在浏览器，不包含文件内容或终端输出。
-
-至少连续三轮、每轮相隔至少约一分钟，本地延迟每次都须降低至少 15% 且节省 10 ms，抖动、尾延迟和综合评分也要达标。稳定后约每 15 分钟复测，结合实际 SSH 往返、意外掉线、同方向 SFTP 传输速率判断。样本有效期 2 小时，优选保持期和本地失败冷却期均为 30 分钟；浏览器报告网络切换或恢复联网时重新评估。
-
-**认证与恢复。** 公网线路使用独立的隔离帧与签名票据，不复用局域网授权。组件只拨已核准的公网 SSH 目标，检查全部 DNS 结果并锁定地址。云端再次验证 SSH 主机签名、已知指纹和设备证明，站点端只转交加密认证包。私钥留在云端；密码认证时，隔离的本机 SSH 引擎可解密本次登录所需的密码。只在可信电脑上使用。组件不可达或建立直连早期出现网络错误时可回退 Worker；主机校验或认证失败不自动换线重试。直连 Shell 建立后若意外中断，自动重连会向 Worker 申请**新会话**，不会恢复旧 Shell 或重放命令。
-
-**AI Agent 仍在云端。** 发起任务时才连接云端编排通道，API Key、模型请求、规划、审批与服务器记忆都由云端处理。获批命令通过本机已有 SSH 的独立 exec 通道在目标服务器执行，所需终端上下文与结果返回云端。仅公网直连保留云端服务器记忆，局域网设备不写入。匿名连接、一次性分享、跳板、Tunnel、Cloudflare SSH CA、MCP 和 RDP 不参与选路；外部 MCP 不接入直连 Shell。
 
 ## 浏览器保存与展示
 
@@ -82,7 +65,7 @@ Get-FileHash .\cloudssh-local.exe -Algorithm SHA256
 - **本地组件可用**：当前组件与本站匹配，或已经是更新的兼容版本。网页发布本身不要求更新组件。
 - **有新版本可用**：组件仍兼容，可继续使用原来的表单和设备卡片。点击「添加服务器 → 本地设备」状态栏或「显示本地设备」开关旁的提示即可查看下载和安装命令。没有构建标识的兼容旧组件也会收到此提示。
 - **请更新本地组件**：当前组件缺少必需功能，暂不加载连接表单或局域网卡片，升级后即可继续。
-- **升级方法**：先结束现有本地 SSH/SFTP 会话，下载并核验新版，在解压目录重新执行无参数的 `install`，然后刷新网页。无需卸载或重新保存设备，网页不会自动安装或重启组件。
+- **升级方法**：先结束现有本地 SSH/SFTP 会话，下载并核验新版，在解压目录重新执行站内显示的安装命令，然后刷新网页。无需卸载或重新保存设备，网页不会自动安装或重启组件。
 - **组件可用但设备连不上**：「本地组件可用」只表示浏览器能访问本机服务，并未检测卡片上的 SSH 服务器。点击卡片后，按钮显示「连接中…」，等待期间无需重复点击。进度和细分错误提示由组件内置页面提供，使用旧版时请先原地升级。
 - **连接超时或目标不可达**：检查设备是否在线、是否切换过 Wi-Fi 或 VPN、卡片 IP 是否仍正确。Docker 若只将端口发布到旧的局域网地址，还需更新端口映射。在卡片中修改 IP 或端口后，新地址按首次连接处理，不会覆盖旧地址的指纹。请先确认新地址确实指向目标设备。
 - **拒绝连接或认证失败**：前者先查 SSH 服务是否监听该端口、端口映射与防火墙；后者表示已联系到 SSH 服务，请检查用户名、凭据或认证方式。
@@ -93,7 +76,7 @@ Get-FileHash .\cloudssh-local.exe -Algorithm SHA256
 
 ## 安全边界
 
-桌面端登录后，选择本地设备、开启 **显示本地设备**（包括刷新后恢复）、主动启用智能路由或使用已有的智能路由授权时，才向固定的 `http://127.0.0.1:37629/` 发起无凭据 HEAD 检测。检测不返回账户或连接参数，也不授权 SSH。局域网功能不长期绑定域名：短时记录发起检测的来源，以精确 CSP 限制当前表单与卡片帧的祖先链，禁止多层嵌套。**任何符合条件的站点都可能请求展示表单或设备卡片，展示不代表该站点可信。** 只从你信任的站点发起连接，防范伪造或遮盖表单。
+桌面端登录后，选择本地设备、开启 **显示本地设备**（包括刷新后恢复）或浏览器已允许后台检查时，可向固定的 `http://127.0.0.1:37629/` 发起无凭据 HEAD 检测。检测不返回账户或连接参数，也不授权 SSH。安装命令中的 HTTPS 来源可通过本机检测或连接已保存且已固定指纹的公网 SSH 目标，目标会看到本机的公网出口 IP；省略来源不会新增可信站点。局域网功能不长期绑定域名：短时记录发起检测的来源，以精确 CSP 限制当前表单与卡片帧的祖先链，禁止多层嵌套。**任何符合条件的站点都可能请求展示表单或设备卡片，展示不代表该站点可信。** 只从你信任的站点发起连接，防范伪造或遮盖表单。
 
 云站与局域网内嵌页只同步语言、内置主题、布局及添加表单中的非敏感名称/标签草稿，父页面不能通过消息设置连接目标、读取凭据或擅自发起局域网连接。组件只监听 IPv4 回环，控制接口和 WebSocket 不对跨源网页开放。仅当用户在回环表单或 `/devices` 卡片中主动点击连接后，才由回环源生成临时不可导出签名私钥、完成单次挑战授权、SSH 握手与主机指纹核验，并仅将该条已授权会话的虚拟终端 / SFTP / Agent-exec 通道通过 `MessageChannel` 桥接到主站统一标签栏。组件检查 SSH 标识、限制帧大小和读写窗口。SSH 密钥交换、用户认证与凭据解密均在本机浏览器回环源执行，组件和云端均不接收 SSH 登录明文。已知指纹存入回环源浏览器存储。使用云端 AI Agent 时，仅在打开并发送消息后建立同源鉴权的 `/api/agent/local` 连接，提问、按需读取的终端片段及获批命令输出会经由 CloudSSH Worker 发往你配置的云端 AI 服务商，而 AI API Key 始终留在云端。
 

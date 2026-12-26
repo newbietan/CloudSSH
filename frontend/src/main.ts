@@ -1043,7 +1043,7 @@ function finishAppLoading(): void {
 }
 
 async function init(): Promise<void> {
-  if (LOCAL_APP && (location.pathname === '/route' || location.pathname === '/route-approve')) {
+  if (LOCAL_APP && location.pathname === '/route') {
     initI18n();
     restoreTheme();
     initRouteFrame();
