@@ -191,7 +191,7 @@ describe('Local Agent and direct route bridges', () => {
     });
     initRouteFrame();
     const port = { postMessage: vi.fn(), close: vi.fn() };
-    subscribe.mock.calls[0][1]({ source: parent, origin: 'https://app.example', ports: [port], data: { action: 'dial' } });
+    subscribe.mock.calls[0][1]({ source: parent, origin: 'https://app.example', ports: [port], data: { action: 'dial', permit: 'x'.repeat(43) } });
     if (opened) {
       engine.onmessage({ data: { kind: 'route_connected' } });
       engine.onmessage({ data: { kind: 'data', channel: 0, data: JSON.stringify({

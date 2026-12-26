@@ -2,7 +2,7 @@
 
 **在运行浏览器的电脑上安装一次，不要在目标服务器上安装。** 电脑必须能直接访问目标 SSH 端口（例如处于同一局域网或已连上单位 VPN）。如果人在外网且没有到目标的路由，请使用 Cloudflare Tunnel 或跳板机。
 
-> Install once on the desktop running your browser, **not** on the SSH server. Verify and extract the matching build, run the install command shown by your trusted deployment, then select **Add Server → Local Devices**. Compatible deployments share the same local service without pairing. Use trusted sites and networks. The first verified host key is pinned automatically before login; a changed key blocks login until you confirm it. Use `uninstall` to remove the login item and app.
+> Install once on the desktop running your browser, **not** on the SSH server. Verify and extract the matching build, run `install` without a site address, then select **Add Server → Local Devices**. LAN access requires no site pairing. For direct public SSH, select **Trust this site** and verify the exact HTTPS origin on the local page. Revoke access under **Manage trusted sites**. Untrusted sites use the Worker for public SSH. The first verified host key is pinned automatically before login; a changed key blocks login until you confirm it. Use `uninstall` to remove the login item and app.
 
 ## 下载安装
 
@@ -16,21 +16,21 @@
 | Windows | 常见 PC `windows-amd64`，ARM 设备 `windows-arm64` | 当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `CloudSSH Local` |
 | Linux | x86-64 `linux-amd64`，ARM64 `linux-arm64` | `systemctl --user` 的 `cloudssh-local.service`，需可用的 systemd 用户会话 |
 
-按站内显示的命令安装。以下示例里的 `https://ssh.example.com` 请换成你的可信站点来源（不含路径）。多个站点可以共用一份组件，浏览器可能按站点分别请求本地网络访问权限。
+安装命令不带站点地址。多个站点可以共用一份组件，浏览器可能按站点分别请求本地网络访问权限。
 
 macOS / Linux（先确认 ZIP 摘要与 Release 页面的 `SHA256SUMS` 一致，并核对解压后程序与包内 `SHA256SUMS` 一致）：
 
 ```sh
 shasum -a 256 ./cloudssh-local  # Linux 也可用 sha256sum ./cloudssh-local
 chmod +x ./cloudssh-local
-./cloudssh-local install https://ssh.example.com
+./cloudssh-local install
 ```
 
 Windows PowerShell：
 
 ```powershell
 Get-FileHash .\cloudssh-local.exe -Algorithm SHA256
-.\cloudssh-local.exe install https://ssh.example.com
+.\cloudssh-local.exe install
 ```
 
 4. 返回 **本地设备**，点击 **重新检测**。浏览器能访问组件时，直接显示本机连接表单，无需另行注册浏览器。
@@ -76,7 +76,13 @@ Get-FileHash .\cloudssh-local.exe -Algorithm SHA256
 
 ## 安全边界
 
-桌面端登录后，选择本地设备、开启 **显示本地设备**（包括刷新后恢复）或浏览器已允许后台检查时，可向固定的 `http://127.0.0.1:37629/` 发起无凭据 HEAD 检测。检测不返回账户或连接参数，也不授权 SSH。安装命令中的 HTTPS 来源可通过本机检测或连接已保存且已固定指纹的公网 SSH 目标，目标会看到本机的公网出口 IP；省略来源不会新增可信站点。局域网功能不长期绑定域名：短时记录发起检测的来源，以精确 CSP 限制当前表单与卡片帧的祖先链，禁止多层嵌套。**任何符合条件的站点都可能请求展示表单或设备卡片，展示不代表该站点可信。** 只从你信任的站点发起连接，防范伪造或遮盖表单。
+桌面端登录后，选择本地设备、开启 **显示本地设备**（包括刷新后恢复）或浏览器已允许后台检查时，可向固定的 `http://127.0.0.1:37629/` 发起无凭据 HEAD 检测。检测不返回账户或连接参数，也不会授予站点信任。
+
+公网 SSH 默认使用 Worker，不会自动弹出信任请求。要允许当前站点通过本机检测或连接已固定指纹的公网 SSH 目标，请在「本地设备」状态栏点击「信任此站点」，前往 `http://127.0.0.1:37629/site-trust` 核对完整 HTTPS 来源（包括非默认端口），确认一次即可。目标会看到本机的公网 IP。
+
+可在本机页面「管理可信站点」逐站撤销，已建立的连接不受影响。升级保留本机确认过的站点，旧版安装参数和单台服务器授权不会自动转成站点信任；卸载会清除信任列表。
+
+局域网功能不长期绑定域名：短时记录发起检测的来源，以精确 CSP 限制当前表单与卡片帧的祖先链，禁止多层嵌套。**任何符合条件的站点都可能请求展示表单或设备卡片，展示不代表该站点可信。** 只从你信任的站点发起连接，防范伪造或遮盖表单。
 
 云站与局域网内嵌页只同步语言、内置主题、布局及添加表单中的非敏感名称/标签草稿，父页面不能通过消息设置连接目标、读取凭据或擅自发起局域网连接。组件只监听 IPv4 回环，控制接口和 WebSocket 不对跨源网页开放。仅当用户在回环表单或 `/devices` 卡片中主动点击连接后，才由回环源生成临时不可导出签名私钥、完成单次挑战授权、SSH 握手与主机指纹核验，并仅将该条已授权会话的虚拟终端 / SFTP / Agent-exec 通道通过 `MessageChannel` 桥接到主站统一标签栏。组件检查 SSH 标识、限制帧大小和读写窗口。SSH 密钥交换、用户认证与凭据解密均在本机浏览器回环源执行，组件和云端均不接收 SSH 登录明文。已知指纹存入回环源浏览器存储。使用云端 AI Agent 时，仅在打开并发送消息后建立同源鉴权的 `/api/agent/local` 连接，提问、按需读取的终端片段及获批命令输出会经由 CloudSSH Worker 发往你配置的云端 AI 服务商，而 AI API Key 始终留在云端。
 

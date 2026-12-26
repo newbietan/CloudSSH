@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -78,8 +79,18 @@ func TestFramePermission(t *testing.T) {
 	}
 	for _, name := range []string{site, "https://second.test", "http://localhost:8787"} {
 		h := request("HEAD", "/", name, "empty")
+		features := "early-pong device-cards device-edit unified-tabs"
+		if strings.HasPrefix(name, "https://") {
+			features += " site-trust-v1"
+			if routeBytes(base64.RawURLEncoding, h.Get("X-CloudSSH-Site-Request"), 32) == nil ||
+				!strings.Contains(h.Get("Access-Control-Expose-Headers"), "X-CloudSSH-Site-Request, X-CloudSSH-Route-Permit") {
+				t.Fatal("missing consent request or CORS exposure")
+			}
+		} else if h.Get("X-CloudSSH-Site-Request") != "" {
+			t.Fatal("HTTP development site received a consent request")
+		}
 		if h.Get("X-CloudSSH-Local") != "embed-v1" || h.Get("X-CloudSSH-Session") != "single-use" || h.Get("X-CloudSSH-Vault") != "v1" ||
-			h.Get("X-CloudSSH-Credentials") != "browser-key" || h.Get("X-CloudSSH-Features") != "early-pong device-cards device-edit unified-tabs" ||
+			h.Get("X-CloudSSH-Credentials") != "browser-key" || h.Get("X-CloudSSH-Features") != features || h.Get("X-CloudSSH-Route-Permit") != "" ||
 			!strings.Contains(h.Get("Access-Control-Expose-Headers"), "X-CloudSSH-Features") {
 			t.Fatal("unavailable", name)
 		}
@@ -137,11 +148,9 @@ func TestRouteFrameBoundary(t *testing.T) {
 	if probe.Code != 204 || strings.Contains(probe.Header().Get("X-CloudSSH-Features"), "smart-route") || request("GET", "/route", "iframe").Code != 403 {
 		t.Fatal("probe granted public routing")
 	}
-	if err := registerRouteSite(b.dir, site); err != nil {
-		t.Fatal(err)
-	}
+	approveSite(t, b, site)
 	delete(b.frames, site)
-	if request("GET", "/route", "iframe").Code != 403 || !strings.Contains(request("HEAD", "/", "empty").Header().Get("X-CloudSSH-Features"), "smart-route-v2") || request("GET", "/route", "document").Code != 403 {
+	if request("GET", "/route", "iframe").Code != 403 || !strings.Contains(request("HEAD", "/", "empty").Header().Get("X-CloudSSH-Features"), "smart-route-v3") || request("GET", "/route", "document").Code != 403 {
 		t.Fatal("trusted route must still require a probe and an iframe")
 	}
 	// Before the offline build the embedded index may not exist yet.
@@ -149,6 +158,20 @@ func TestRouteFrameBoundary(t *testing.T) {
 	frame := request("GET", "/route", "iframe")
 	if frame.Code != assetCode || !strings.Contains(frame.Header().Get("Content-Security-Policy"), "frame-ancestors "+site+";") || frame.Header().Get("X-Frame-Options") != "" {
 		t.Fatal("route frame not isolated to probe site")
+	}
+	for _, dest := range []string{"document", "iframe", "empty"} {
+		w := request("GET", "/site-trust", dest)
+		want := 403
+		if dest == "document" {
+			want = assetCode
+		}
+		if w.Code != want || w.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(w.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+			t.Fatal("management frame policy", dest)
+		}
+	}
+	sitePOST(t, b, `{"action":"revoke","site":"`+site+`"}`, 204)
+	if request("GET", "/route", "iframe").Code != 403 || request("GET", "/devices", "iframe").Code != assetCode {
+		t.Fatal("revocation must disable only public SSH")
 	}
 	if request("GET", "/route-approve", "document").Code != 404 {
 		t.Fatal("obsolete approval document served")

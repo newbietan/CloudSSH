@@ -12,6 +12,7 @@ import { initLocalFrame, LOCAL_APP, type SessionSocket } from './local-session';
 import { savedLogin, showLocalInventory } from './local-device-form';
 import { registerLocalSessionHandler } from './local-setup';
 import { initRouteFrame } from './route-frame';
+import { showSiteTrust } from './site-trust';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
 import { ServerList } from './server-list';
@@ -1043,6 +1044,13 @@ function finishAppLoading(): void {
 }
 
 async function init(): Promise<void> {
+  if (LOCAL_APP && location.pathname === '/site-trust') {
+    initI18n();
+    restoreTheme();
+    showSiteTrust();
+    finishAppLoading();
+    return;
+  }
   if (LOCAL_APP && location.pathname === '/route') {
     initI18n();
     restoreTheme();
@@ -1148,6 +1156,16 @@ async function init(): Promise<void> {
     const title = document.querySelector<HTMLElement>('.auth-connection-title')!;
     title.dataset.i18n = 'local.title';
     title.textContent = t('local.title');
+    if (window === window.top) {
+      const manage = document.createElement('a');
+      manage.href = '/site-trust';
+      manage.target = '_blank';
+      manage.rel = 'noopener noreferrer';
+      manage.dataset.i18n = 'local.trustedSites';
+      manage.textContent = t('local.trustedSites');
+      manage.className = 'local-site-trust text-xs text-primary mt-4';
+      document.querySelector('#auth-section main > .cyber-box')?.append(manage);
+    }
     document.title = 'CloudSSH Local';
     finishAppLoading();
     return;

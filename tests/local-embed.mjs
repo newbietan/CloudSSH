@@ -160,7 +160,7 @@ export async function checkInventory(page, phrase) {
   await panel.waitFor({ state: 'detached' });
 }
 
-export async function checkRememberLabel(page, device) {
+export async function checkLocalSetup(page, device) {
   const label = device.locator('label[for="remember-me"]');
   const remember = device.locator('#remember-me');
   const submit = device.locator('#connect-btn [data-i18n]');
@@ -183,6 +183,33 @@ export async function checkRememberLabel(page, device) {
   }
   await remember.uncheck();
   assert.equal(await submit.getAttribute('data-i18n'), 'auth.execute');
+
+  // One explicit top-level confirmation, not an installer argument or an iframe prompt.
+  const link = page.locator('.local-site-trust');
+  assert.equal(await link.innerText(), 'Trust this site');
+  const pending = page.context().waitForEvent('page');
+  await link.click();
+  const local = await pending;
+  const confirm = local.locator('#trust-site-confirm');
+  await confirm.waitFor();
+  assert.equal(local.url(), 'http://127.0.0.1:37629/site-trust');
+  assert.equal(await local.locator('code').innerText(), sites[0]);
+  assert.equal(await local.evaluate(() => window === window.top && window.opener === null), true);
+  const closed = local.waitForEvent('close');
+  await confirm.click();
+  await closed;
+  await page.bringToFront();
+  await page.locator('.local-site-trust[href$="#manage.en-US"]').waitFor();
+  const management = await link.getAttribute('href');
+  await openEmbedded(page, 1);
+  assert.equal(await link.innerText(), 'Trust this site');
+  await page.goto(management);
+  await page.locator('.local-site-revoke').waitFor();
+  assert.deepEqual(await page.locator('code').allTextContents(), [sites[0]]);
+  await page.locator('.local-site-revoke').click();
+  await page.locator('.local-site-revoke').waitFor({ state: 'detached' });
+  await page.reload();
+  await page.getByText('No sites are trusted on this device.', { exact: true }).waitFor();
 }
 
 export async function openEmbedded(page, index = 0) {

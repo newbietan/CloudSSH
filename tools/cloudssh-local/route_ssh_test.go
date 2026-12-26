@@ -69,9 +69,19 @@ func TestRouteSSH(t *testing.T) {
 	defer b.revoke()
 	key, lanKey := device(t)
 	var lookups atomic.Int32
+	var blockDNS atomic.Bool
+	resolving, resolved := make(chan struct{}), make(chan struct{})
 	peers := make(chan net.Conn, 2)
 	b.lookup = func(_ context.Context, network, host string) ([]netip.Addr, error) {
 		lookups.Add(1)
+		if blockDNS.Swap(false) {
+			close(resolving)
+			select {
+			case <-resolved:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		if network != "ip" || host != "ssh.example.com." {
 			t.Error("unexpected lookup", network, host)
 		}
@@ -108,7 +118,8 @@ func TestRouteSSH(t *testing.T) {
 	for i := 0; i < cap(b.slots); i++ {
 		<-b.slots
 	}
-	request := func(purpose string, changes map[string]any) *websocket.Conn {
+	const site = "https://cloudssh.test"
+	request := func(purpose, permit string, changes map[string]any) *websocket.Conn {
 		t.Helper()
 		c, err := dial("/route-ssh", origin)
 		if err != nil {
@@ -123,7 +134,11 @@ func TestRouteSSH(t *testing.T) {
 		for k, v := range changes {
 			fields[k] = v
 		}
-		if err := c.Write(ctx, websocket.MessageText, signedRoute(t, key, fields)); err != nil {
+		data := signedRoute(t, key, fields)
+		if permit != "" {
+			data, _ = json.Marshal(map[string]any{"ticket": json.RawMessage(data), "permit": permit})
+		}
+		if err := c.Write(ctx, websocket.MessageText, data); err != nil {
 			t.Fatal(err)
 		}
 		return c
@@ -136,24 +151,50 @@ func TestRouteSSH(t *testing.T) {
 			t.Fatal("unauthorized request admitted", err)
 		}
 	}
-	denied(request("dial", nil))
-	denied(request("measure", nil))
-	// An unrelated legacy grant permits frame discovery, not arbitrary tickets.
-	legacy, _ := json.Marshal(map[string]bool{secret(): true})
-	if err := save(b.dir, legacyRouteFile, legacy); err != nil {
-		t.Fatal(err)
+	denied(request("dial", secret(), nil))
+	denied(request("measure", secret(), nil))
+	approveSite(t, b, site)
+	approveSite(t, b, "https://other.test")
+	fresh := func() string {
+		_, permit := probeSite(t, b, site)
+		if permit == "" {
+			t.Fatal("missing permit")
+		}
+		return permit
 	}
-	if err := registerRouteSite(b.dir, "https://cloudssh.test"); err != nil {
-		t.Fatal(err)
+	denied(request("enroll", fresh(), nil))
+	denied(request("dial", fresh(), map[string]any{"nonce": secret()}))
+	stale := fresh()
+	sitePOST(t, b, `{"action":"revoke","site":"`+site+`"}`, 204)
+	approveSite(t, b, site)
+	for _, purpose := range []string{"dial", "measure"} {
+		denied(request(purpose, "", nil)) // bare v2 ticket
+		denied(request(purpose, secret(), nil))
+		denied(request(purpose, stale, nil))
+		denied(request(purpose, fresh(), map[string]any{"site": "https://untrusted.test"}))
+		denied(request(purpose, fresh(), map[string]any{"site": "https://other.test"}))
 	}
-	denied(request("enroll", nil))
-	denied(request("dial", map[string]any{"nonce": secret()}))
-	denied(request("dial", map[string]any{"site": "https://untrusted.test"}))
-	denied(request("measure", map[string]any{"site": "https://untrusted.test"}))
 	if lookups.Load() != 0 {
 		t.Fatal("unauthorized ticket caused DNS lookup")
 	}
-	c := request("measure", nil)
+	blockDNS.Store(true)
+	inFlight := fresh()
+	pending := request("dial", inFlight, nil)
+	select {
+	case <-resolving:
+	case <-ctx.Done():
+		t.Fatal("DNS not started")
+	}
+	denied(request("dial", inFlight, nil))
+	sitePOST(t, b, `{"action":"revoke","site":"`+site+`"}`, 204)
+	approveSite(t, b, site)
+	close(resolved)
+	denied(pending)
+	if lookups.Load() != 1 {
+		t.Fatal("reused in-flight permit")
+	}
+	used := fresh()
+	c := request("measure", used, nil)
 	var peer net.Conn
 	select {
 	case peer = <-peers:
@@ -178,8 +219,12 @@ func TestRouteSSH(t *testing.T) {
 	if _, _, err := c.Read(ctx); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
 		t.Fatal("measurement not closed", err)
 	}
-	denied(request("measure", nil))
-	c = request("dial", map[string]any{"serverId": 2, "username": "admin"})
+	denied(request("measure", fresh(), nil))
+	denied(request("dial", used, nil))
+	if lookups.Load() != 2 {
+		t.Fatal("replayed measurement permit")
+	}
+	c = request("dial", fresh(), map[string]any{"serverId": 2, "username": "admin"})
 	if kind, data, err := c.Read(ctx); err != nil || kind != websocket.MessageText || string(data) != "open" {
 		t.Fatal("missing open", err)
 	}

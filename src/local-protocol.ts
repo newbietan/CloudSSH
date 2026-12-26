@@ -9,7 +9,7 @@ export const LOCAL_ORIGIN = 'http://127.0.0.1:37629';
 export const LOCAL_AGENT_LEASE_MS = 30_000;
 export type LocalRequest =
   | { kind: 'route_begin' }
-  | { kind: 'route_ticket'; ticket: RouteTicket; target: RouteTarget; keyType?: string; idleMs: number }
+  | { kind: 'route_ticket'; ticket: RouteTicket; permit: string; target: RouteTarget; keyType?: string; idleMs: number }
   | { kind: 'route_auth'; box: RouteBox }
   | { kind: 'route_login'; data: string | ArrayBuffer }
   | { kind: 'send'; channel: number; data: string | ArrayBuffer }

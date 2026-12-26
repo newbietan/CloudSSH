@@ -134,7 +134,7 @@ func (b *bridge) routeSSH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.CloseNow()
-	ws.SetReadLimit(maxTicket)
+	ws.SetReadLimit(maxTicket + 128)
 	initial, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	nonce := secret()
@@ -145,8 +145,14 @@ func (b *bridge) routeSSH(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	t := verifyRoute(data, nonce)
-	if kind != websocket.MessageText || t == nil || !b.routeAllowed(t) ||
+	var ticket json.RawMessage
+	var permit string
+	if kind != websocket.MessageText || !readRouteObject(data, map[string]any{"ticket": &ticket, "permit": &permit}) {
+		ws.Close(websocket.StatusPolicyViolation, "denied")
+		return
+	}
+	t := verifyRoute(ticket, nonce)
+	if t == nil || !b.trust.claim(permit, t) ||
 		(t.Purpose == "measure" && !b.allowMeasure(t.Host, t.Port, time.Now())) {
 		ws.Close(websocket.StatusPolicyViolation, "denied")
 		return
@@ -158,13 +164,13 @@ func (b *bridge) routeSSH(w http.ResponseWriter, r *http.Request) {
 	ctx, stop := context.WithTimeout(b.sessions, timeout)
 	defer stop()
 	target, failure := b.routeTarget(ctx, t.Host, t.Port)
-	if failure != "" {
-		ws.Close(websocket.StatusTryAgainLater, failure)
+	// Recheck trust, revocation and expiry after potentially slow DNS.
+	if !b.trust.finish(permit, t) {
+		ws.Close(websocket.StatusPolicyViolation, "denied")
 		return
 	}
-	// Recheck trust and expiry after potentially slow DNS.
-	if !b.routeAllowed(t) {
-		ws.Close(websocket.StatusPolicyViolation, "denied")
+	if failure != "" {
+		ws.Close(websocket.StatusTryAgainLater, failure)
 		return
 	}
 	start := time.Now()

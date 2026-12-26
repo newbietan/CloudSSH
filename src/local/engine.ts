@@ -143,7 +143,7 @@ function open(config?: SSHConnectionConfig): void {
             expectedHostKeyType: normalizeHostKeyType(keyType), cols: 80, rows: 24,
           };
           state = 'connecting';
-          ws.send(JSON.stringify(ticket));
+          ws.send(JSON.stringify({ ticket, permit: request.permit }));
         };
       } else {
         sign = proof => {

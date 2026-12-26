@@ -85,7 +85,9 @@ class RouteFrame {
   constructor(private signal: AbortSignal) {
     signal.addEventListener('abort', () => this.frame?.remove(), { once: true });
   }
-  async open() {
+  // The iframe may outlive trust. Obtain a fresh, origin-bound permit on *each*
+  // operation, even for warm quality data. Never send this permit to the Worker.
+  async open(dial = false) {
     if (
       !(await canCheckLocalSilently()) ||
       this.signal.aborted ||
@@ -94,14 +96,7 @@ class RouteFrame {
     ) {
       throw unavailable();
     }
-    if (this.frame?.isConnected) return this.frame;
-    this.opening ??= this.mount().finally(() => {
-      this.opening = undefined;
-    });
-    return this.opening;
-  }
-  private async mount() {
-    const signal = AbortSignal.any([this.signal, AbortSignal.timeout(5000)]);
+    const signal = AbortSignal.any([this.signal, AbortSignal.timeout(dial ? 1500 : 5000)]);
     const head = await fetch(`${LOCAL_ORIGIN}/`, {
       method: 'HEAD',
       credentials: 'omit',
@@ -110,12 +105,25 @@ class RouteFrame {
       referrerPolicy: 'no-referrer',
       signal,
     });
+    const permit = head.headers.get('X-CloudSSH-Route-Permit');
     if (
       head.status !== 204 ||
       head.headers.get('X-CloudSSH-Local') !== 'embed-v1' ||
-      !head.headers.get('X-CloudSSH-Features')?.split(/\s+/).includes('smart-route-v2')
+      !head.headers.get('X-CloudSSH-Features')?.split(/\s+/).includes('smart-route-v3') ||
+      !permit ||
+      !/^[\w-]{43}$/.test(permit) ||
+      signal.aborted
     )
       throw unavailable();
+    if (!this.frame?.isConnected) {
+      this.opening ??= this.mount(signal).finally(() => {
+        this.opening = undefined;
+      });
+      await this.opening;
+    }
+    return permit;
+  }
+  private async mount(signal: AbortSignal) {
     const frame = document.createElement('iframe');
     frame.hidden = frame.inert = true;
     frame.sandbox.add('allow-scripts', 'allow-same-origin');
@@ -144,10 +152,10 @@ class RouteFrame {
     this.frame = frame;
     return frame;
   }
-  channel(action: 'measure' | 'dial') {
+  channel(action: 'measure' | 'dial', permit: string) {
     if (!this.frame?.contentWindow || this.signal.aborted) throw unavailable();
     const { port1, port2 } = new MessageChannel();
-    this.frame.contentWindow.postMessage({ action }, LOCAL_ORIGIN, [port2]);
+    this.frame.contentWindow.postMessage({ action, permit }, LOCAL_ORIGIN, [port2]);
     return port1;
   }
 }
@@ -241,6 +249,16 @@ export class SmartRouting {
       { signal }
     );
     window.addEventListener('online', reset, { signal });
+    window.addEventListener(
+      'cloudssh:site-trust-changed',
+      () => {
+        this.ready = false;
+        this.retry = 0;
+        this.next.clear();
+        void this.collectDue();
+      },
+      { signal }
+    );
     document.addEventListener('visibilitychange', () => void this.collectDue(), { signal });
     const timer = setInterval(() => void this.collectDue(), 8000);
     signal.addEventListener(
@@ -329,8 +347,9 @@ export class SmartRouting {
       return;
     const network = this.network;
     this.measuring = true;
+    let permit: string | undefined;
     try {
-      await this.frame.open();
+      permit = await this.frame.open();
       this.ready = true;
       if (
         !entry ||
@@ -340,12 +359,15 @@ export class SmartRouting {
         this.candidates.get(entry.id) !== entry
       )
         return;
-      const [local, worker] = await this.measurePair(entry);
+      const [local, worker] = await this.measurePair(entry, permit);
       if (!document.hidden && network === this.network && this.candidates.get(entry.id) === entry) {
         quality.recordPair(entry.key, local, worker);
       }
     } catch {
-      if (!this.ready) this.retry = Date.now() + 60000;
+      if (!permit) {
+        this.ready = false;
+        this.retry = Date.now() + 60000;
+      }
     } finally {
       this.measuring = false;
       if (entry && this.candidates.get(entry.id) === entry)
@@ -360,8 +382,11 @@ export class SmartRouting {
     );
   }
 
-  private async measurePair({ id, key }: Candidate): Promise<[number | null, number | null]> {
-    const port = this.frame.channel('measure');
+  private async measurePair(
+    { id, key }: Candidate,
+    permit: string
+  ): Promise<[number | null, number | null]> {
+    const port = this.frame.channel('measure', permit);
     let comparison: Promise<number | null> | undefined;
     const local = await new Promise<number | null>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -429,14 +454,18 @@ export class SmartRouting {
       !eligible(row) ||
       !this.ready ||
       !this.quality?.prefer(entry.key) ||
-      entry.key !== (await revision(row)) ||
-      !(await canCheckLocalSilently())
+      entry.key !== (await revision(row))
     )
       return null;
     const { id, key } = entry;
     const withdrawn = () => this.signal.aborted || this.candidates.get(id) !== entry;
+    const permit = await this.frame.open(true).catch(() => null);
     if (withdrawn()) throw new RouteDenied(t('routing.denied'));
-    const port = this.frame.channel('dial');
+    if (!permit) {
+      this.ready = false;
+      return null;
+    }
+    const port = this.frame.channel('dial', permit);
     return new Promise((resolve, reject) => {
       let opened = false;
       let settled = false;

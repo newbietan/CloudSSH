@@ -8,7 +8,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, webkit } from '@playwright/test';
-import { checkInventory, checkRememberLabel, installCloudPage, openEmbedded } from './local-embed.mjs';
+import { checkInventory, checkLocalSetup, installCloudPage, openEmbedded } from './local-embed.mjs';
 import { checkSavedPassword } from './local-saved.mjs';
 
 const temp = mkdtempSync(join(tmpdir(), 'cloudssh-local-'));
@@ -77,7 +77,7 @@ try {
       assert.equal(await page.locator('dialog[open]').count(), 0);
       assert.equal([...endpoints].some(path => /\/(pair|check|authorize)$/.test(path)), false);
       if (embedded) {
-        await checkRememberLabel(root, page);
+        await checkLocalSetup(root, page);
         page = await openEmbedded(root);
       } else await page.reload();
       await page.fill('#host', '127.0.0.1');

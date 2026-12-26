@@ -42,6 +42,7 @@ type bridge struct {
 	sessions context.Context
 	pending  map[string]*ecdsa.PublicKey
 	frames   map[string]time.Time
+	trust    *siteTrust
 	revoke   context.CancelFunc
 	stop     context.CancelFunc
 	slots    chan struct{}
@@ -52,7 +53,7 @@ type bridge struct {
 
 func newBridge(dir string, stop context.CancelFunc) *bridge {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &bridge{dir: dir, stop: stop, sessions: ctx, revoke: cancel,
+	return &bridge{dir: dir, trust: newSiteTrust(dir), stop: stop, sessions: ctx, revoke: cancel,
 		pending: make(map[string]*ecdsa.PublicKey), frames: make(map[string]time.Time),
 		lookup: (&net.Resolver{PreferGo: true, StrictErrors: true}).LookupNetIP,
 		slots:  make(chan struct{}, 8), dial: (&net.Dialer{Timeout: 10 * time.Second}).DialContext}
@@ -149,6 +150,14 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	socket := r.URL.Path == "/ssh" || r.URL.Path == "/route-ssh"
 	if r.Method == http.MethodGet && !socket {
+		if r.URL.Path == "/site-trust" {
+			if !fetchHeader(r, "Sec-Fetch-Dest", "document") {
+				deny()
+				return
+			}
+			serveAsset(w, "/")
+			return
+		}
 		b.frameHeaders(h, r)
 		if frameOnly(r.URL.Path) && h.Get("X-Frame-Options") == "DENY" {
 			deny()
@@ -184,6 +193,10 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != origin {
 		deny()
+		return
+	}
+	if r.URL.Path == "/site-trust" && r.Method == http.MethodPost {
+		b.trust.post(w, r)
 		return
 	}
 	if socket && r.Method == http.MethodGet {

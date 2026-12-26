@@ -23,7 +23,7 @@ function readTarget(
   return target;
 }
 
-function measure(site: string, port: MessagePort) {
+function measure(site: string, port: MessagePort, permit: string) {
   const ws = new WebSocket(`${LOCAL_ORIGIN.replace('http:', 'ws:')}/route-ssh`);
   let nonce = '';
   let sampled = false;
@@ -56,14 +56,14 @@ function measure(site: string, port: MessagePort) {
         readTarget(data.ticket, site, 'measure').nonce !== nonce
       )
         throw Error();
-      ws.send(JSON.stringify(data.ticket));
+      ws.send(JSON.stringify({ ticket: data.ticket, permit }));
     } catch {
       ws.close();
     }
   };
 }
 
-function dial(site: string, port: MessagePort) {
+function dial(site: string, port: MessagePort, permit: string) {
   const engine = new Worker('/assets/engine.js');
   const channel = new MessageChannel();
   const session = channel.port1;
@@ -167,7 +167,14 @@ function dial(site: string, port: MessagePort) {
         const target = readTarget(data.ticket, site, 'dial');
         if (target.nonce !== nonce) throw Error();
         ticket = data.ticket as RouteTicket;
-        send({ kind: 'route_ticket', ticket, target, keyType: data.keyType, idleMs: data.idleMs });
+        send({
+          kind: 'route_ticket',
+          ticket,
+          permit,
+          target,
+          keyType: data.keyType,
+          idleMs: data.idleMs,
+        });
       } else if (data.kind === 'authenticated' && opened && !handedOff) {
         handedOff = true;
         clearTimeout(timer);
@@ -209,10 +216,11 @@ export function initRouteFrame() {
   window.addEventListener('message', (event) => {
     if (event.source !== window.parent || event.origin !== site || event.ports.length !== 1) return;
     const [port] = event.ports;
-    const { action } = event.data ?? {};
+    const { action, permit } = event.data ?? {};
     try {
-      if (action === 'measure') return measure(site, port);
-      if (action === 'dial') return dial(site, port);
+      if (typeof permit !== 'string' || !/^[\w-]{43}$/.test(permit)) throw Error();
+      if (action === 'measure') return measure(site, port, permit);
+      if (action === 'dial') return dial(site, port, permit);
       port.close();
     } catch {
       port.postMessage(

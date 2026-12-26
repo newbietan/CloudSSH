@@ -282,10 +282,8 @@ function installation(): HTMLElement {
     download.textContent = t('local.download', { name });
     download.href = `${repo}/releases/download/cloudssh-local/${name}`;
     if (preview) preview.href = `${repo}/actions/runs/${run}/artifacts/${ids[platform.selectedIndex]}`;
-    // Pin a literal origin at install time. Never put URL paths or shell metacharacters here.
-    const site = /^https:\/\/[a-z0-9.-]+(?::[0-9]+)?$/.test(location.origin) ? ` ${location.origin}` : '';
-    command.textContent = target.startsWith('windows') ? `.\\cloudssh-local.exe install${site}` :
-      `chmod +x ./cloudssh-local\n./cloudssh-local install${site}`;
+    command.textContent = target.startsWith('windows') ? '.\\cloudssh-local.exe install' :
+      'chmod +x ./cloudssh-local\n./cloudssh-local install';
   };
   update();
   platform.addEventListener('change', update);
@@ -350,6 +348,28 @@ export function mountLocalDevice(
   retry.type = 'button';
   retry.className = 'cyber-button px-3 py-2 text-primary text-xs';
   bar.append(status, retry);
+  // Only the explicitly opened Local Devices form offers site management.
+  // No iframe, card, installer or stored preference can confirm a site.
+  const siteLink = localizedElement('a', 'local.trustSite');
+  siteLink.className = 'local-site-trust text-xs text-primary';
+  siteLink.target = '_blank';
+  siteLink.rel = 'noopener noreferrer';
+  let trusted: boolean | undefined;
+  let requestId = '';
+  let trustRefresh: ReturnType<typeof setTimeout> | undefined;
+  function syncSiteLink() {
+    if (cards || !online || !requestId) {
+      siteLink.remove();
+      siteLink.removeAttribute('href');
+      return;
+    }
+    if (!siteLink.parentNode) setup.before(siteLink);
+    const key = trusted ? 'local.trustedSites' : 'local.trustSite';
+    siteLink.dataset.i18n = key;
+    siteLink.textContent = t(key);
+    siteLink.href = `${LOCAL_ORIGIN}/site-trust#${trusted ? 'manage' : requestId}.${getLocale()}`;
+  }
+  events.signal.addEventListener('abort', onLocaleChange(syncSiteLink), { once: true });
   const setup = localizedElement('button', 'local.updateAvailable');
   setup.type = 'button';
   setup.hidden = true;
@@ -399,6 +419,7 @@ export function mountLocalDevice(
     status.dataset.i18n = key;
     status.textContent = t(key);
     bar.classList.toggle('is-online', ready);
+    syncSiteLink();
     const install = cards && key === 'local.notDetected';
     bar.hidden = cards && (ready || install);
     retry.hidden = ready || install || key === 'local.checking';
@@ -534,6 +555,17 @@ export function mountLocalDevice(
         return;
       }
       updateAvailable = state === 'optional';
+      if (!cards && location.protocol === 'https:') {
+        const features = response.headers.get('X-CloudSSH-Features')?.split(/\s+/) ?? [];
+        const id = response.headers.get('X-CloudSSH-Site-Request') ?? '';
+        requestId = features.includes('site-trust-v1') && /^[\w-]{43}$/.test(id) ? id : '';
+        const allowed = !!requestId && features.includes('smart-route-v3');
+        if (trusted !== allowed && (allowed || trusted !== undefined)) {
+          clearTimeout(trustRefresh);
+          window.dispatchEvent(new Event('cloudssh:site-trust-changed'));
+        }
+        trusted = allowed;
+      }
       if (online) {
         checking = false;
         show('local.ready', true);
@@ -561,7 +593,7 @@ export function mountLocalDevice(
   }
   retry.addEventListener('click', () => void check());
   const refresh = () => {
-    if (!document.hidden && Date.now() - lastCheck > 1200) void check();
+    if (!document.hidden && (requestId || Date.now() - lastCheck > 1200)) void check();
   };
   let lastDisplay = '';
   function syncDisplay(): void {
@@ -586,6 +618,25 @@ export function mountLocalDevice(
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-color-scheme'] });
   events.signal.addEventListener('abort', () => themeObserver.disconnect(), { once: true });
   if (!cards) {
+    // Refresh stale, single-use links without navigating or granting anything.
+    const renewLink = () => {
+      if (Date.now() - lastCheck > 60_000) void check();
+    };
+    siteLink.addEventListener('focus', renewLink, { signal: events.signal });
+    siteLink.addEventListener('pointerenter', renewLink, { signal: events.signal });
+    // noopener isolates the confirmation page. Some browsers keep this window
+    // focused, so briefly recheck the local HEAD after an explicit click too.
+    siteLink.addEventListener('click', () => {
+      clearTimeout(trustRefresh);
+      const recheck = (delay: number) => {
+        trustRefresh = setTimeout(() => {
+          if (events.signal.aborted || !online) return;
+          if (delay < 8000) recheck(delay * 2);
+          refresh();
+        }, delay);
+      };
+      recheck(1000);
+    }, { signal: events.signal });
     window.addEventListener('focus', refresh, { signal: events.signal });
     document.addEventListener('visibilitychange', refresh, { signal: events.signal });
   }
@@ -594,6 +645,7 @@ export function mountLocalDevice(
     dispose() {
       events.abort();
       pending?.abort();
+      clearTimeout(trustRefresh);
       setupDialog?.close();
       setup.remove();
       emptyListeners.clear();
