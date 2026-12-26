@@ -5,6 +5,7 @@ import {
 } from '../../src/local-protocol';
 import { getLocale, localizedElement, onLocaleChange, t, type TranslationKey } from './i18n';
 import { localFailureKey, type LocalExecResult, type SessionSocket } from './local-session';
+import { beginLocalSetup, localSiteControl, readLocalSite, returningFromLocalSetup } from './local-trust-guide';
 import { createModalHeader } from './modal-ui';
 import { type LocalBuild, localUpdateState, supportsLocalDevice } from './local-platform';
 import { confirmAction, notify } from './ui-feedback';
@@ -249,6 +250,45 @@ export class BridgedLocalSocket implements SessionSocket {
   }
 }
 
+function probeLocal(signal: AbortSignal) {
+  return fetch(`${LOCAL_ORIGIN}/`, {
+    method: 'HEAD', credentials: 'omit', cache: 'no-store', redirect: 'error',
+    referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
+  });
+}
+
+// Reloading after setup closes Add Server. If cards are off, finish just the
+// explicit setup in this tab without mounting a frame or asking for permission.
+export function resumeLocalSetup(signal: AbortSignal) {
+  if (!localSessionHandler || !supportsLocalDevice() || !returningFromLocalSetup()) return;
+  let checking = false;
+  const control = localSiteControl(signal, () => void refresh());
+  async function refresh() {
+    if (checking || signal.aborted || document.hidden ||
+        (!control.active() && !returningFromLocalSetup())) return;
+    checking = true;
+    try {
+      if (!(await canCheckLocalSilently())) {
+        control.update(null);
+        return;
+      }
+      if (signal.aborted || document.hidden) return;
+      const { headers, status } = await probeLocal(signal);
+      control.update(status === 204 && localUpdateState(headers, __LOCAL_BUILD__) !== 'required'
+        ? readLocalSite(headers) : null);
+    } catch {
+      control.update(null);
+    } finally {
+      checking = false;
+    }
+  }
+  const onReturn = () => { if (control.active()) void refresh(); };
+  window.addEventListener('focus', onReturn, { signal });
+  document.addEventListener('visibilitychange', onReturn, { signal });
+  if (document.hidden) document.addEventListener('visibilitychange', refresh, { once: true, signal });
+  else void refresh();
+}
+
 function installation(): HTMLElement {
   const body = document.createElement('section');
   body.className = 'local-install';
@@ -348,28 +388,6 @@ export function mountLocalDevice(
   retry.type = 'button';
   retry.className = 'cyber-button px-3 py-2 text-primary text-xs';
   bar.append(status, retry);
-  // Only the explicitly opened Local Devices form offers site management.
-  // No iframe, card, installer or stored preference can confirm a site.
-  const siteLink = localizedElement('a', 'local.trustSite');
-  siteLink.className = 'local-site-trust text-xs text-primary';
-  siteLink.target = '_blank';
-  siteLink.rel = 'noopener noreferrer';
-  let trusted: boolean | undefined;
-  let requestId = '';
-  let trustRefresh: ReturnType<typeof setTimeout> | undefined;
-  function syncSiteLink() {
-    if (cards || !online || !requestId) {
-      siteLink.remove();
-      siteLink.removeAttribute('href');
-      return;
-    }
-    if (!siteLink.parentNode) setup.before(siteLink);
-    const key = trusted ? 'local.trustedSites' : 'local.trustSite';
-    siteLink.dataset.i18n = key;
-    siteLink.textContent = t(key);
-    siteLink.href = `${LOCAL_ORIGIN}/site-trust#${trusted ? 'manage' : requestId}.${getLocale()}`;
-  }
-  events.signal.addEventListener('abort', onLocaleChange(syncSiteLink), { once: true });
   const setup = localizedElement('button', 'local.updateAvailable');
   setup.type = 'button';
   setup.hidden = true;
@@ -378,9 +396,13 @@ export function mountLocalDevice(
   // A banner above a cards iframe would offset that row from adjacent cloud cards.
   if (cards) document.getElementById('server-device-filter')?.after(setup);
   else bar.append(setup);
+  const siteControl = localSiteControl(events.signal, () => refresh(), cards ? undefined : setup);
+  let site: ReturnType<typeof readLocalSite> = null;
   let setupDialog: HTMLDialogElement | undefined;
+  let initialCheck = true;
   function openSetup(): void {
     if (!setup.hidden && !setupDialog?.open) {
+      beginLocalSetup();
       setupDialog = showInstallationDialog(online ? 'update' : 'install');
     }
   }
@@ -419,21 +441,26 @@ export function mountLocalDevice(
     status.dataset.i18n = key;
     status.textContent = t(key);
     bar.classList.toggle('is-online', ready);
-    syncSiteLink();
     const install = cards && key === 'local.notDetected';
     bar.hidden = cards && (ready || install);
     retry.hidden = ready || install || key === 'local.checking';
     setup.hidden = !install && !(ready && updateAvailable);
-    if (setup.hidden) setupDialog?.close();
+    if (setupDialog?.open && key !== 'local.checking' &&
+        (setup.hidden || (ready && setupDialog.classList.contains('local-install-dialog')))) {
+      setupDialog.close();
+    }
+    const setupKey = install ? 'local.installTitle' : 'local.updateAvailable';
+    setup.dataset.i18n = setupKey;
+    setup.textContent = t(setupKey);
+    siteControl.update(ready ? site : null);
     if (install) {
-      setup.dataset.i18n = 'local.installTitle';
-      setup.textContent = t('local.installTitle');
       options.onCardsEmpty?.(true);
       // A restored preference or a late probe must not interrupt another task.
-      if (options.promptInstall && setup.getClientRects().length && !document.querySelector('dialog[open]')) {
+      if (initialCheck && options.promptInstall && setup.getClientRects().length && !document.querySelector('dialog[open]')) {
         openSetup();
       }
     }
+    if (key !== 'local.checking') initialCheck = false;
   }
 
   function removeFrame(): void {
@@ -453,7 +480,10 @@ export function mountLocalDevice(
     checking = false;
     show(key);
     if ((cards && key !== 'local.update') || key === 'local.unavailable') content.replaceChildren();
-    else content.replaceChildren(installation());
+    else {
+      if (!cards || options.promptInstall) beginLocalSetup();
+      content.replaceChildren(installation());
+    }
   }
 
   window.addEventListener('message', event => {
@@ -527,20 +557,18 @@ export function mountLocalDevice(
   async function check(): Promise<void> {
     if (checking || events.signal.aborted || modal.classList.contains('local-device-session') ||
         modal.classList.contains('local-device-dialog') || activeSessions.size > 0) return;
-    const signal = (pending = new AbortController()).signal;
+    pending = new AbortController();
+    const { signal } = pending;
     checking = true;
     lastCheck = Date.now();
-    if (!online) {
+    if (!online && !setupDialog?.open) {
       // Preserve the existing offline card while checking again on focus or retry.
       if (content.firstChild) container.style.minHeight = `${container.offsetHeight}px`;
       show('local.checking');
       content.replaceChildren();
     }
     try {
-      const response = await fetch(LOCAL_ORIGIN + '/', {
-        method: 'HEAD', credentials: 'omit', cache: 'no-store', redirect: 'error',
-        referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
-      });
+      const response = await probeLocal(signal);
       if (signal.aborted) return;
       const mode = response.headers.get('X-CloudSSH-Local');
       if (response.status !== 204 || (mode !== 'embed-v1' && mode !== 'standalone')) {
@@ -555,17 +583,7 @@ export function mountLocalDevice(
         return;
       }
       updateAvailable = state === 'optional';
-      if (!cards && location.protocol === 'https:') {
-        const features = response.headers.get('X-CloudSSH-Features')?.split(/\s+/) ?? [];
-        const id = response.headers.get('X-CloudSSH-Site-Request') ?? '';
-        requestId = features.includes('site-trust-v1') && /^[\w-]{43}$/.test(id) ? id : '';
-        const allowed = !!requestId && features.includes('smart-route-v3');
-        if (trusted !== allowed && (allowed || trusted !== undefined)) {
-          clearTimeout(trustRefresh);
-          window.dispatchEvent(new Event('cloudssh:site-trust-changed'));
-        }
-        trusted = allowed;
-      }
+      site = readLocalSite(response.headers);
       if (online) {
         checking = false;
         show('local.ready', true);
@@ -593,7 +611,17 @@ export function mountLocalDevice(
   }
   retry.addEventListener('click', () => void check());
   const refresh = () => {
-    if (!document.hidden && (requestId || Date.now() - lastCheck > 1200)) void check();
+    if (document.hidden || (!siteControl.active() && Date.now() - lastCheck <= 1200)) return;
+    if (!cards) {
+      void check();
+      return;
+    }
+    // Returning to an open installer must not prompt for network access.
+    if (!setupDialog?.open && !siteControl.active()) return;
+    void canCheckLocalSilently().then(allowed => {
+      if (allowed && !document.hidden && (setupDialog?.open || siteControl.active())) void check();
+      if (!allowed) siteControl.update(null);
+    });
   };
   let lastDisplay = '';
   function syncDisplay(): void {
@@ -617,35 +645,13 @@ export function mountLocalDevice(
   const themeObserver = new MutationObserver(syncDisplay);
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-color-scheme'] });
   events.signal.addEventListener('abort', () => themeObserver.disconnect(), { once: true });
-  if (!cards) {
-    // Refresh stale, single-use links without navigating or granting anything.
-    const renewLink = () => {
-      if (Date.now() - lastCheck > 60_000) void check();
-    };
-    siteLink.addEventListener('focus', renewLink, { signal: events.signal });
-    siteLink.addEventListener('pointerenter', renewLink, { signal: events.signal });
-    // noopener isolates the confirmation page. Some browsers keep this window
-    // focused, so briefly recheck the local HEAD after an explicit click too.
-    siteLink.addEventListener('click', () => {
-      clearTimeout(trustRefresh);
-      const recheck = (delay: number) => {
-        trustRefresh = setTimeout(() => {
-          if (events.signal.aborted || !online) return;
-          if (delay < 8000) recheck(delay * 2);
-          refresh();
-        }, delay);
-      };
-      recheck(1000);
-    }, { signal: events.signal });
-    window.addEventListener('focus', refresh, { signal: events.signal });
-    document.addEventListener('visibilitychange', refresh, { signal: events.signal });
-  }
+  window.addEventListener('focus', refresh, { signal: events.signal });
+  document.addEventListener('visibilitychange', refresh, { signal: events.signal });
   void check();
   return {
     dispose() {
       events.abort();
       pending?.abort();
-      clearTimeout(trustRefresh);
       setupDialog?.close();
       setup.remove();
       emptyListeners.clear();

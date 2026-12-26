@@ -209,8 +209,49 @@ html:has(#local-saved-list), body:has(#local-saved-list) {
   text-underline-offset: 3px;
   cursor: pointer;
 }
+.local-trust-actions button:focus-visible,
 .local-site-trust:focus-visible,
 .local-update-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The guide stays in the setup area, never in or above a single device card. */
+.local-device-status:has(> .local-trust-guide),
+.local-trust-guide.is-standalone {
+  padding: 12px 14px;
+  background-color: color-mix(in srgb, var(--accent) 5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border));
+  border-radius: var(--control-radius);
+}
+.local-trust-guide {
+  display: flex;
+  flex: 1 0 100%;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 13px;
+  color: var(--on-surface);
+}
+.local-trust-guide.is-standalone { margin-bottom: 16px; }
+.local-trust-guide > div:first-child { flex: 1 1 18rem; }
+.local-trust-guide p {
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  line-height: 1.6;
+  font-weight: 400;
+}
+.local-trust-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.local-trust-actions .local-site-trust {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.local-trust-actions button { min-height: 32px; padding: 4px; font-weight: 500; }
+.local-trust-actions button:hover { color: var(--on-surface); }
 .local-update-button[hidden],
 .server-filters:not(:has(#show-local-devices:checked)) .local-update-button { display: none; }
 .local-install {

@@ -184,9 +184,12 @@ export async function checkLocalSetup(page, device) {
   await remember.uncheck();
   assert.equal(await submit.getAttribute('data-i18n'), 'auth.execute');
 
-  // One explicit top-level confirmation, not an installer argument or an iframe prompt.
+  // First use is inline. Only the separate top-level confirmation can grant trust.
+  const guide = page.locator('.local-trust-guide');
   const link = page.locator('.local-site-trust');
-  assert.equal(await link.innerText(), 'Trust this site');
+  assert.equal(await guide.locator('.local-site-trust').innerText(), 'Trust this site');
+  assert.equal(await guide.getByRole('button', { name: 'Not now' }).isVisible(), true);
+  assert.equal(await page.locator('dialog[open]').count(), 0);
   const pending = page.context().waitForEvent('page');
   await link.click();
   const local = await pending;
@@ -201,7 +204,30 @@ export async function checkLocalSetup(page, device) {
   await page.bringToFront();
   await page.locator('.local-site-trust[href$="#manage.en-US"]').waitFor();
   const management = await link.getAttribute('href');
+  assert.equal(await guide.count(), 0);
+  await openEmbedded(page);
+  assert.equal(await guide.count(), 0);
+  assert.equal(await link.innerText(), 'Manage trusted sites');
+
+  // The second deployment needs an upgrade. After the instructed refresh, use
+  // the real companion but do not opt into cards or open a modal on the list.
+  await page.goto(`${sites[1]}/`);
+  await page.route('http://127.0.0.1:37629/', route => route.fulfill({ status: 204, headers: {
+    'Access-Control-Allow-Origin': sites[1], 'Access-Control-Expose-Headers': 'X-CloudSSH-Local',
+    'X-CloudSSH-Local': 'standalone',
+  } }), { times: 1 });
+  await page.click('#add-server-btn');
+  await page.click('#modal-transport-tab-local');
+  await page.locator('#server-local-content .local-install').waitFor();
+  assert.equal(await guide.count(), 0);
+  await page.reload();
+  await guide.waitFor();
+  assert.equal(await page.locator('#show-local-devices').isChecked(), false);
+  assert.equal(await page.locator('dialog[open], .local-device-frame').count(), 0);
+  await guide.getByRole('button', { name: 'Not now' }).click();
+  assert.equal(await guide.count(), 0);
   await openEmbedded(page, 1);
+  assert.equal(await guide.count(), 0);
   assert.equal(await link.innerText(), 'Trust this site');
   await page.goto(management);
   await page.locator('.local-site-revoke').waitFor();
