@@ -99,6 +99,13 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		if permit != "" {
 			features += " smart-route-v3"
 			h.Set("X-CloudSSH-Route-Permit", permit)
+			if len(r.Header.Values("Cookie")) == 0 && len(r.Header.Values("Authorization")) == 0 &&
+				len(r.Header.Values("Proxy-Authorization")) == 0 {
+				if token := b.networkToken(site); token != "" && b.trust.networkPermitLive(site, permit) {
+					h.Set("X-CloudSSH-Network", token)
+					h.Set("Access-Control-Expose-Headers", h.Get("Access-Control-Expose-Headers")+", X-CloudSSH-Network")
+				}
+			}
 		}
 		h.Set("X-CloudSSH-Features", features)
 	}

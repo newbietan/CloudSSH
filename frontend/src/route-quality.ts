@@ -5,9 +5,11 @@ type Passive = {
   rtt: Reading<number | null>[];
   rates: (Reading & { direction: 'upload' | 'download' })[];
 };
+type Path = { local?: string; edge?: string };
 type History = {
   key: string;
   network: string;
+  path: Path;
   updated: number;
   pairs: Pair[];
   local: Passive;
@@ -23,7 +25,7 @@ const HOLD = 30 * MINUTE;
 const MAX_KEYS = 128;
 const WINDOW = 12;
 
-// Only a coarse hint across reloads. The owner invalidates on network changes.
+// A coarse hint in addition to the two opaque, site-scoped path signals.
 function networkHint() {
   const connection = (
     globalThis.navigator as Navigator & {
@@ -157,6 +159,7 @@ export class RouteQuality {
   private readonly entries = new Map<string, History>();
   private db?: IDBDatabase;
   private network = networkHint();
+  private path: Path = {};
   private disposed = false;
   private reset = false;
   private retained?: Set<string>;
@@ -188,18 +191,23 @@ export class RouteQuality {
           if (this.disposed) return;
           const now = Date.now();
           for (const row of this.entries.values()) store.put(row);
-          for (const row of request.result as History[]) {
+          // Other tabs may still be draining writes from an older path. Never
+          // combine their observations or reuse legacy unbound observations.
+          const rows = (request.result as History[]).sort((a, b) => b.updated - a.updated);
+          let bound = this.entries.size > 0;
+          for (const row of rows) {
             if (this.entries.has(row.key)) continue;
             const removed = this.retained && !this.retained.has(row.key);
             const expired = row.updated > now || now - row.updated >= TTL;
-            if (this.reset || removed || expired || row.network !== this.network) {
+            const mismatch =
+              !row.path ||
+              (bound && (row.path.local !== this.path.local || row.path.edge !== this.path.edge));
+            if (this.reset || removed || expired || mismatch || row.network !== this.network) {
               store.delete(row.key);
             } else {
-              // Old versions imposed a fixed 30-minute delay after just one miss.
-              if (row.failures === undefined && row.retryAt > now) {
-                row.retryAt = Math.max(0, row.retryAt - HOLD + MINUTE);
-                row.failures = 1;
-                store.put(row);
+              if (!bound) {
+                this.path = row.path;
+                bound = true;
               }
               this.entries.set(row.key, row);
             }
@@ -245,6 +253,7 @@ export class RouteQuality {
             key,
             updated: now,
             network: this.network,
+            path: this.path,
             pairs: [],
             holdUntil: 0,
             retryAt: 0,
@@ -254,6 +263,7 @@ export class RouteQuality {
           };
     change(history, now);
     history.updated = now;
+    history.path = this.path;
     this.entries.set(key, history);
     const store = this.store();
     this.evict(store);
@@ -411,8 +421,24 @@ export class RouteQuality {
     }
   }
 
+  lastProbe(key: string): number {
+    return this.entries.get(key)?.pairs.at(-1)?.at ?? 0;
+  }
+
+  // An absent marker ('') is a valid baseline for older components. Losing or
+  // acquiring a previously observed signal also requires fresh measurements.
+  observePath(source: keyof Path, marker: string): boolean {
+    const previous = this.path[source];
+    if (previous === marker) return false;
+    const path = { ...this.path, [source]: marker };
+    if (previous !== undefined) this.resetNetwork();
+    this.path = path;
+    return previous !== undefined;
+  }
+
   resetNetwork(): void {
     this.network = networkHint();
+    this.path = {};
     this.reset = true;
     this.entries.clear();
     this.store()?.clear();

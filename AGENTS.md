@@ -171,7 +171,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 | `/api/auth/admin/github[/start]` | GET/POST/DELETE | Yes | 管理员 GitHub 绑定状态查询、重验密码发起、确认或取消 |
 | `/api/servers` / `/api/servers/:id` | GET/POST / PUT/DELETE | Yes | 保存服务器 CRUD；删除事务级联清理记忆、MCP 授权与近期活动 |
 | `/api/servers/:id/connect` | POST | Yes | 签发一次性 SSH 连接票据（可选显式单次 RSA-SHA2 原指纹验证） |
-| `/api/servers/:id/route` | POST | Yes (HTTPS + Same-Origin) | 自动测量、拨号、认证封装及释放会话能力 |
+| `/api/servers/:id/route` | POST | Yes (HTTPS + Same-Origin) | 网络标记复核（`network`，204）、自动测量、拨号、认证封装及释放会话能力 |
 | `/api/servers/:id/route-login` | WebSocket | Yes (HTTPS + Same-Origin) | 一次性子协议票据，云端密码认证、换钥与交接 |
 | `/api/servers/:id/memory` | GET | Yes | 读取服务器工作历程与知识库 |
 | `/api/servers/:id/work-logs[/:logId]` | POST / DELETE | Yes | 手动新增或删除工作历程 |
@@ -225,6 +225,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 - **浏览器设备卡片与统一凭据库**：`local-vault.ts` / `local-device-form.ts` / `device-fields.ts` / `device-card.ts` 统一承载局域网（回环源 `cloudssh-local-vault`）与匿名模式（站点源 `cloudssh-anonymous-vault`）的「保存设备」生命周期与服务器卡片展示（右上角标 `本地设备`，无云端管理 ID，不混入云端服务器表）。局域网表单支持名称与标签；匿名页「保存设备」仅展示紧凑「最近连接」列表（填入、直连、编辑、删除），不显示名称与标签输入框，匿名标签页及用户空间未命名匿名卡片使用 `用户名@主机`，匿名编辑和重存凭据保留已有名称与标签。使用每条记录独立的不可导出 AES-256-GCM CryptoKey，绑定站点、目标、用户名、认证方式和 `savedAt`，仅在首次 `shell_ready` 后同事务提交；支持纯元数据版本校验编辑（不解密重写密文）与确认删除，旧版 `localStorage` 仅迁移含 `encryptedCred` 的记录且不导入普通历史，旧版 v1 仅保留重存或删除路径。用户空间本地编辑使用与云端共用的 `server-modal-*` 布局，只含名称标签、主机端口、用户、认证方式及凭据，不显示网络连接方式、凭据库、连接区域、跳板或到期设置；仅匿名连接页可改匿名区域偏好。用户空间移除独立「此浏览器」分组，改为在筛选栏（保留搜索、标签与全套时间/名称排序）提供「显示本地设备」开关（默认关闭，仅 `localStorage.cloudssh_show_local_devices` 为 `true` 时恢复开启，移动端仍禁止回环探测）：站点源匿名卡片参与排序/搜索/标签并可直连，局域网卡片仍在回环 `/devices` 隔离帧内渲染与交互，严禁跨帧传递清单或凭据。禁止存储私钥口令、解锁后的私钥或向表单回填明文。
 - **一次性分享**：必须先完成目标及全部跳板指纹验证；禁用 Agent/OS 检测/换信/交互认证/完整重连；仅允许绑定非可导出 P-256 设备公钥的接收端在 60s 宽限期内挑战签名恢复；撤销/到期须同时终止 `detachedSessions`；审计上限 5MiB/5000 条，写满或写失败即停会话，支持终态手动或按保留期自动清理并记录墓碑。
 
+- **网络变化**：仅已信任来源的无凭据 HEAD（有新 permit）可取得本机网卡/路由的站点隔离进程级 HMAC；Worker 以独立账户密钥对站点、身份、边缘出口及接入点计算 HMAC。两者均通过各自的 `X-CloudSSH-Network` 只供本页比对，不互传、不得当作授权或写入诊断。空闲复核只用 HEAD 和 `network`，不拨号、不查目标 DNS；测量/拨号复用既有请求。路径变化清除旧样本、保持和冷却，拒收旧网络的迟到结果与被动采样，不清除测量限流、不迁移或关闭现有会话。
 - **本地设备系统图标**：仅已保存的回环设备在 `shell_ready` 后按需从同一 SSH 会话独立执行固定 OS 检测命令。仅白名单 `src/os-key.ts` 中的标识可按站点、设备 ID 与 `savedAt` 回写本地元数据；不携带原始输出、不跨父帧、不使用云端服务器 ID。更换主机或端口清除图标，未知时保留默认图标。
 
 ### 4. AI Agent 与外部 MCP

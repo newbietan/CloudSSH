@@ -100,6 +100,23 @@ describe('CloudSSH Local address selection', () => {
 describe('Local Agent and direct route bridges', () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  type Sample = {
+    local: number;
+    worker: number;
+    timedOut: boolean;
+    edge?: string;
+    pairedEdge?: string;
+  };
+  type RouteIO = {
+    frame: {
+      open(dial?: boolean, checkOnly?: boolean): Promise<{ permit: string; marker: string }>;
+      channel(action: string, permit: string): MessagePort;
+    };
+    measurePair(entry: {id: number}): Promise<Sample>;
+    quality: RouteQuality;
+    candidates: Map<number, { key: string }>;
+  };
+
   it('checks only pinned public targets by default, without prompting or requiring local cards', async () => {
     const query = vi.fn();
     const probe = vi.fn(async () => new Response(null, { status: 204, headers: {
@@ -152,15 +169,13 @@ describe('Local Agent and direct route bridges', () => {
         const lifetime = new AbortController();
         const routing = SmartRouting.create('sensitive-account', () => rows, lifetime.signal, debug)!;
         // Replace only the two I/O boundaries. Real ranking, clocks, quality and connect policy.
-        const io = routing as unknown as {
-          frame: { open(dial?: boolean): Promise<string> };
-          measurePair(entry: {id: number}): Promise<[number, number, boolean]>;
-        };
+        const io = routing as unknown as RouteIO;
         const checks = vi.spyOn(io.frame, 'open').mockImplementation(async dial => {
           if (dial) throw new Error('secret-permit'); // trust withdrawn between probes and dial
-          return 'secret-permit';
+          return { permit: 'secret-permit', marker: 'secret-local' };
         });
-        const pairs = vi.spyOn(io, 'measurePair').mockResolvedValue([20, 200, false]);
+        const sample = { local: 20, worker: 200, timedOut: false };
+        const pairs = vi.spyOn(io, 'measurePair').mockResolvedValue(sample);
         try {
           await routing.refresh();
           await vi.advanceTimersByTimeAsync(0);
@@ -169,13 +184,13 @@ describe('Local Agent and direct route bridges', () => {
           expect(pairs).toHaveBeenCalledOnce(); // no click bypass of global budget
           await vi.advanceTimersByTimeAsync(8000);
           expect(pairs.mock.calls.map(([entry]) => entry.id)).toEqual([11, 13]);
-          let complete!: (pair: [number, number, boolean]) => void;
-          const second = new Promise<[number, number, boolean]>(resolve => { complete = resolve; });
-          pairs.mockImplementation(async entry => entry.id === 13 ? second : [20, 200, false]);
+          let complete!: (pair: Sample) => void;
+          const second = new Promise<Sample>(resolve => { complete = resolve; });
+          pairs.mockImplementation(async entry => entry.id === 13 ? second : sample);
           await vi.advanceTimersByTimeAsync(64000);
           expect(pairs.mock.calls.map(([entry]) => entry.id)).toEqual([11, 13, 12, 11, 13]);
           const decision = routing.connect(rows[2]);
-          complete([29, 201, false]);
+          complete({ local: 29, worker: 201, timedOut: false });
           expect(await decision).toBeNull();
           expect(checks).toHaveBeenLastCalledWith(true);
           expect(pairs).toHaveBeenCalledTimes(5);
@@ -193,6 +208,109 @@ describe('Local Agent and direct route bridges', () => {
         }
       }
     } finally {
+      logs.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('detects split tunnels and edge exits without changing the probe budget or reusing a stale dial', async () => {
+    vi.useFakeTimers();
+    const lifetime = new AbortController();
+    const logs = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const origin = 'https://ssh.example';
+    const row = { id: 1122, host: 'private.example.org', port: 22, username: 'secret',
+      auth_method: 'password', route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+    const doc = Object.assign(new EventTarget(), { hidden: false, getElementById: () => null });
+    const connection = Object.assign(new EventTarget(), { type: 'wifi' });
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true, connection });
+    vi.stubGlobal('location', { protocol: 'https:', origin });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', doc);
+    const routing = SmartRouting.create('secret-account', () => [row], lifetime.signal, true)!;
+    const io = routing as unknown as RouteIO;
+    let local = 'L'.repeat(43);
+    let edge = 'A'.repeat(43);
+    let fast = false;
+    const open = vi.spyOn(io.frame, 'open').mockImplementation(async () =>
+      ({ permit: 'secret-permit', marker: local }));
+    const probes = vi.spyOn(io, 'measurePair').mockImplementation(async () =>
+      ({ local: fast ? 20 : 250, worker: 200, timedOut: false, edge, pairedEdge: edge }));
+    const actions: string[] = [];
+    const token = btoa(JSON.stringify({
+      site: origin, serverId: row.id, host: row.host, port: row.port, fingerprint: row.route_fingerprint,
+      username: row.username, authMethod: row.auth_method,
+    })).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      const { action } = JSON.parse(String(init.body));
+      actions.push(action);
+      const headers = { 'X-CloudSSH-Network': edge };
+      if (action === 'dial') return Response.json({ ticket: { payload: token } }, { headers });
+      return new Response(null, { status: 204, headers });
+    }));
+    const postMessage = vi.fn();
+    const channel = vi.spyOn(io.frame, 'channel').mockImplementation(() => {
+      const port = { postMessage, close() {} } as unknown as MessagePort;
+      void Promise.resolve().then(() => port.onmessage?.call(port, {
+        data: { kind: 'nonce', device: 'device', nonce: 'nonce' }, ports: [],
+      } as unknown as MessageEvent));
+      return port;
+    });
+    try {
+      await routing.refresh();
+      const key = io.candidates.get(row.id)!.key;
+      const stats = () => io.quality.diagnostics(key);
+      const oldSession = routing.routeObserver(row.id, true)!;
+      await vi.advanceTimersByTimeAsync(128000);
+      expect(probes).toHaveBeenCalledTimes(3);
+      expect(io.quality.due(key)).toBe(false); // a stable Worker winner for 15 minutes
+      fast = true;
+      edge = 'B'.repeat(43);
+      await vi.advanceTimersByTimeAsync(64000);
+      expect(actions).toEqual(['network']); // idle check, not another TCP measurement
+      expect(probes).toHaveBeenCalledTimes(4); // newly due only after the change
+      expect(stats()).toMatchObject({ samples: 1, localMs: 20 });
+      oldSession.failure();
+      expect(stats().retrySeconds).toBe(0); // an earlier session cannot penalize this path
+      await vi.advanceTimersByTimeAsync(128000);
+      expect(io.quality.decision(key).reason).toBe('stable-hold');
+
+      local = 'M'.repeat(43); // only the local VPN interface changes
+      expect(await routing.connect(row)).toBeNull();
+      expect(channel).not.toHaveBeenCalled();
+      expect(stats().samples).toBe(0);
+      window.dispatchEvent(new Event('online'));
+      window.dispatchEvent(new Event('focus'));
+      await vi.advanceTimersByTimeAsync(59000);
+      expect(probes).toHaveBeenCalledTimes(6);
+      await vi.advanceTimersByTimeAsync(69000);
+      expect(io.quality.prefer(key)).toBe(true);
+
+      edge = 'C'.repeat(43); // the cloud path changes only at ticket issuance
+      expect(await routing.connect(row)).toBeNull();
+      expect(channel).toHaveBeenCalledOnce();
+      expect(postMessage.mock.calls).toEqual([[{ kind: 'cancel' }]]);
+      expect(actions).toContain('dial');
+      expect(actions).not.toContain('authenticate');
+      expect(stats()).toMatchObject({ samples: 0, retrySeconds: 0 });
+      expect(JSON.stringify(logs.mock.calls)).not.toMatch(/secret|1122|private\.|A{43}|B{43}|C{43}|L{43}|M{43}/);
+      for (const reason of ['local-path-changed', 'edge-path-changed']) {
+        expect(logs).toHaveBeenCalledWith('[CloudSSH route]', expect.objectContaining({ reason }));
+      }
+
+      probes.mockResolvedValueOnce({ local: 21, worker: 201, timedOut: false, edge, pairedEdge: 'D'.repeat(43) });
+      await vi.advanceTimersByTimeAsync(64000);
+      expect(stats().samples).toBe(0); // switched in the middle of a pair
+      doc.hidden = true;
+      doc.dispatchEvent(new Event('visibilitychange'));
+      open.mockClear();
+      await vi.advanceTimersByTimeAsync(65000);
+      expect(open).not.toHaveBeenCalled();
+      doc.hidden = false;
+      doc.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stats().samples).toBe(1);
+    } finally {
+      lifetime.abort();
       logs.mockRestore();
       vi.useRealTimers();
     }

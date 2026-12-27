@@ -388,6 +388,35 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
       expect(stub.fetch).not.toHaveBeenCalled();
     });
 
+    it('uses only the edge observation for same-origin, authenticated network checks', async () => {
+      const site = 'https://cloudssh.local';
+      const request = (origin = site) => Object.assign(new Request(`${site}/api/servers/42/route`, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.20' },
+        body: JSON.stringify({ action: 'network', ingress: { ip: '203.0.113.33', colo: 'SIN' } }),
+      }), { cf: { colo: 'HKG' } });
+      const tag = 'n'.repeat(43);
+      const stub = makeDOStub(async req => {
+        if (new URL(req.url).pathname === '/internal/access-user') {
+          return Response.json({ id: 1, github_id: -2, username: 'user@example.com' });
+        }
+        expect(new URL(req.url).pathname).toBe('/internal/route');
+        expect(await req.json()).toMatchObject({
+          serverId: 42, userId: 1, site, ingress: { ip: '203.0.113.20', colo: 'HKG' },
+        });
+        return new Response(null, { status: 204, headers: { 'X-CloudSSH-Network': tag } });
+      });
+      const env = makeEnv({ CF_ACCESS: 'true', userDbStub: stub });
+      expect((await worker.fetch(request('https://other.example'), env, accessContext())).status).toBe(403);
+      expect((await worker.fetch(request(), env)).status).toBe(401);
+      expect(stub.fetch).not.toHaveBeenCalled();
+      const response = await worker.fetch(request(), env, accessContext());
+      expect(response.status).toBe(204);
+      expect(response.headers.get('X-CloudSSH-Network')).toBe(tag);
+      expect(response.headers.get('Cache-Control')).toBe('no-store');
+      expect(await response.text()).toBe('');
+    });
+
     it('does not consume another Access account token', async () => {
       const route = await getAccessUserRouteKey('bob@example.com');
       const stub = makeDOStub(req => {

@@ -495,9 +495,9 @@ describe('UserDBDO SSH Credential Library', () => {
     expect(server.ok).toBe(true);
     const { id: serverId } = await server.json<{ id: number }>();
     const site = 'https://cloud.example.com';
-    const route = (input: Record<string, unknown>, owner = 'session-a') =>
+    const route = (input: Record<string, unknown>, owner = 'session-a', ingress?: { ip: string; colo: string }) =>
       req('/internal/route', 'POST', {
-        site, userId: 7, owner, input, serverId: input.action === 'agent' ? undefined : serverId,
+        site, userId: 7, owner, input, ingress, serverId: input.action === 'agent' ? undefined : serverId,
       });
     const upgrade = (token: string, owner = 'session-a') =>
       fixture.object.fetch(new Request('http://internal/internal/route-login', {
@@ -512,6 +512,7 @@ describe('UserDBDO SSH Credential Library', () => {
     const dial = () => route({ action: 'dial', nonce: nonce(), device });
     expect((await measure()).status).toBe(409);
     expect((await dial()).status).toBe(409);
+    expect((await route({ action: 'network' })).status).toBe(409);
     const host = await createSigningKey();
     const pinBody = { ...target, fingerprint: await fingerprintHostKey(host.blob), keyType: host.algorithm };
     expect((await req('/internal/known-hosts', 'POST', pinBody)).status).toBe(200);
@@ -702,11 +703,31 @@ describe('UserDBDO SSH Credential Library', () => {
 
   it('bounds concurrent tickets and expires measurement, dial and login capabilities across restart', async () => {
     const { database, reopen, route, measure, dial, ticket, attest, proof, pending, upgrade } = await routeFixture();
-    const { ticket: sample } = await (await measure()).json<{ ticket: RouteTicket }>();
+    const path = { ip: '203.0.113.17', colo: 'HKG' };
+    const network = async (ingress = path, owner = 'session-a') => {
+      const check = await route({ action: 'network' }, owner, ingress);
+      expect(check.status).toBe(204);
+      expect(await check.text()).toBe('');
+      return check.headers.get('X-CloudSSH-Network');
+    };
+    const tag = await network();
+    expect(tag).toMatch(/^[\w-]{43}$/);
+    expect(await network({ ...path, ip: '203.0.113.18' })).not.toBe(tag);
+    expect(await network({ ...path, colo: 'SIN' })).not.toBe(tag);
+    expect(await network(path, 'session-b')).not.toBe(tag);
+    expect(await network({ ...path, ip: 'invalid' })).toBeNull();
+    expect(database.prepare('SELECT * FROM ssh_route_attempts').all()).toHaveLength(0);
+    expect(database.prepare('SELECT * FROM ssh_route_grants').all()).toHaveLength(0);
+    const result = await route({ action: 'measure', nonce: 'n'.repeat(43) }, 'session-a', path);
+    expect(result.headers.get('X-CloudSSH-Network')).toBe(tag);
+    const { ticket: sample } = await result.json<{ ticket: RouteTicket }>();
     const pair = { action: 'measurePair', ticketId: sample.signature };
     reopen();
+    expect(await network()).toBe(tag);
     expect((await route(pair, 'session-b')).status).toBe(403);
-    expect((await route(pair)).status).toBe(200);
+    const paired = await route(pair, 'session-a', path);
+    expect(paired.status).toBe(200);
+    expect(paired.headers.get('X-CloudSSH-Network')).toBe(tag);
     expect((await route(pair)).status).toBe(403);
     expect((await measure()).status).toBe(429);
 

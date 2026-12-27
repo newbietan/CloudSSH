@@ -530,17 +530,25 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
     if (url.protocol !== 'https:' || request.headers.get('Origin') !== url.origin ||
         request.headers.get('Content-Type') !== 'application/json') return new Response(null, { status: 403 });
     const input = await readRouteBody(request);
-    if (!input || !['dial', 'authenticate', 'measure', 'measurePair', 'release'].includes(input.action)) {
+    if (!input || !['dial', 'authenticate', 'measure', 'measurePair', 'network', 'release'].includes(input.action)) {
       return new Response(null, { status: 400 });
     }
     const client = request.headers.get('CF-Connecting-IP');
     if (client && getRateLimitRetryAfter(`route:${input.action}:${client}`)) return new Response(null, { status: 429 });
     const owner = await routeOwner(request, user, env);
+    // The browser cannot supply the edge observation. Do not forward arbitrary
+    // headers, any client-supplied path identifier or IPs to the local bridge.
+    const observe = ['network', 'measure', 'measurePair', 'dial'].includes(input.action);
+    const ingress = observe && client && /^[a-fA-F0-9:.]{2,45}$/.test(client)
+      ? { ip: client, colo: request.cf?.colo } : undefined;
     const result = await stub.fetch(new Request('https://internal/internal/route', {
-      method: 'POST', body: JSON.stringify({ site: url.origin, owner, userId: user.id, serverId: Number(route[1]), input }),
+      method: 'POST', body: JSON.stringify({ site: url.origin, owner, userId: user.id, serverId: Number(route[1]), input, ingress }),
     }));
-    const headers = { 'Cache-Control': 'no-store' };
+    const headers = new Headers({ 'Cache-Control': 'no-store' });
     if (!result.ok) return new Response(null, { status: result.status, headers });
+    const tag = result.headers.get('X-CloudSSH-Network');
+    if (observe && tag && /^[\w-]{43}$/.test(tag)) headers.set('X-CloudSSH-Network', tag);
+    if (input.action === 'network') return new Response(null, { status: 204, headers });
     if (input.action === 'measurePair') {
       const target = await result.json<{host:string;port:number;locationHint?:string}>();
       const measured = await measureWorkerRoute(env, target);

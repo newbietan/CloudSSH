@@ -1,6 +1,6 @@
 import { isHostKeyFingerprint } from '../known-hosts-schema';
 import { parseRdpDirectHost } from '../rdp-schema';
-import { routeDecode, routeEncode, type RouteBox } from '../route-auth';
+import { type RouteBox, routeDecode, routeEncode } from '../route-auth';
 import {
   deviceChallenge,
   type LoginProof,
@@ -38,8 +38,9 @@ interface RouteRequest {
   owner: string;
   userId: number;
   serverId: number;
+  ingress?: { ip: string; colo?: string };
   input: {
-    action: 'dial' | 'measure' | 'measurePair' | 'authenticate' | 'agent' | 'release';
+    action: 'dial' | 'measure' | 'measurePair' | 'network' | 'authenticate' | 'agent' | 'release';
     nonce?: string;
     ticketId?: string;
     device?: string;
@@ -52,11 +53,48 @@ interface RouteRequest {
 /** A signing identity per account, never shared across deployments or sent to the client. */
 export class RouteStore {
   private signer?: Promise<{ key: CryptoKey; authority: string }>;
+  private pathKey?: Promise<CryptoKey>;
 
   constructor(
     private sql: SqlStorage,
     private config: (serverId: number, userId: number) => Promise<SSHConnectionConfig | null>
   ) {}
+
+  // A dedicated key, not a credential, the SSH signing key or an IP hash.
+  // Only this random key persists. No addresses, colos or observations in SQLite.
+  private async loadPathKey() {
+    const name = 'ssh_route_path_key_v1';
+    this.sql.exec('INSERT OR IGNORE INTO system_config (key,value) VALUES (?,?)', name, nonce());
+    const { value } = this.sql
+      .exec<{ value: string }>('SELECT value FROM system_config WHERE key=?', name)
+      .toArray()[0];
+    return crypto.subtle.importKey(
+      'raw',
+      routeDecode(value, 32),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+  }
+
+  private async networkHeaders(context: RouteRequest) {
+    const { site, userId, owner, ingress } = context;
+    if (!ingress || !/^[a-fA-F0-9:.]{2,45}$/.test(ingress.ip)) return;
+    try {
+      this.pathKey ??= this.loadPathKey();
+      const colo =
+        typeof ingress.colo === 'string' && /^[A-Z]{3}$/.test(ingress.colo) ? ingress.colo : '';
+      const stamp = await crypto.subtle.sign(
+        'HMAC',
+        await this.pathKey,
+        encoder.encode(JSON.stringify([site, userId, owner, ingress.ip, colo]))
+      );
+      return { 'X-CloudSSH-Network': routeEncode(new Uint8Array(stamp)) };
+    } catch {
+      // Advisory only. Never turn a telemetry failure into a broken SSH login.
+      this.pathKey = undefined;
+    }
+  }
 
   private async loadSigner() {
     const name = 'ssh_route_signer_v1';
@@ -230,7 +268,8 @@ export class RouteStore {
 
   async handle(request: Request): Promise<Response> {
     try {
-      const { site, userId, serverId, owner, input }: RouteRequest = await request.json();
+      const context: RouteRequest = await request.json();
+      const { site, userId, serverId, owner, input } = context;
       const { action } = input;
       if (!site.startsWith('https://') || new URL(site).origin !== site || !owner) return denied();
       if (action === 'release') {
@@ -264,8 +303,14 @@ export class RouteStore {
         if (!saved || identityOf(site, saved) !== session.identity) return denied();
         return Response.json({ serverId: session.server_id, sessionId: session.session_id });
       }
+      // Finish asynchronous work before looking up the current target / consuming a ticket.
+      const headers = context.ingress ? await this.networkHeaders(context) : undefined;
       const saved = this.saved(userId, serverId);
       if (!saved) return denied(409);
+      if (action === 'network') {
+        // No measurement budget, tickets, DNS, TCP or login state touched.
+        return new Response(null, { status: 204, headers });
+      }
       const identity = identityOf(site, saved);
       const now = Date.now();
       if (action === 'dial' || action === 'measure') {
@@ -349,7 +394,10 @@ export class RouteStore {
           )
           .toArray();
         if (!issued.length) return denied();
-        return Response.json({ ticket: { payload, signature, authority }, keyType: saved.keyType });
+        return Response.json(
+          { ticket: { payload, signature, authority }, keyType: saved.keyType },
+          { headers }
+        );
       }
       if (typeof input.ticketId !== 'string') return denied();
       const paired = action === 'measurePair';
@@ -378,11 +426,14 @@ export class RouteStore {
         payload: entry.payload,
       };
       if (action === 'measurePair') {
-        return Response.json({
-          host: saved.host,
-          port: saved.port,
-          locationHint: saved.locationHint,
-        });
+        return Response.json(
+          {
+            host: saved.host,
+            port: saved.port,
+            locationHint: saved.locationHint,
+          },
+          { headers }
+        );
       }
       const proof = input.proof;
       if (!proof || !(await verifiedDevice(input, ticket, proof))) return denied();

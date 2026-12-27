@@ -1017,7 +1017,7 @@ export class UserDBDO {
       }
     }
     this.db.exec('DELETE FROM users WHERE id=? AND github_id=-1', local.id);
-    this.db.exec("DELETE FROM system_config WHERE key IN ('encryption_secret', 'session_secret', 'ssh_route_signer_v1')");
+    this.db.exec("DELETE FROM system_config WHERE key IN ('encryption_secret', 'session_secret', 'ssh_route_signer_v1', 'ssh_route_path_key_v1')");
   }
 
   private async handleOAuthUser(request: Request): Promise<Response> {
