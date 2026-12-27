@@ -326,12 +326,168 @@ describe('Local Agent and direct route bridges', () => {
     }
   });
 
+  it('waits for the actual user to answer a native prompt before choosing a transport', async () => {
+    vi.useFakeTimers();
+    const lifetime = new AbortController();
+    const click = { type: 'click', isTrusted: true } as MouseEvent;
+    const row = { id: 18, host: 'server.example.org', port: 22, username: 'ops', auth_method: 'password',
+      route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+    vi.stubGlobal('location', { protocol: 'https:' });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+    const permission = Object.assign(new EventTarget(), { state: 'prompt' });
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true,
+      permissions: { query: async () => permission } });
+    let native!: () => void;
+    const asked = new Promise<void>(resolve => { native = resolve; });
+    const head = vi.fn(async () => {
+      if (permission.state === 'prompt') {
+        native();
+        await new Promise(resolve => setTimeout(resolve, 3200));
+        permission.state = 'granted';
+        permission.dispatchEvent(new Event('change'));
+      }
+      return new Response(null, { status: 204, headers: {
+        'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Features': 'smart-route-v3',
+        'X-CloudSSH-Route-Permit': 'r'.repeat(43),
+      } });
+    });
+    vi.stubGlobal('fetch', head);
+    const routing = SmartRouting.create('test', () => [row], lifetime.signal)!;
+    const io = routing as unknown as RouteIO;
+    Object.assign(io.frame, { frame: { isConnected: true, remove() {} } });
+    const probes = vi.spyOn(io, 'measurePair').mockResolvedValue({ local: 125, worker: 1082, timedOut: false });
+    const channel = vi.spyOn(io.frame, 'channel').mockImplementation(() => {
+      const port = { postMessage() {}, close() {} } as unknown as MessagePort;
+      queueMicrotask(() => port.onmessage?.call(port, {
+        data: { kind: 'failed', reason: 'network' }, ports: [],
+      } as unknown as MessageEvent));
+      return port;
+    });
+    try {
+      await routing.refresh();
+      await vi.advanceTimersByTimeAsync(0);
+      const settled = vi.fn();
+      const result = routing.connect(row, click).then(settled);
+      await asked;
+      await vi.advanceTimersByTimeAsync(3199);
+      expect(settled).not.toHaveBeenCalled();
+      expect(probes).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await result;
+      expect(probes).toHaveBeenCalledOnce();
+      expect(head).toHaveBeenCalledTimes(2);
+      expect(channel).toHaveBeenCalledExactlyOnceWith('dial', 'r'.repeat(43));
+    } finally {
+      lifetime.abort();
+      resetLocalAccess();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not repeat a dismissed access guide or send a HEAD for denied browser access', async () => {
+    vi.useFakeTimers();
+    const lifetime = new AbortController();
+    const row = { id: 12, host: 'server.example.org', port: 22, username: 'ops', auth_method: 'password',
+      route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+    const click = { type: 'click', isTrusted: true } as MouseEvent;
+    vi.stubGlobal('location', { protocol: 'https:' });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true,
+      permissions: { query: async () => ({ state: 'denied' }) } });
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const routing = SmartRouting.create('test', () => [row], lifetime.signal)!;
+    const guide = vi.fn(async () => false);
+    routing.onAccessNeeded = guide;
+    try {
+      await routing.refresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(guide).not.toHaveBeenCalled();
+      expect(await routing.connect(row, click)).toBeNull();
+      await vi.advanceTimersByTimeAsync(64000);
+      expect(await routing.connect(row, click)).toBeNull();
+      expect(guide).toHaveBeenCalledExactlyOnceWith('browser', lifetime.signal);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      lifetime.abort();
+      resetLocalAccess();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['prompt', 'denied', 'trust'] as const)(
+    'offers explicit help only on an active click, then rechecks a fresh permit (%s)', async issue => {
+      vi.useFakeTimers();
+      const lifetime = new AbortController();
+      const row = { id: 12, host: 'server.example.org', port: 22, username: 'ops', auth_method: 'password',
+        route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+      const click = { type: 'click', isTrusted: true } as MouseEvent;
+      let allowed = false;
+      const query = async () => ({ state: allowed || issue === 'trust' ? 'granted' : issue });
+      vi.stubGlobal('location', { protocol: 'https:' });
+      vi.stubGlobal('window', new EventTarget());
+      vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+      vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true, permissions: { query } });
+      const requests: string[] = [];
+      vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+        expect(init).toMatchObject({ method: 'HEAD', credentials: 'omit', redirect: 'error' });
+        const trusted = allowed || issue !== 'trust';
+        requests.push(allowed ? 'after' : 'before');
+        return new Response(null, { status: 204, headers: {
+          'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Site-Request': 'r'.repeat(43),
+          'X-CloudSSH-Features': trusted ? 'site-trust-v1 smart-route-v3' : 'site-trust-v1',
+          'X-CloudSSH-Route-Permit': trusted ? (allowed ? 'a' : 'b').repeat(43) : '',
+        } });
+      });
+      const routing = SmartRouting.create('test', () => [row], lifetime.signal)!;
+      const io = routing as unknown as RouteIO;
+      Object.assign(io.frame, { frame: { isConnected: true, remove() {} } });
+      const pairs = vi.spyOn(io, 'measurePair').mockResolvedValue({ local: 64, worker: 1149, timedOut: false });
+      const dial = vi.spyOn(io.frame, 'channel').mockImplementation(() => {
+        const port = { postMessage() {}, close() {} } as unknown as MessagePort;
+        queueMicrotask(() => port.onmessage?.call(port, {
+          data: { kind: 'failed', reason: 'identity' }, ports: [],
+        } as unknown as MessageEvent));
+        return port;
+      });
+      const guide = vi.fn(async () => { allowed = true; return true; });
+      routing.onAccessNeeded = guide;
+      try {
+        await routing.refresh();
+        await vi.advanceTimersByTimeAsync(0);
+        await routing.connect(row, { type: 'click', isTrusted: false } as MouseEvent);
+        expect(guide).not.toHaveBeenCalled();
+        expect(requests).toEqual(issue === 'trust' ? ['before'] : []);
+        // A prompt can remain queryable even after a successful measurement.
+        // Consent must be rechecked, and a subsequent identity failure is final.
+        await expect(routing.connect(row, click)).rejects.toThrow();
+        expect(guide).toHaveBeenCalledExactlyOnceWith(issue === 'trust' ? 'trust' : 'browser', lifetime.signal);
+        expect(pairs).toHaveBeenCalledOnce();
+        expect(requests).toEqual(issue === 'prompt' ? ['before', 'after'] :
+          issue === 'denied' ? ['after', 'after'] : ['before', 'after', 'after']);
+        expect(dial).toHaveBeenCalledExactlyOnceWith('dial', 'a'.repeat(43));
+      } finally {
+        lifetime.abort();
+        resetLocalAccess();
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it.each([
     { relay: 2283, local: 62, direct: true, deadline: 2283 },
     { relay: 6000, local: 62, direct: false, deadline: 4200 },
     { relay: 2283, local: 250, direct: false, deadline: 250 },
-  ])('uses a completed pair on the same click without waiting for another round: $local/$relay', async ({
-    relay, local, direct, deadline,
+    // A previous 64/1149ms trial expired. The relay estimate excludes the
+    // ticket round trip, but the click's wait includes both (350+1082ms).
+    { relay: 1082, local: 125, direct: true, deadline: 1432, delay: 350, prior: true },
+    { relay: 1082, local: 125, direct: true, deadline: 2482, delay: 1400, prior: true },
+    { relay: 1082, local: 125, direct: false, deadline: 1200, delay: 350, prior: true, synthetic: true },
+    { relay: 6000, local: 125, direct: false, deadline: 4200, delay: 350, prior: true },
+  ])('uses a completed pair on the same click without waiting for another round: $local/$relay at $deadline', async ({
+    relay, local, direct, deadline, delay = 0, prior = false, synthetic = false,
   }) => {
     vi.useFakeTimers();
     const lifetime = new AbortController();
@@ -365,12 +521,22 @@ describe('Local Agent and direct route bridges', () => {
     vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
       const { action } = JSON.parse(String(init.body));
       calls.push(action);
-      if (action === 'measure') return Response.json({ ticket: { payload, signature: 's' } });
+      if (action === 'measure') {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        return Response.json({ ticket: { payload, signature: 's' } });
+      }
       await new Promise(resolve => setTimeout(resolve, relay));
       return Response.json({ sample: { tcpMs: relay, bannerMs: relay }, processingMs: relay });
     });
     try {
-      await routing.refresh(); // a background pair has just started
+      const doc = document as { hidden: boolean };
+      doc.hidden = prior;
+      await routing.refresh(); // join a background pair, or initiate the next round on click
+      if (prior) {
+        io.quality.recordPair(io.candidates.get(row.id)!.key, 64, 1149);
+        await vi.advanceTimersByTimeAsync(121000);
+        doc.hidden = false;
+      }
       let joined!: () => void;
       const ready = new Promise<void>(resolve => { joined = resolve; });
       const evaluate = io.quality.pendingDecision.bind(io.quality);
@@ -379,7 +545,7 @@ describe('Local Agent and direct route bridges', () => {
         return evaluate(...args);
       });
       const settled = vi.fn();
-      const click = { type: 'click', isTrusted: true } as MouseEvent;
+      const click = { type: 'click', isTrusted: !synthetic } as MouseEvent;
       const decision = routing.connect(row, click).then(settled);
       await ready; // the click joined the in-flight probe before advancing virtual time
       await vi.advanceTimersByTimeAsync(deadline - 1);

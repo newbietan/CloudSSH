@@ -33,6 +33,7 @@ import { ShareManager } from './share-manager';
 import type { SSHHostInfo } from './terminal';
 import type { SessionSocket } from './local-session';
 import { SmartRouting } from './smart-routing';
+import { requestRouteAccess } from './route-access';
 import { confirmAction, notify } from './ui-feedback';
 import {
   formatCompactTimestamp,
@@ -287,6 +288,7 @@ export class ServerList {
     this.user = user;
     this.routing = SmartRouting.create(`${config.authMode}:${serverOwnerKey(user)}:${user.id}`,
       () => this.servers, this.modalEvents.signal, config.routeDebug === true);
+    if (this.routing) this.routing.onAccessNeeded = requestRouteAccess;
     this.browserDevices = new BrowserDevices(this.modalEvents.signal, () => {
       this.currentPage = 1;
       this.renderServerGrid();

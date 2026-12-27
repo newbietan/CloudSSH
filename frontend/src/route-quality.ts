@@ -321,7 +321,12 @@ export class RouteQuality {
     const pairs = history ? recentPairs(history, Date.now()).filter(comparable) : [];
     const last = pairs.at(-1);
     if (!last) return interactive && !history?.retryAt ? 'first' : undefined;
-    if (clearGain(last, 'local') || pairs.length >= 2) return 'repeat';
+    // A prior strong, fast local reading can be waiting for confirmation
+    // long after its short trial expired. It is not itself authority to dial.
+    if (clearGain(last, 'local')) {
+      return interactive && quickLocal(last.local) ? 'confirm' : 'repeat';
+    }
+    if (pairs.length >= 2) return 'repeat';
   }
 
   // Called only for diagnostic logging. Never expose the cache key, target or credentials.
