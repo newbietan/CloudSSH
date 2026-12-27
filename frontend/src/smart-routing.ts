@@ -17,38 +17,13 @@ import { BridgedLocalSocket } from './local-setup';
 import { FIRST_GAIN_MS, quickLocal, RouteQuality } from './route-quality';
 import type { ServerConfig } from './server-list';
 
-export type RoutePreference = 'auto' | 'local' | 'worker';
 interface Candidate {
   id: number;
   key: string;
   ordinal: number;
   requestedUntil: number;
-  preference: RoutePreference;
 }
 
-// Scope by both account and target revision. Never persist an address, a
-// trust decision, or a capability. Invalid or unavailable storage is Auto.
-function preferences(scope: string): Map<string, RoutePreference> {
-  const items = new Map<string, RoutePreference>();
-  try {
-    const saved = JSON.parse(localStorage.getItem(scope) ?? '[]');
-    if (Array.isArray(saved)) {
-      for (const item of saved.slice(-128)) {
-        if (!Array.isArray(item)) continue;
-        const [key, mode] = item;
-        if (
-          typeof key === 'string' &&
-          /^[\w-]{43}$/.test(key) &&
-          (mode === 'local' || mode === 'worker')
-        )
-          items.set(key, mode);
-      }
-    }
-  } catch {
-    // Optional browser preference only.
-  }
-  return items;
-}
 class RouteDenied extends Error {}
 class ProbeError extends Error {
   constructor(readonly reason: LocalAccessBlock | 'component' | 'no-permit' | 'rate-limit') {
@@ -318,10 +293,7 @@ export class SmartRouting {
   private reservations: number[] = [];
   private firstList = true;
   private reserveUntil = 0;
-  private preferenceKey = '';
   private hint?: { id: number; until: number };
-  private blocked?: string;
-  onUpdate?: (id: number) => void;
   private ordinal = 0;
   private listed = false;
   private lastCheck = -Infinity;
@@ -346,7 +318,12 @@ export class SmartRouting {
     this.frame = new RouteFrame(signal, () => this.trace('access', undefined, 'check-on-click'));
     this.loaded = hash(scope).then(async (digest) => {
       if (signal.aborted) return;
-      this.preferenceKey = `cloudssh-route-preference:${digest}`;
+      // Retire per-server preferences without applying them.
+      try {
+        localStorage.removeItem(`cloudssh-route-preference:${digest}`);
+      } catch {
+        // Storage is optional.
+      }
       this.quality = new RouteQuality(digest);
       await this.quality.load();
     });
@@ -422,8 +399,6 @@ export class SmartRouting {
   private changed(reason: string) {
     this.network++;
     this.retry = 0;
-    this.blocked = undefined;
-    this.updateCards();
     this.lastCheck = -Infinity;
     // Keep both measurement budgets and every open SSH/SFTP stream intact.
     this.trace('network', undefined, reason, false);
@@ -435,44 +410,10 @@ export class SmartRouting {
     }
   }
 
-  private updateCards() {
-    if (!this.onUpdate || this.signal.aborted) return;
-    for (const id of this.candidates.keys()) this.onUpdate(id);
-  }
-
   // A hover or keyboard focus only ranks already permitted background work.
   // It never initiates a request or passes activation to a later task.
   prioritize(id: number) {
     this.hint = { id, until: Date.now() + 5000 };
-  }
-
-  status(id: number) {
-    const entry = this.candidates.get(id);
-    if (!entry || !this.quality || !this.listed) return;
-    const stats = this.quality.diagnostics(entry.key);
-    return {
-      preference: entry.preference,
-      measuring: this.measuring?.entry === entry || this.relayTail?.entry === entry,
-      blocked: this.retry > Date.now() ? this.blocked : undefined,
-      reason: this.quality.decision(entry.key).reason,
-      ...stats,
-    };
-  }
-
-  setPreference(id: number, value: string) {
-    const entry = this.candidates.get(id);
-    if (!entry || !this.listed || this.signal.aborted) return;
-    if (value !== 'local' && value !== 'worker' && value !== 'auto') return;
-    entry.preference = value;
-    const saved = preferences(this.preferenceKey);
-    saved.delete(entry.key);
-    if (value !== 'auto') saved.set(entry.key, value);
-    try {
-      localStorage.setItem(this.preferenceKey, JSON.stringify([...saved].slice(-128)));
-    } catch {
-      // Still valid for this page.
-    }
-    this.onUpdate?.(id);
   }
 
   async refresh() {
@@ -485,7 +426,6 @@ export class SmartRouting {
     }
     await this.loaded;
     if (this.signal.aborted || generation !== this.generation) return;
-    const saved = preferences(this.preferenceKey);
     const entries = await Promise.all(
       this.rows()
         .filter(eligible)
@@ -499,7 +439,6 @@ export class SmartRouting {
                 key,
                 ordinal: ++this.ordinal,
                 requestedUntil: 0,
-                preference: saved.get(key) ?? 'auto',
               };
         })
     );
@@ -519,12 +458,11 @@ export class SmartRouting {
     this.candidates = next;
     this.quality?.retain(entries.map((entry) => entry.key));
     this.listed = true;
-    this.updateCards();
     // Don't spend the first global slot on an arbitrary card while the user
     // is choosing. A single target can always be joined, so start it now.
     if (this.firstList && entries.length) {
       this.firstList = false;
-      if (entries.filter((e) => e.preference !== 'worker').length > 1) {
+      if (entries.length > 1) {
         this.reserveUntil = Date.now() + 3200;
         const idle = setTimeout(() => void this.collectDue(), 3200);
         this.signal.addEventListener('abort', () => clearTimeout(idle), { once: true });
@@ -606,10 +544,7 @@ export class SmartRouting {
     }
     if (now < this.reserveUntil && !interactive) return;
     const due = (item: Candidate) => (this.next.get(item.id) ?? 0) <= now && quality.due(item.key);
-    const pool = (clicked ? [clicked] : [...this.candidates.values()]).filter(
-      (item) => item.preference !== 'worker'
-    );
-    if (!pool.length) return;
+    const pool = clicked ? [clicked] : [...this.candidates.values()];
     let entry: Candidate | undefined;
     let best = -Infinity;
     for (const item of pool) {
@@ -644,11 +579,9 @@ export class SmartRouting {
     const done = this.collect(entry, quality, progress, clicked ?? pool[0], click).finally(() => {
       if (this.relayTail?.progress === progress) this.relayTail = undefined;
       else this.measuring = undefined;
-      this.updateCards();
       if (network !== this.network) void this.collectDue();
     });
     this.measuring = { entry, done, progress };
-    if (entry) this.onUpdate?.(entry.id);
     return this.measuring;
   }
 
@@ -669,14 +602,12 @@ export class SmartRouting {
       this.listed &&
       !document.hidden &&
       navigator.onLine &&
-      this.candidates.get(target.id) === target &&
-      target.preference !== 'worker';
+      this.candidates.get(target.id) === target;
     this.lastCheck = Date.now();
     try {
       const { permit, marker } = await this.frame.open(false, !entry, click);
       if (!current()) return;
       progress.permitted = true;
-      this.blocked = undefined;
       this.waitingForPermission = false;
       this.observe('local', marker);
       network = this.network;
@@ -707,8 +638,7 @@ export class SmartRouting {
     } catch (error) {
       if (!current()) return;
       if (!progress.permitted) {
-        this.blocked = routeError(error);
-        this.waitingForPermission = mayRequestLocalAccess(this.blocked);
+        this.waitingForPermission = mayRequestLocalAccess(routeError(error));
         this.retry = Date.now() + 60000;
       }
       this.trace('skip', entry, routeError(error), false);
@@ -762,7 +692,6 @@ export class SmartRouting {
               obsolete() ||
               !this.listed ||
               this.candidates.get(id)?.key !== key ||
-              this.candidates.get(id)?.preference === 'worker' ||
               document.hidden ||
               !navigator.onLine
             ) {
@@ -779,7 +708,6 @@ export class SmartRouting {
               document.hidden ||
               !navigator.onLine ||
               this.candidates.get(id)?.key !== key ||
-              this.candidates.get(id)?.preference === 'worker' ||
               !row ||
               !matches(ticket, row)
             )
@@ -848,20 +776,7 @@ export class SmartRouting {
       return null;
     }
     const interactive = activeClick(click);
-    if (entry.preference === 'worker') {
-      this.trace('connect', entry, 'worker-preference', false);
-      return null;
-    }
-    // A user-selected transport is not a quality sample or a trust grant.
-    // Only an actual click can request it, and a failed path still cools down.
-    const manual = entry.preference === 'local' && interactive;
-    const prefer = () => {
-      if (entry.preference === 'worker') return false;
-      const choice = quality.decision(key);
-      return manual && entry.preference === 'local'
-        ? choice.reason !== 'local-backoff' && choice.reason !== 'offline'
-        : choice.prefer;
-    };
+    const prefer = () => quality.prefer(key);
     entry.requestedUntil = Date.now() + 4 * 60000;
     if (this.waitingForPermission && interactive) {
       // Only lift a previous silent skip. Both probe budgets still apply.
@@ -870,7 +785,7 @@ export class SmartRouting {
       this.lastCheck = -Infinity;
     }
     let fallback: string | undefined;
-    if (!prefer() && !manual) {
+    if (!prefer()) {
       const pending = this.collectDue(entry, false, click);
       if (pending?.entry === entry) {
         const decision = quality.pendingDecision(key, interactive);
@@ -895,10 +810,8 @@ export class SmartRouting {
       .catch((error) => {
         const reason = routeError(error);
         if (error instanceof ProbeError && network === this.network && !withdrawn()) {
-          this.blocked = reason;
           this.waitingForPermission = mayRequestLocalAccess(reason);
           this.retry = Date.now() + 60000;
-          this.updateCards();
         }
         this.trace('connect', entry, reason, false);
         return null;
@@ -914,7 +827,7 @@ export class SmartRouting {
       this.trace('connect', entry, 'recheck', false);
       return null;
     }
-    this.trace('connect', entry, manual ? 'local-preference' : undefined, true);
+    this.trace('connect', entry);
     const port = this.frame.channel('dial', fresh.permit);
     return new Promise((resolve, reject) => {
       let opened = false;
@@ -949,10 +862,7 @@ export class SmartRouting {
           void this.collectDue(entry);
           return resolve(null);
         }
-        if (network === this.network) {
-          this.quality?.failure(key, 'local');
-          this.onUpdate?.(id);
-        }
+        if (network === this.network) this.quality?.failure(key, 'local');
         this.trace('skip', entry, opened ? 'network-after-open' : 'network-fallback', opened);
         // After TCP has opened, leave a new login to an explicit user action.
         if (opened) reject(new Error(t('terminal.connectionError')));
@@ -1027,19 +937,13 @@ export class SmartRouting {
     const key = this.candidates.get(id)?.key;
     if (!key) return;
     const route = direct ? 'local' : 'worker';
+    const started = Date.now();
     const network = this.network;
     const current = () =>
       network === this.network && this.candidates.get(id)?.key === key ? this.quality : undefined;
     return {
-      rtt: (ms: number) => current()?.sample(key, route, ms),
-      failure: () => {
-        const quality = current();
-        if (!quality) return;
-        quality.failure(key, route);
-        this.onUpdate?.(id);
-      },
-      transfer: (bytes: number, ms: number, direction: 'upload' | 'download') =>
-        current()?.transfer(key, route, bytes, ms, direction),
+      rtt: (ms: number) => current()?.sample(key, route, ms, started),
+      failure: () => current()?.failure(key, route),
     };
   }
 }

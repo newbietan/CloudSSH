@@ -71,7 +71,6 @@ export interface SSHHostInfo {
   routeObserver?: {
     rtt(ms: number): void;
     failure(): void;
-    transfer(bytes: number, ms: number, direction: 'upload' | 'download'): void;
   };
   /** 是否为通过本地组件桥接的局域网 SSH 会话 */
   isLocal?: boolean;

@@ -1,10 +1,6 @@
 type Route = 'local' | 'worker';
 type Pair = { at: number; local: number | null; worker: number | null; workerTimeout?: true };
-type Reading<T = number> = { at: number; value: T };
-type Passive = {
-  rtt: Reading<number | null>[];
-  rates: (Reading & { direction: 'upload' | 'download' })[];
-};
+type Passive = { rtt: { at: number; started?: number; value: number | null }[] };
 type Path = { local?: string; edge?: string };
 type History = {
   key: string;
@@ -39,39 +35,54 @@ function fresh<T extends { at: number }>(items: T[], now: number) {
   return items.filter((item) => item.at <= now && now - item.at < TTL).slice(-WINDOW);
 }
 
-// At least two paired probes or three passive observations.
-function statistics(values: number[]) {
+// Both paths use the same latency model, in milliseconds. The tail already
+// reflects variability; adding a jitter penalty would charge for it twice.
+export function latencyStats(values: readonly number[]) {
+  if (!values.length) throw new RangeError('Missing latency');
   const sorted = [...values].sort((a, b) => a - b);
-  const p50 = sorted[Math.ceil(values.length * 0.5) - 1];
-  const p90 = sorted[Math.ceil(values.length * 0.9) - 1];
+  const mid = Math.floor(sorted.length / 2);
+  const p50 = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  const p90 = sorted[Math.ceil(sorted.length * 0.9) - 1];
   let ewma = values[0];
-  let jitter = 0;
-  for (let i = 1; i < values.length; i++) {
-    ewma = 0.7 * ewma + 0.3 * values[i];
-    jitter += Math.abs(values[i] - values[i - 1]);
-  }
-  jitter /= values.length - 1;
-  return { p50, p90, jitter, cost: (2 * p50 + p90 + ewma) / 4 + jitter / 2 };
+  for (let i = 1; i < values.length; i++) ewma = 0.7 * ewma + 0.3 * values[i];
+  return { p50, p90, ewma, cost: 0.7 * p50 + 0.2 * ewma + 0.1 * p90 };
 }
 
-// Use the same units for both paths. Jitter already costs half its mean
-// absolute change in statistics(); don't penalize it a second time when
-// even the slower local observations beat a typical relay observation.
-function advantage(local: number, worker: number, strong = false) {
-  const gain = worker - local;
-  if (gain < 10 || gain < worker * 0.15) return false;
-  return !strong || gain >= 100 || (gain >= 30 && gain >= worker * 0.25) || gain >= worker * 0.45;
+// Treat a gap within 5% (clamped to 5–12ms) as a tie. A persistent
+// absolute saving still matters on long-haul paths.
+function faster(a: number, b: number) {
+  return b - a > Math.max(5, Math.min(12, b * 0.05));
 }
 
-function wins({ local, worker }: Pair, strong = false) {
-  return local !== null && worker !== null && advantage(local, worker, strong);
+function winner(local: number[], relay: number[]): Route | null {
+  const a = latencyStats(local);
+  const b = latencyStats(relay);
+  if (faster(a.p90, b.p50)) return 'local';
+  if (faster(b.p90, a.p50)) return 'worker';
+  if (faster(a.cost, b.cost)) return 'local';
+  if (faster(b.cost, a.cost)) return 'worker';
+  return null;
 }
 
-function safeTail(local: ReturnType<typeof statistics>, relay: ReturnType<typeof statistics>) {
-  return (
-    local.p90 <= relay.p50 * 0.75 ||
-    (local.p90 <= relay.p90 + 5 && local.jitter <= relay.jitter + 5 + (relay.p50 - local.p50) / 4)
-  );
+function clearGain({ local, worker }: Pair, route: Route) {
+  if (local === null || worker === null) return false;
+  const [a, b] = route === 'local' ? [local, worker] : [worker, local];
+  const gain = b - a;
+  return gain >= 10 && (gain >= 100 || (gain >= 30 && gain >= b * 0.25) || gain >= b * 0.45);
+}
+
+function sshWinner(history: History, now: number) {
+  // Require recent, real observations on BOTH paths. Never substitute a
+  // banner estimate for an SSH RTT, nor use a failed connection as a delay.
+  const readings = (route: Route) =>
+    fresh(history[route].rtt, now)
+      .filter((r) => r.at >= history.retryAt && now - r.at < 15 * MINUTE)
+      .map((r) => r.value)
+      .filter((ms) => ms !== null);
+  const local = readings('local');
+  const relay = readings('worker');
+  if (local.length < 3 || relay.length < 3) return undefined;
+  return winner(local, relay);
 }
 
 function recentPairs(history: History, now: number) {
@@ -93,13 +104,17 @@ export function quickLocal(ms: number | null): ms is number {
 }
 
 function evaluate(history: History, observations: Pair[], now: number) {
-  // An API error isn't a slow relay, nor is it a valid earlier round. A
-  // missing latest observation must never turn into an affirmative vote.
-  const last = observations.at(-1);
-  if (last && !comparable(last)) return worker('unpaired');
+  const latest = observations.at(-1);
+  if (!latest) return worker('collecting');
+  if (!comparable(latest)) return worker('unpaired');
   const pairs = observations.filter(comparable);
+  const ssh = sshWinner(history, now);
+  if (ssh === 'worker') return worker('ssh-quality');
+
+  // Admission precedes latency ranking. One complete, very large win
+  // merits only a short trial, never a hold or an exception to backoff.
   if (pairs.length === 1) {
-    const { at, local, worker: relay } = pairs[0];
+    const { at, local, worker: relay } = latest;
     if (
       now - at < 2 * MINUTE &&
       !history.retryAt &&
@@ -108,100 +123,63 @@ function evaluate(history: History, observations: Pair[], now: number) {
       Number.isFinite(relay) &&
       relay >= 3 * local &&
       relay - local >= FIRST_GAIN_MS
-    ) {
-      return checkPassive(history, now, 1 - local / relay, 'first-gain');
-    }
+    )
+      return direct('first-gain');
     return worker('collecting');
   }
-  if (!pairs.length) return worker('collecting');
-  // Two independent large wins are provisional. Ordinary gains still need
-  // three wins; an inconclusive older round should not veto newer evidence.
-  const fast = pairs.slice(-2).every((pair) => wins(pair, true));
-  const window = pairs.slice(fast ? -2 : -3);
-  if (!fast && window.length < 3) return worker('collecting');
-  const localTimes: number[] = [];
-  const workerTimes: number[] = [];
-  let timeouts = 0;
+
+  const recent = pairs.slice(-2);
+  const clear = recent.every((p) => clearGain(p, 'local'));
+  if (!clear && pairs.length < 3) return worker('collecting');
+  // Once both paths have enough observations, use the same window for
+  // either outcome. A recent pair of decisive wins can replace an older
+  // outlier in either direction, not just when Local was the faster one.
+  const reverse = recent.every((p) => clearGain(p, 'worker'));
+  const window = pairs.slice(clear || reverse ? -2 : -3);
+  const local: number[] = [];
+  const relay: number[] = [];
   for (const pair of window) {
     if (pair.local === null) return worker('local-unavailable');
-    localTimes.push(pair.local);
-    if (pair.worker !== null) workerTimes.push(pair.worker);
-    else if (pair.workerTimeout === true) timeouts++;
-    else return worker('unpaired');
+    local.push(pair.local);
+    if (pair.worker !== null) relay.push(pair.worker);
+  }
+  if (relay.length < window.length) {
+    // Only the verified Worker dial deadline is reliability evidence. No
+    // invented latency for a timeout, missing result or failed request.
+    if (local.every(quickLocal) && window.every((p) => p.workerTimeout || clearGain(p, 'local')))
+      return direct('worker-timeout');
+    return worker('timeout-inconclusive');
   }
 
-  const local = statistics(localTimes);
-  let lead: number;
-  if (timeouts) {
-    // Only a Worker-confirmed probe deadline counts, never an API failure,
-    // invalid target, missing result or 429. No synthetic Worker latency.
+  // With enough interactive data the probes establish reachability, not
+  // the winner. Otherwise apply the very same model to paired probe times.
+  if (ssh === 'local') return direct('ssh-gain');
+  const choice = ssh === undefined ? winner(local, relay) : ssh;
+  if (choice === 'worker') {
+    // A lone banner spike is not a confirmed reversal. Real SSH evidence
+    // above, or two consecutive lower relay measurements, end a hold.
     if (
-      local.p90 > 150 ||
-      local.jitter > 20 ||
-      !window.every((pair) => pair.workerTimeout === true || wins(pair, true))
-    ) {
-      return worker('timeout-inconclusive');
-    }
-    lead = 0.5;
-  } else {
-    const relay = statistics(workerTimes);
-    if (!safeTail(local, relay)) return worker('jitter-or-tail');
-    lead = (relay.cost - local.cost) / Math.max(1, relay.cost);
-    if (!window.every((pair) => wins(pair))) {
-      // Banner races can be a tie while the interactive paths differ a lot.
-      // Require three complete, non-losing rounds and a clear SSH RTT win.
-      if (window.some((p) => p.local === null || p.worker === null || p.local > p.worker))
-        return worker('insufficient-gain');
-      return checkPassive(history, now, lead, 'ssh-gain');
-    }
-  }
-
-  const reason = fast ? 'clear-gain' : 'consistent-gain';
-  return checkPassive(history, now, lead, timeouts ? 'worker-timeout' : reason);
-}
-
-function checkPassive(history: History, now: number, initialLead: number, reason: string) {
-  let lead = initialLead;
-  // Compare like with like. Weight actual SSH interaction more than banner
-  // estimates once BOTH paths have enough observations. Never mix Worker
-  // RTT with local TCP samples or impute a missing path.
-  const running = (route: Route) => {
-    const rtt = fresh(history[route].rtt, now).filter((item) => item.at >= history.retryAt);
-    const times = rtt.map((item) => item.value).filter((value) => value !== null);
-    if (times.length < 3) return;
-    return { ...statistics(times), success: times.length / rtt.length };
-  };
-  const localSSH = running('local');
-  const workerSSH = running('worker');
-  if (
-    reason === 'ssh-gain' &&
-    (!localSSH || !workerSSH || !advantage(localSSH.cost, workerSSH.cost, true))
-  )
-    return worker('insufficient-gain');
-  if (localSSH && workerSSH) {
-    const sshGain = (workerSSH.cost - localSSH.cost) / Math.max(1, workerSSH.cost);
-    if (
-      advantage(workerSSH.cost, localSSH.cost) ||
-      localSSH.success < workerSSH.success ||
-      (localSSH.p90 > workerSSH.p90 + 20 && localSSH.p90 > workerSSH.p90 * 1.5)
+      now < history.holdUntil &&
+      recent.some((p) => p.local !== null && p.worker !== null && p.local <= p.worker)
     )
-      return worker('ssh-quality');
-    lead = 0.4 * lead + 0.6 * sshGain + 0.25 * (localSSH.success - workerSSH.success);
+      return direct('stable-hold');
+    return worker('worker-faster');
   }
-  for (const direction of ['upload', 'download']) {
-    const rates = (route: Route) =>
-      fresh(history[route].rates, now)
-        .filter((item) => item.direction === direction && item.at >= history.retryAt)
-        .map((item) => item.value);
-    const localRates = rates('local');
-    const workerRates = rates('worker');
-    if (localRates.length >= 3 && workerRates.length >= 3) {
-      const local = statistics(localRates).p50;
-      const relay = statistics(workerRates).p50;
-      lead += (0.15 * (local - relay)) / Math.max(local, relay);
-    }
+  if (choice === null) {
+    // Prefer the newest healthy session in a close race. Interleaved
+    // heartbeats from two open tabs must not change the preferred path.
+    const latestSession = (route: Route) =>
+      fresh(history[route].rtt, now)
+        .filter((r) => r.at >= history.retryAt && now - r.at < 15 * MINUTE && r.value !== null)
+        .reduce((latest, r) => Math.max(latest, r.started ?? r.at), 0);
+    const localAt = latestSession('local');
+    const relayAt = latestSession('worker');
+    if (localAt > relayAt) return direct('latency-tie');
+    if (relayAt > localAt) return worker('latency-tie');
   }
-  return lead < 0.06 ? worker('quality-margin') : direct(reason);
+  if (now < history.holdUntil) return direct('stable-hold');
+  if (choice === null) return worker('latency-tie');
+  return direct(clear ? 'clear-gain' : 'consistent-gain');
 }
 
 /** Scope and keys must be opaque site/account and server-revision identifiers. */
@@ -259,6 +237,9 @@ export class RouteQuality {
                 this.path = row.path;
                 bound = true;
               }
+              // Old rows may include transfer rates. Keep only SSH samples.
+              row.local = { rtt: row.local.rtt };
+              row.worker = { rtt: row.worker.rtt };
               this.entries.set(row.key, row);
             }
           }
@@ -308,8 +289,8 @@ export class RouteQuality {
             holdUntil: 0,
             retryAt: 0,
             failures: 0,
-            local: { rtt: [], rates: [] },
-            worker: { rtt: [], rates: [] },
+            local: { rtt: [] },
+            worker: { rtt: [] },
           };
     change(history, now);
     history.updated = now;
@@ -326,8 +307,6 @@ export class RouteQuality {
     if (this.disposed || globalThis.navigator?.onLine === false) return worker('offline');
     if (!history || history.updated > now) return worker('collecting');
     if (now < history.retryAt) return worker('local-backoff');
-    // A hold smooths isolated probe noise, not persistently worse real SSH.
-    if (now < history.holdUntil) return checkPassive(history, now, 0.4, 'stable-hold');
     return evaluate(history, recentPairs(history, now), now);
   }
 
@@ -342,14 +321,7 @@ export class RouteQuality {
     const pairs = history ? recentPairs(history, Date.now()).filter(comparable) : [];
     const last = pairs.at(-1);
     if (!last) return interactive && !history?.retryAt ? 'first' : undefined;
-    if (
-      wins(last, true) ||
-      (pairs.length >= 2 &&
-        (last.workerTimeout ||
-          (last.local !== null && last.worker !== null && last.local <= last.worker)))
-    ) {
-      return 'repeat';
-    }
+    if (clearGain(last, 'local') || pairs.length >= 2) return 'repeat';
   }
 
   // Called only for diagnostic logging. Never expose the cache key, target or credentials.
@@ -382,11 +354,10 @@ export class RouteQuality {
     // Don't turn one inconclusive round into a 15-minute lockout. Bound
     // retries on repeatedly noisy links without changing the account budget.
     const last = pairs.slice(-3);
-    const clearWorker = last.every(
-      (pair) => pair.local !== null && pair.worker !== null && !wins(pair)
-    );
-    const clearLocal = last.every((pair) => wins(pair)) && evaluate(history, pairs, now).prefer;
-    if (clearWorker || clearLocal) return elapsed >= 15 * MINUTE;
+    const steady =
+      last.every((p) => p.local !== null && p.worker !== null && faster(p.local, p.worker)) ||
+      last.every((p) => p.local !== null && p.worker !== null && faster(p.worker, p.local));
+    if (steady) return elapsed >= 15 * MINUTE;
     return elapsed >= (pairs.length < 6 ? 1 : 5) * MINUTE;
   }
 
@@ -418,31 +389,28 @@ export class RouteQuality {
       if (now < history.retryAt) return;
       history.failures = 0;
       const pairs = recentPairs(history, now);
-      // Two independent reversals end the hold early; a single outlier
-      // doesn't. Reversals require two actual measurements, not API errors.
-      if (
-        pairs.length >= 2 &&
-        pairs
-          .slice(-2)
-          .every((p) => p.local !== null && p.worker !== null && advantage(p.worker, p.local))
-      ) {
+      // Only three actual, independent wins earn protection from a tie
+      // or isolated spike. It never overrides faster interactive SSH.
+      const choice = evaluate(history, pairs, now);
+      if (choice.reason === 'worker-faster' || choice.reason === 'ssh-quality') {
         history.holdUntil = 0;
-      }
-      if (
-        pairs.length >= 3 &&
+      } else if (
+        choice.prefer &&
         now >= history.holdUntil &&
-        pairs.slice(-3).every((p) => wins(p)) &&
-        evaluate(history, pairs, now).prefer
+        pairs.length >= 3 &&
+        pairs
+          .slice(-3)
+          .every((p) => p.local !== null && p.worker !== null && faster(p.local, p.worker))
       ) {
         history.holdUntil = now + HOLD;
       }
     });
   }
 
-  sample(key: string, route: Route, rtt: number): void {
+  sample(key: string, route: Route, rtt: number, started = Date.now()): void {
     if (!Number.isFinite(rtt) || rtt < 0) return;
     this.update(key, (history, now) => {
-      history[route].rtt = fresh([...history[route].rtt, { at: now, value: rtt }], now);
+      history[route].rtt = fresh([...history[route].rtt, { at: now, started, value: rtt }], now);
     });
   }
 
@@ -450,22 +418,6 @@ export class RouteQuality {
     this.update(key, (history, now) => {
       history[route].rtt = fresh([...history[route].rtt, { at: now, value: null }], now);
       if (route === 'local') this.backoff(history, now);
-    });
-  }
-
-  transfer(
-    key: string,
-    route: Route,
-    bytes: number,
-    durationMs: number,
-    direction: 'upload' | 'download' = 'download'
-  ): void {
-    // Skip small transfers where setup dominates the useful transfer time.
-    if (!Number.isFinite(bytes) || !Number.isFinite(durationMs)) return;
-    if (bytes < 256 * 1024 || durationMs < 1000) return;
-    this.update(key, (history, now) => {
-      const rate = { at: now, value: bytes / durationMs, direction };
-      history[route].rates = fresh([...history[route].rates, rate], now);
     });
   }
 

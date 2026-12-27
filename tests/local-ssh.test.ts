@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localAddress, LOCAL_ORIGIN } from '../src/local-protocol';
 import { canCheckLocalSilently, localDeviceReady, resetLocalAccess } from '../frontend/src/local-access';
 import { localUpdateState, supportsLocalDevice } from '../frontend/src/local-platform';
-import { RouteQuality } from '../frontend/src/route-quality';
+import { latencyStats, RouteQuality } from '../frontend/src/route-quality';
 import { LocalAgentClient } from '../frontend/src/agent/local-agent-client';
 import type { SessionSocket } from '../frontend/src/local-session';
 import { initRouteFrame } from '../frontend/src/route-frame';
@@ -428,37 +428,42 @@ describe('Local Agent and direct route bridges', () => {
       return { routing, probes, access, io };
     }
 
+    function status(io: RouteIO, id: number) {
+      const key = io.candidates.get(id)!.key;
+      return { ...io.quality.diagnostics(key), ...io.quality.decision(key) };
+    }
+
     it('lets a cold click on card 12 get the first paired measurement and a fresh dial permit', async () => {
-      const { routing, probes, access } = await setup();
+      const { routing, probes, access, io } = await setup();
       routing.prioritize(1);
       await vi.advanceTimersByTimeAsync(1500);
       expect(access).not.toHaveBeenCalled();
       await routing.connect(rows[11], click);
       expect(probes.mock.calls.map(([entry]) => entry.id)).toEqual([12]);
       expect(access.mock.calls.map(([dial]) => dial)).toEqual([false, true]);
-      expect(routing.status(12)).toMatchObject({ localMs: 62, workerMs: 2283, reason: 'first-gain' });
+      expect(status(io, 12)).toMatchObject({ localMs: 62, workerMs: 2283, reason: 'first-gain' });
       await vi.advanceTimersByTimeAsync(1700);
       expect(probes).toHaveBeenCalledOnce();
     });
 
     it('allows a real click past an unrelated slow relay tail, without stealing either result', async () => {
-      const { routing, probes, access } = await setup();
+      const { routing, probes, access, io } = await setup();
       let resolve!: (value: Sample) => void;
       probes.mockImplementationOnce(async (_entry, _permit, progress) => {
         progress.localDone = true;
         return new Promise<Sample>(done => { resolve = done; });
       });
       await vi.advanceTimersByTimeAsync(4700);
-      expect(routing.status(1)?.measuring).toBe(true);
+      expect(status(io, 1).samples).toBe(0);
       await routing.connect(rows[4], click);
       expect(probes.mock.calls.map(([entry]) => entry.id)).toEqual([1, 5]);
       expect(access.mock.calls.map(([dial]) => dial)).toEqual([false, false, true]);
-      expect(routing.status(1)?.measuring).toBe(true);
-      expect(routing.status(5)?.reason).toBe('first-gain');
+      expect(status(io, 1).samples).toBe(0);
+      expect(status(io, 5).reason).toBe('first-gain');
       resolve({ local: 260, worker: 40, timedOut: false });
       await vi.advanceTimersByTimeAsync(0);
-      expect(routing.status(1)).toMatchObject({ measuring: false, workerMs: 40 });
-      expect(routing.status(5)).toMatchObject({ measuring: false, workerMs: 2283 });
+      expect(status(io, 1)).toMatchObject({ samples: 1, workerMs: 40 });
+      expect(status(io, 5)).toMatchObject({ samples: 1, workerMs: 2283 });
     });
 
     it('hands a first-click winner to the local transport through a new dial and authenticated proof', async () => {
@@ -505,45 +510,22 @@ describe('Local Agent and direct route bridges', () => {
       expect(new Set(first).size).toBe(rows.length);
     });
 
-    it('scopes manual preferences, never persists grants, and excludes Worker-only targets from probes', async () => {
-      const saved = new Map<string, string>();
-      vi.stubGlobal('localStorage', {
-        getItem: (key: string) => saved.get(key),
-        setItem: (key: string, value: string) => saved.set(key, value),
-      });
-      const { routing, probes, access, io } = await setup();
-      for (const row of rows) routing.setPreference(row.id, 'worker');
-      const key = io.candidates.get(1)!.key;
-      io.quality.recordPair(key, 22, 320);
+    it('removes only this account’s old preferences without applying them', async () => {
+      const getItem = vi.fn();
+      const removeItem = vi.fn();
+      vi.stubGlobal('localStorage', { getItem, removeItem });
+      const { routing, probes } = await setup();
+      expect(removeItem).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^cloudssh-route-preference:[\w-]{43}$/));
+      expect(getItem).not.toHaveBeenCalled();
       await routing.connect(rows[0], click);
-      await vi.advanceTimersByTimeAsync(16000);
-      expect(access).not.toHaveBeenCalled();
-      expect(probes).not.toHaveBeenCalled();
-      routing.setPreference(2, 'local');
-      await routing.connect(rows[1], click);
-      expect(access).toHaveBeenCalledExactlyOnceWith(true, false, click);
-      expect(probes).not.toHaveBeenCalled();
-      expect(routing.status(2)?.samples).toBe(0);
-      io.quality.failure(io.candidates.get(2)!.key, 'local');
-      await routing.connect(rows[1], click);
-      expect(access).toHaveBeenCalledOnce(); // preference cannot defeat local backoff
-      expect(JSON.stringify([...saved])).not.toMatch(/account|example|user|SHA256|permit|stable/);
-      const next = await setup();
-      expect(next.routing.status(2)?.preference).toBe('local');
-      expect(next.routing.status(1)?.preference).toBe('worker');
-      expect((await setup('another-account')).routing.status(2)?.preference).toBe('auto');
-      const edited = rows.map(row => ({ ...row, port: 2222 }));
-      expect((await setup('account', edited)).routing.status(2)?.preference).toBe('auto');
-      next.routing.setPreference(2, 'auto');
-      expect((await setup()).routing.status(2)?.preference).toBe('auto');
+      expect(probes).toHaveBeenCalledOnce();
+      await setup('other');
+      expect(removeItem.mock.calls[0][0]).not.toBe(removeItem.mock.calls[1][0]);
     });
 
-    it('does not turn a synthetic click into a manual dial or retry an identity failure', async () => {
+    it('does not retry an identity failure after an automatic local win', async () => {
       const { routing, io, access } = await setup();
-      routing.setPreference(3, 'local');
-      await routing.connect(rows[2], { type: 'click', isTrusted: false } as MouseEvent);
-      expect(access).not.toHaveBeenCalled();
-      access.mockResolvedValueOnce({ permit: 'dial-only', marker: 'path' });
+      access.mockResolvedValue({ permit: 'fresh', marker: 'stable' });
       vi.spyOn(io.frame, 'channel').mockImplementation(() => {
         const port = { close() {}, postMessage() {} } as unknown as MessagePort;
         queueMicrotask(() => port.onmessage?.call(port, {
@@ -552,7 +534,7 @@ describe('Local Agent and direct route bridges', () => {
         return port;
       });
       await expect(routing.connect(rows[2], click)).rejects.toThrow();
-      expect(access).toHaveBeenCalledOnce();
+      expect(access.mock.calls.map(([dial]) => dial)).toEqual([false, true]);
     });
 
     it('reserves two slots for active clicks, respects the global gap and the rolling ten-slot limit', async () => {
@@ -840,9 +822,11 @@ describe('RouteQuality', () => {
     expect(quality.due('a')).toBe(false);
     vi.advanceTimersByTime(1);
     expect(quality.due('a')).toBe(true);
-    quality.recordPair('a', 120, 100);
-    expect(quality.prefer('a')).toBe(true);
-    vi.advanceTimersByTime(15 * minute);
+    quality.recordPair('a', 100, 100);
+    vi.advanceTimersByTime(minute);
+    quality.recordPair('a', 101, 100);
+    expect(quality.decision('a')).toEqual({ prefer: true, reason: 'stable-hold' });
+    vi.advanceTimersByTime(14 * minute);
     expect(quality.prefer('a')).toBe(false);
   });
 
@@ -900,25 +884,41 @@ describe('RouteQuality', () => {
     expect(quality.diagnostics('timeout')).toMatchObject({ workerMs: null, workerTimeout: true });
   });
 
-  it('rejects small, jittery and unpaired wins; compares passive data only like-for-like', () => {
-    for (const local of [40, 80, 40]) {
-      quality.recordPair('small', 31, 40);
-      quality.recordPair('relative', 86, 100);
-      quality.recordPair('jitter', local, 100);
+  it('weights median / chronological EWMA / high latency 70:20:10 with no extra jitter tax', () => {
+    const stats = latencyStats([20, 60, 40]);
+    expect(stats.p50).toBe(40);
+    expect(stats.p90).toBe(60);
+    expect(stats.ewma).toBeCloseTo(34.4);
+    expect(stats.cost).toBeCloseTo(40.88);
+    expect(latencyStats([20, 60]).p50).toBe(40);
+    expect(latencyStats([60, 40, 20]).cost).toBeGreaterThan(stats.cost);
+  });
+
+  it.each([
+    [[20, 60, 35], 100], [[50, 120, 60], 160], [[100, 180, 125], 250],
+    [[40, 80, 40], 100], [[86, 86, 86], 100], [[40, 130, 42], 100],
+  ] as const)('selects the faster distribution in either direction: %j vs %i', (times, fixed) => {
+    for (const ms of times) {
+      quality.recordPair('direct', ms, fixed);
+      quality.recordPair('relay', fixed, ms);
+      vi.advanceTimersByTime(minute);
+    }
+    expect(quality.prefer('direct')).toBe(true);
+    expect(quality.prefer('relay')).toBe(false);
+  });
+
+  it('rejects noise, missing data and a path whose real interaction is slower', () => {
+    for (let i = 0; i < 3; i++) {
+      quality.recordPair('small', 83, 85);
       quality.recordPair('timeout', 20, null);
       quality.sample('a', 'local', 500);
       quality.sample('rtt', 'local', 500);
       quality.sample('rtt', 'worker', 100);
-      quality.transfer('rate', 'local', 300_000, 1000);
-      quality.transfer('rate', 'worker', 1_000_000, 1000);
       quality.recordPair('rtt', 50, 100);
-      quality.recordPair('rate', 85, 100);
       vi.advanceTimersByTime(minute);
     }
     wins(); // One-sided SSH RTT is not evidence against paired banner times.
-    for (const key of ['small', 'relative', 'jitter', 'timeout', 'rtt', 'rate']) {
-      expect(quality.prefer(key), key).toBe(false);
-    }
+    for (const key of ['small', 'timeout', 'rtt']) expect(quality.prefer(key), key).toBe(false);
   });
 
   it('accepts two clear wins despite harmless jitter and does not learn from missing responses', () => {
@@ -946,7 +946,7 @@ describe('RouteQuality', () => {
   it('uses comparable real SSH RTT to break ties and overturn a hold, not one-sided statistics', () => {
     for (let i = 0; i < 3; i++) {
       quality.recordPair('held', 60, 150);
-      quality.recordPair('close', 90, 100);
+      quality.recordPair('close', 99, 100);
       quality.sample('close', 'worker', 200);
       vi.advanceTimersByTime(minute);
     }
@@ -959,6 +959,44 @@ describe('RouteQuality', () => {
     }
     expect(quality.decision('held').reason).toBe('ssh-quality');
     expect(quality.decision('close').reason).toBe('ssh-gain');
+  });
+
+  it('prefers a faster SSH tail to the other median in either direction, until real samples expire', () => {
+    for (let i = 0; i < 3; i++) {
+      quality.recordPair('direct', 230, 100);
+      quality.recordPair('relay', 100, 230);
+      vi.advanceTimersByTime(minute);
+    }
+    expect(quality.prefer('direct')).toBe(false);
+    expect(quality.prefer('relay')).toBe(true);
+    // One large delay can lift EWMA above the slower route without changing
+    // the median or the 90th percentile of twelve real observations.
+    const variable = [20, 60, 35, 50, 30, 75, 45, 40, 65, 55, 50, 2000];
+    expect(latencyStats(variable).cost).toBeGreaterThan(100);
+    expect(latencyStats(variable).p90).toBe(75);
+    for (const ms of variable) {
+      quality.sample('direct', 'worker', 100);
+      quality.sample('direct', 'local', ms);
+      quality.sample('relay', 'worker', ms);
+      quality.sample('relay', 'local', 100);
+    }
+    expect(quality.decision('direct').reason).toBe('ssh-gain');
+    expect(quality.decision('relay').reason).toBe('ssh-quality');
+    vi.advanceTimersByTime(15 * minute);
+    expect(quality.prefer('direct')).toBe(false);
+    expect(quality.prefer('relay')).toBe(true);
+  });
+
+  it('keeps the recently used route in a close race, not a fixed transport', () => {
+    for (const ms of [80, 90, 85]) {
+      for (const route of ['local', 'worker'] as const) {
+        quality.recordPair(route, ms, 85);
+        quality.sample(route, route, 85);
+      }
+      vi.advanceTimersByTime(minute);
+    }
+    expect(quality.decision('local')).toEqual({ prefer: true, reason: 'latency-tie' });
+    expect(quality.decision('worker')).toEqual({ prefer: false, reason: 'latency-tie' });
   });
 
   it('ends a hold on two measured reversals but not on one outlier', () => {

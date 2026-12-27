@@ -1,7 +1,7 @@
 import { expect, test } from './fixtures';
 
-test('服务器卡片展示测量值并按目标记住线路偏好，不给未固定指纹的目标提供直连', async ({ page }) => {
-  // The isolated Vite harness is HTTP-only. Exercise the real list, picker,
+test('服务器自动选路，不显示手动选择器，刷新后复用同一路径的测量', async ({ page }) => {
+  // The isolated Vite harness is HTTP-only. Exercise the real list,
   // queue and storage, substituting only the desktop HTTPS factory and I/O.
   let resume!: () => void;
   let gate: Promise<void>;
@@ -38,7 +38,11 @@ test('服务器卡片展示测量值并按目标记住线路偏好，不给未�
         SmartRouting.create = (...args: unknown[]) => {
           const routing = new SmartRouting(...args);
           routing.frame.open = async () => ({ permit: 'fixture', marker: 'fixture' });
-          routing.measurePair = async () => ({ local: 62, worker: 160, timedOut: false });
+          (window as any).measuredTargets = [];
+          routing.measurePair = async (entry: { id: number }) => {
+            (window as any).measuredTargets.push(entry.id);
+            return { local: 62, worker: 160, timedOut: false };
+          };
           return routing;
         };
       });
@@ -49,20 +53,28 @@ test('服务器卡片展示测量值并按目标记住线路偏好，不给未�
   }
 
   await load();
-  const picker = page.locator('#route-picker-1');
-  const select = picker.getByRole('combobox', { name: 'SSH 线路' });
-  await expect(select).toHaveValue('auto');
-  await expect(picker).toContainText('本地 62 · Worker 160 ms');
-  await expect(page.locator('#route-picker-2')).toBeHidden();
-  await select.selectOption('local');
+  await expect.poll(() => page.evaluate(() => (window as any).measuredTargets)).toEqual([1]);
+  await expect(page.locator('#card-1, #card-2').getByRole('combobox')).toHaveCount(0);
+  await expect(page.locator('[id^="route-picker-"]')).toHaveCount(0);
   await load();
-  await expect(select).toHaveValue('local');
-  await expect.poll(() => actions.length).toBe(1);
-  await select.selectOption('worker');
-  await expect(picker).toContainText('不测速');
-  await load();
-  await expect(select).toHaveValue('worker');
-  expect(actions).toEqual(['network']);
-  await select.selectOption('auto');
-  await expect(select).toHaveValue('auto');
+  await expect.poll(() => actions).toEqual(['network']);
+  expect(await page.evaluate(() => (window as any).measuredTargets)).toEqual([]);
+});
+
+test('终端状态栏只显示实际线路，在两段延迟齐全后显示合计 RTT', async ({ page }) => {
+  await page.goto('/?lang=zh-CN');
+  const labels = await page.evaluate(async () => {
+    const { TabManager } = await (window as any).eval("import('/src/tab-manager.ts')");
+    const manager = Object.create(TabManager.prototype);
+    const render = (direct: boolean, wsLatency?: number) => {
+      manager.updateStatusBar({
+        state: 'connected', cfLatency: 42, wsLatency,
+        hostInfo: { host: 'ssh.example.com', port: 22, routeObserver: {} },
+        terminal: { getLocalSocket: () => direct ? { smartRoute: {} } : null },
+      });
+      return document.getElementById('term-info')?.textContent;
+    };
+    return [render(false), render(false, 86), render(true), render(true, 0)];
+  });
+  expect(labels).toEqual(['Worker 中转', '⚡ Worker 中转 · 128ms', '本地直连', '⚡ 本地直连 · 42ms']);
 });

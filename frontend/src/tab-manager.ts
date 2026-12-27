@@ -188,9 +188,7 @@ export class TabManager {
 
         // 初始化 SFTP 面板
         if (!tab.sftpPanel) {
-          tab.sftpPanel = new SFTPPanel(
-            () => tab.terminal.getSFTPWebSocketUrl(), tab.hostInfo?.routeObserver?.transfer
-          );
+          tab.sftpPanel = new SFTPPanel(() => tab.terminal.getSFTPWebSocketUrl());
           tab.sftpPanel.bindEvents();
         }
         tab.sftpPanel.handleSSHReady();
@@ -874,32 +872,32 @@ export class TabManager {
         const local = LOCAL_APP || tab.hostInfo?.isLocal;
         const direct = tab.terminal.getLocalSocket()?.smartRoute;
         const latencyItems: { label: string; quality: string }[] = [];
-        if (direct) {
-          // A MessagePort ping alone does not measure SSH roundtrip time.
-          if (tab.cfLatency === undefined) {
-            termInfo.textContent = t('routing.direct');
+        if (direct || (!local && tab.hostInfo?.routeObserver)) {
+          // Only display a total once both the SSH and browser legs are known.
+          const label = t(direct ? 'routing.direct' : 'routing.relay');
+          if (tab.cfLatency === undefined || tab.wsLatency === undefined) {
+            termInfo.textContent = label;
             return;
           }
-          const rtt = tab.cfLatency + (tab.wsLatency ?? 0);
+          const rtt = tab.cfLatency + tab.wsLatency;
           latencyItems.push({
-            label: `${t('routing.direct')}: ${rtt}ms`,
+            label: `${label} · ${rtt}ms`,
             quality: getNetworkQuality(rtt, 'ws'),
           });
-        } else if (tab.cfLatency !== undefined) {
-          latencyItems.push({
-            label: local ? `${t('local.title')}: ${tab.cfLatency}ms` :
-              `${tab.hostInfo?.routeObserver ? t('routing.relay') + ' · ' : ''}CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
-            quality: getNetworkQuality(tab.cfLatency, 'cf'),
-          });
-        }
-        if (!local && !direct && tab.wsLatency !== undefined) {
-          latencyItems.push({
-            label: `RTT: ${tab.wsLatency}ms`,
-            quality: getNetworkQuality(tab.wsLatency, 'ws'),
-          });
-        }
-        if (!local && !direct && tab.hostInfo?.routeObserver && tab.cfLatency === undefined) {
-          latencyItems.unshift({ label: t('routing.relay'), quality: 'unknown' });
+        } else {
+          if (tab.cfLatency !== undefined) {
+            latencyItems.push({
+              label: local ? `${t('local.title')}: ${tab.cfLatency}ms` :
+                `CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
+              quality: getNetworkQuality(tab.cfLatency, 'cf'),
+            });
+          }
+          if (!local && tab.wsLatency !== undefined) {
+            latencyItems.push({
+              label: `RTT: ${tab.wsLatency}ms`,
+              quality: getNetworkQuality(tab.wsLatency, 'ws'),
+            });
+          }
         }
         if (latencyItems.length > 0) {
           const fragment = document.createDocumentFragment();
