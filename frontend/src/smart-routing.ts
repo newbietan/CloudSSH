@@ -5,7 +5,13 @@ import { type RouteBox, routeDecode, routeEncode } from '../../src/route-auth';
 import type { RouteSample, RouteTarget, RouteTicket } from '../../src/route-protocol';
 import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
 import { t } from './i18n';
-import { type LocalAccessBlock, localAccessBlock, probeLocal } from './local-access';
+import {
+  type LocalAccessBlock,
+  localAccessBlock,
+  localDeviceReady,
+  mayRequestLocalAccess,
+  probeLocal,
+} from './local-access';
 import { supportsLocalDevice } from './local-platform';
 import { BridgedLocalSocket } from './local-setup';
 import { RouteQuality } from './route-quality';
@@ -107,21 +113,39 @@ function latency(sample?: RouteSample | null) {
   return (sample.tcpMs + sample.bannerMs) / 2 + (sample.relayMs ?? 0);
 }
 
-/** Separate from the LAN UI. Do not trigger an OS/browser permission dialog. */
+function activeClick(event?: MouseEvent): boolean {
+  return event?.type === 'click' && event.isTrusted && navigator.userActivation?.isActive !== false;
+}
+
+/** Only a real Connect or Duplicate click can initiate a browser prompt. */
 class RouteFrame {
+  private asked = false;
   private frame?: HTMLIFrameElement;
   private opening?: Promise<HTMLIFrameElement>;
-  constructor(private signal: AbortSignal) {
+  constructor(
+    private signal: AbortSignal,
+    private readonly onAccessRequest: () => void
+  ) {
     signal.addEventListener('abort', () => this.frame?.remove(), { once: true });
   }
   // The iframe may outlive trust. Obtain a fresh, origin-bound permit on *each*
   // operation, even for warm quality data. Never send this permit to the Worker.
-  async open(dial = false, checkOnly = false) {
-    const blocked = await localAccessBlock();
-    if (blocked) throw new ProbeError(blocked);
+  async open(dial = false, checkOnly = false, click?: MouseEvent) {
+    const blocked = await localAccessBlock(activeClick(click));
     if (this.signal.aborted || document.hidden || !navigator.onLine) throw unavailable();
-    const signal = AbortSignal.any([this.signal, AbortSignal.timeout(dial ? 1500 : 5000)]);
+    let timeout = dial ? 1500 : 5000;
+    if (blocked) {
+      // Never transfer user activation to a timer, retry, or another target.
+      // Dismissing the native prompt must not cause a prompt on every click.
+      if (this.asked || !mayRequestLocalAccess(blocked) || !activeClick(click))
+        throw new ProbeError(blocked);
+      this.asked = true;
+      this.onAccessRequest();
+      timeout = 30000;
+    }
+    const signal = AbortSignal.any([this.signal, AbortSignal.timeout(timeout)]);
     const head = await probeLocal(signal);
+    if (signal.aborted || document.hidden || !navigator.onLine) throw unavailable();
     const permit = head.headers.get('X-CloudSSH-Route-Permit');
     const features = head.headers.get('X-CloudSSH-Features')?.split(/\s+/) ?? [];
     if (
@@ -129,11 +153,11 @@ class RouteFrame {
       head.headers.get('X-CloudSSH-Local') !== 'embed-v1' ||
       !features.includes('smart-route-v3') ||
       !permit ||
-      !/^[\w-]{43}$/.test(permit) ||
-      signal.aborted
+      !/^[\w-]{43}$/.test(permit)
     ) {
       throw new ProbeError(features.includes('site-trust-v1') ? 'no-permit' : 'component');
     }
+    if (blocked) localDeviceReady('connect');
     if (!checkOnly && !this.frame?.isConnected) {
       this.opening ??= this.mount(signal).finally(() => {
         this.opening = undefined;
@@ -228,6 +252,7 @@ export class SmartRouting {
   private lastCheck = -Infinity;
   private suspended = 0;
   private retry = 0;
+  private waitingForPermission = false;
   private sessions = new Set<BridgedLocalSocket>();
   private next = new Map<number, number>();
 
@@ -242,7 +267,7 @@ export class SmartRouting {
     private signal: AbortSignal,
     private readonly debug: boolean
   ) {
-    this.frame = new RouteFrame(signal);
+    this.frame = new RouteFrame(signal, () => this.trace('access', undefined, 'check-on-click'));
     this.loaded = hash(scope).then(async (digest) => {
       if (signal.aborted) return;
       this.quality = new RouteQuality(digest);
@@ -393,7 +418,7 @@ export class SmartRouting {
 
   // Do not log server IDs, target details, fingerprints, tokens, or caught errors.
   private trace(
-    event: 'probe' | 'connect' | 'connected' | 'skip' | 'network',
+    event: 'probe' | 'connect' | 'connected' | 'skip' | 'network' | 'access',
     entry?: Candidate,
     reason?: string,
     local?: boolean
@@ -417,7 +442,11 @@ export class SmartRouting {
 
   // All background and click-triggered observations share one queue, one
   // in-flight pair and the same per-account and per-server rate limits.
-  private collectDue(clicked?: Candidate, wake = false): Promise<void> | undefined {
+  private collectDue(
+    clicked?: Candidate,
+    wake = false,
+    click?: MouseEvent
+  ): Promise<void> | undefined {
     const quality = this.quality;
     const now = Date.now();
     if (
@@ -443,7 +472,7 @@ export class SmartRouting {
     // even if all the cached choices favor Worker. Never ping an SSH target here.
     if (!entry && now - this.lastCheck < (wake || clicked ? wakeInterval : checkInterval)) return;
     const network = this.network;
-    const done = this.collect(entry, quality, clicked).finally(() => {
+    const done = this.collect(entry, quality, clicked, click).finally(() => {
       this.measuring = undefined;
       if (network !== this.network) void this.collectDue();
     });
@@ -451,7 +480,12 @@ export class SmartRouting {
     return done;
   }
 
-  private async collect(entry: Candidate | undefined, quality: RouteQuality, clicked?: Candidate) {
+  private async collect(
+    entry: Candidate | undefined,
+    quality: RouteQuality,
+    clicked?: Candidate,
+    click?: MouseEvent
+  ) {
     let network = this.network;
     const suspended = this.suspended;
     const target = entry ?? clicked ?? this.candidates.values().next().value;
@@ -467,9 +501,10 @@ export class SmartRouting {
     let permitted = false;
     this.lastCheck = Date.now();
     try {
-      const { permit, marker } = await this.frame.open(false, !entry);
+      const { permit, marker } = await this.frame.open(false, !entry, click);
       if (!current()) return;
       permitted = true;
+      this.waitingForPermission = false;
       this.observe('local', marker);
       network = this.network;
       if (!entry) {
@@ -491,7 +526,10 @@ export class SmartRouting {
       this.trace('probe', entry);
     } catch (error) {
       if (!current()) return;
-      if (!permitted) this.retry = Date.now() + 60000;
+      if (!permitted) {
+        this.waitingForPermission = mayRequestLocalAccess(routeError(error));
+        this.retry = Date.now() + 60000;
+      }
       this.trace('skip', entry, routeError(error), false);
     } finally {
       if (suspended === this.suspended) this.lastCheck = Date.now();
@@ -592,7 +630,7 @@ export class SmartRouting {
   }
 
   /** Only a failure before TCP/KEX may transparently select Worker. Never retry userauth. */
-  async connect(row: ServerConfig): Promise<BridgedLocalSocket | null> {
+  async connect(row: ServerConfig, click?: MouseEvent): Promise<BridgedLocalSocket | null> {
     const entry = this.candidates.get(row.id);
     const quality = this.quality;
     if (!entry || !this.listed || !quality || !eligible(row)) {
@@ -611,8 +649,14 @@ export class SmartRouting {
       return null;
     }
     entry.requestedUntil = Date.now() + 4 * 60000;
+    if (this.waitingForPermission && activeClick(click)) {
+      // Only lift a previous silent skip. Both probe budgets still apply.
+      this.waitingForPermission = false;
+      this.retry = 0;
+      this.lastCheck = -Infinity;
+    }
     if (!quality.prefer(key)) {
-      const pending = this.collectDue(entry);
+      const pending = this.collectDue(entry, false, click);
       if (pending && quality.canConfirm(key)) {
         // Do not wait on a stalled frame/API, or on a different target.
         await Promise.race([pending, new Promise<void>((resolve) => setTimeout(resolve, 1200))]);
@@ -630,7 +674,7 @@ export class SmartRouting {
     }
     // A cached choice is not authority. Every dial still requires a fresh permit.
     const suspended = this.suspended;
-    const fresh = await this.frame.open(true).catch((error) => {
+    const fresh = await this.frame.open(true, false, click).catch((error) => {
       this.trace('connect', entry, routeError(error), false);
       return null;
     });

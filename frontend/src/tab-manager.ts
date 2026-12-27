@@ -64,7 +64,7 @@ export class TabManager {
   private onTabsChanged?: () => void;
 
   /** 克隆会话请求回调 */
-  private onDuplicateTab?: (tab: TabInfo) => void;
+  private onDuplicateTab?: (tab: TabInfo, click: MouseEvent) => void;
 
   constructor(tabBarId: string, terminalAreaId: string) {
     this.tabBarEl = document.getElementById(tabBarId)!;
@@ -92,7 +92,7 @@ export class TabManager {
     this.onTabsChanged = handler;
   }
 
-  setDuplicateTabHandler(handler: (tab: TabInfo) => void): void {
+  setDuplicateTabHandler(handler: (tab: TabInfo, click: MouseEvent) => void): void {
     this.onDuplicateTab = handler;
   }
 
@@ -709,8 +709,8 @@ export class TabManager {
         label: t('terminal.duplicateTab'),
         icon: 'content_copy',
         disabled: !tab.hostInfo?.serverId || this.githubId === null,
-        action: () => {
-          this.runAfterTransferConfirmation(() => this.onDuplicateTab?.(tab));
+        action: (click: MouseEvent) => {
+          this.runAfterTransferConfirmation(() => this.onDuplicateTab?.(tab, click));
         },
       },
       {
@@ -741,7 +741,7 @@ export class TabManager {
       itemEl.addEventListener('click', (e) => {
         e.stopPropagation();
         this.hideTabContextMenu();
-        item.action();
+        item.action(e);
       });
       menu.appendChild(itemEl);
     }

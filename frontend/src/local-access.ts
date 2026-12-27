@@ -1,7 +1,7 @@
 import { LOCAL_ORIGIN } from '../../src/local-protocol';
 
-// Only the ordinary Local UI can establish evidence in this document. This is
-// never a site grant, a cached permit, or permission to open an SSH connection.
+// Both Local UI and explicit SSH connections use the same loopback HEAD.
+// Its success is never a site grant, a cached permit, or authority to dial.
 const seenKey = 'cloudssh_local_seen';
 let observed = false;
 const watched = new Map<string, PermissionStatus>();
@@ -15,7 +15,7 @@ function forgetObservation() {
   }
 }
 
-export function localDeviceReady() {
+export function localDeviceReady(source: 'device' | 'connect' = 'device') {
   if (observed) return;
   observed = true;
   try {
@@ -23,7 +23,7 @@ export function localDeviceReady() {
   } catch {
     // Evidence is still available to this document.
   }
-  window.dispatchEvent(new Event('cloudssh:local-device-ready'));
+  if (source === 'device') window.dispatchEvent(new Event('cloudssh:local-device-ready'));
 }
 
 function permissionChanged() {
@@ -58,7 +58,7 @@ async function permission(name: NetworkPermission): Promise<PermissionState | un
 }
 
 // Only fixed diagnostics leave this module; never expose a PermissionStatus or an error.
-export async function localAccessBlock(): Promise<LocalAccessBlock | null> {
+export async function localAccessBlock(interactive = false): Promise<LocalAccessBlock | null> {
   const loopback = await permission('loopback-network');
   if (loopback === 'granted') return null;
   if (loopback === 'denied') return 'loopback-network-denied';
@@ -67,12 +67,11 @@ export async function localAccessBlock(): Promise<LocalAccessBlock | null> {
     // broader grant alone is NOT enough: split-permission browsers can have
     // the very same states while actually blocking 127.0.0.1. Never use a
     // previous page's hint here, or let LAN permission override a denial.
-    if (!observed) return 'loopback-network-prompt';
+    if (!observed && !interactive) return 'loopback-network-prompt';
     const legacy = await permission('local-network-access');
     if (legacy === 'denied') return 'local-network-access-denied';
-    if (legacy !== 'granted') return 'loopback-network-prompt';
     if ((await permission('local-network')) === 'denied') return 'local-network-denied';
-    return observed ? null : 'loopback-network-prompt';
+    return observed && legacy === 'granted' ? null : 'loopback-network-prompt';
   }
   for (const name of ['local-network-access', 'local-network'] as const) {
     const state = await permission(name);
@@ -87,6 +86,10 @@ export async function localAccessBlock(): Promise<LocalAccessBlock | null> {
     // Storage is optional.
   }
   return 'local-permission';
+}
+
+export function mayRequestLocalAccess(reason: string) {
+  return reason === 'local-permission' || reason.endsWith('-prompt');
 }
 
 export async function canCheckLocalSilently() {

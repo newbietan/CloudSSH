@@ -127,14 +127,14 @@ function getTabManager(): TabManager {
       syncConnectionBackButtons();
     });
     // 右键标签页克隆会话
-    tabManager.setDuplicateTabHandler(async (tab) => {
+    tabManager.setDuplicateTabHandler(async (tab, click) => {
       const serverId = tab.hostInfo?.serverId;
       if (!serverId) {
         notify(t('terminal.duplicateAnonymousUnsupported'), { variant: 'warning' });
         return;
       }
       try {
-        const route = await serverList?.duplicateRoute(serverId);
+        const route = await serverList?.duplicateRoute(serverId, click);
         const ws = route?.socket ?? await requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam);
         const hostInfo = { ...tab.hostInfo!, routeObserver: route?.routeObserver };
         // A new transfer or account/tab teardown may have happened during token acquisition.

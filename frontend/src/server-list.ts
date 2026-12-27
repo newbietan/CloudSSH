@@ -954,7 +954,7 @@ export class ServerList {
       const server = entry.row;
       document
         .getElementById(`connect-${server.id}`)
-        ?.addEventListener('click', () => this.connectServer(server.id));
+        ?.addEventListener('click', event => this.connectServer(server.id, event));
       document
         .getElementById(`clone-${server.id}`)
         ?.addEventListener('click', () => this.showModal('clone', server));
@@ -1320,13 +1320,13 @@ export class ServerList {
     return this.routing?.routeObserver(serverId, false);
   }
 
-  async duplicateRoute(serverId: number) {
+  async duplicateRoute(serverId: number, click: MouseEvent) {
     const server = this.servers.find(row => row.id === serverId);
-    const socket = server && !this.disposed ? await this.routing?.connect(server) : null;
+    const socket = server && !this.disposed ? await this.routing?.connect(server, click) : null;
     return { socket, routeObserver: this.routing?.routeObserver(serverId, !!socket) };
   }
 
-  private async connectServer(serverId: number): Promise<void> {
+  private async connectServer(serverId: number, click: MouseEvent): Promise<void> {
     const server = this.servers.find((s) => s.id === serverId);
     if (!server) return;
 
@@ -1352,7 +1352,7 @@ export class ServerList {
         ephemeralCredential = `${creds.privateKey}\n${creds.certificate}`;
       }
 
-      const direct = await this.routing?.connect(server);
+      const direct = await this.routing?.connect(server, click);
       if (this.disposed) { direct?.close(); return; }
       let connection: string | SessionSocket;
       if (direct) connection = direct;

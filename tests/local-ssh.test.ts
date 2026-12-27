@@ -113,7 +113,7 @@ describe('Local Agent and direct route bridges', () => {
   };
   type RouteIO = {
     frame: {
-      open(dial?: boolean, checkOnly?: boolean): Promise<{ permit: string; marker: string }>;
+      open(dial?: boolean, checkOnly?: boolean, click?: MouseEvent): Promise<{ permit: string; marker: string }>;
       channel(action: string, permit: string): MessagePort;
     };
     measurePair(entry: {id: number}): Promise<Sample>;
@@ -236,6 +236,75 @@ describe('Local Agent and direct route bridges', () => {
     }
   });
 
+  it('allows a native permission request on a genuine Connect click only, even after a silent skip', async () => {
+    vi.useFakeTimers();
+    const logs = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const click = { type: 'click', isTrusted: true } as MouseEvent;
+    const userActivation = { isActive: true };
+    const row = { id: 27, host: 'ssh.example.com', username: 'user', port: 22, auth_method: 'password',
+      route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+    vi.stubGlobal('location', { protocol: 'https:' });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+    try {
+      for (const scenario of ['denied', 'dismissed', 'untrusted', 'approved']) {
+        const lifetime = new AbortController();
+        const loopback = scenario === 'denied' ? 'denied' : 'prompt';
+        const query = async ({ name }: { name: string }) => ({
+          state: name === 'loopback-network' ? loopback : 'granted',
+        });
+        vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true, userActivation, permissions: { query } });
+        const probe = vi.fn(async () => {
+          if (scenario === 'dismissed') throw new TypeError('Failed to fetch');
+          const trusted = scenario === 'approved';
+          return new Response(null, { status: 204, headers: {
+            'X-CloudSSH-Local': 'embed-v1',
+            'X-CloudSSH-Features': trusted ? 'site-trust-v1 smart-route-v3' : 'site-trust-v1',
+            'X-CloudSSH-Route-Permit': trusted ? 'p'.repeat(43) : '',
+          } });
+        });
+        vi.stubGlobal('fetch', probe);
+        const routing = SmartRouting.create('test', () => [row], lifetime.signal, true)!;
+        const io = routing as unknown as RouteIO;
+        Object.assign(io.frame, { frame: { isConnected: true, remove() {} } });
+        const pairs = vi.spyOn(io, 'measurePair').mockResolvedValue({ local: 15, worker: 160, timedOut: false });
+        try {
+          await routing.refresh();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(await routing.connect(row)).toBeNull();
+          expect(await routing.connect(row, { ...click, isTrusted: false } as MouseEvent)).toBeNull();
+          userActivation.isActive = false;
+          expect(await routing.connect(row, click)).toBeNull();
+          userActivation.isActive = true;
+          expect(probe).not.toHaveBeenCalled();
+          expect(await routing.connect(row, click)).toBeNull();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(probe).toHaveBeenCalledTimes(scenario === 'denied' ? 0 : 1);
+          if (scenario !== 'denied') expect(probe).toHaveBeenCalledWith(`${LOCAL_ORIGIN}/`, expect.objectContaining({
+            method: 'HEAD', credentials: 'omit', redirect: 'error', cache: 'no-store',
+          }));
+          expect(pairs).toHaveBeenCalledTimes(scenario === 'approved' ? 1 : 0);
+          await vi.advanceTimersByTimeAsync(64000);
+          if (scenario === 'approved') {
+            expect(pairs).toHaveBeenCalledTimes(2); // continuing silently without the Local device UI
+            expect(io.quality.prefer(io.candidates.get(row.id)!.key)).toBe(true);
+          } else {
+            expect(await routing.connect(row, click)).toBeNull();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(probe).toHaveBeenCalledTimes(scenario === 'denied' ? 0 : 1);
+            expect(pairs).not.toHaveBeenCalled();
+          }
+        } finally {
+          lifetime.abort();
+          resetLocalAccess();
+        }
+      }
+    } finally {
+      logs.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('prioritizes the clicked candidate, shares probes, and never treats the cache as a permit', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true });
@@ -274,7 +343,7 @@ describe('Local Agent and direct route bridges', () => {
           const decision = routing.connect(rows[2]);
           complete({ local: 29, worker: 201, timedOut: false });
           expect(await decision).toBeNull();
-          expect(checks).toHaveBeenLastCalledWith(true);
+          expect(checks).toHaveBeenLastCalledWith(true, false, undefined);
           expect(pairs).toHaveBeenCalledTimes(5);
           if (debug) {
             expect(logs).toHaveBeenCalledWith('[CloudSSH route]', expect.objectContaining({
