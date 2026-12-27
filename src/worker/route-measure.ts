@@ -15,15 +15,22 @@ type Timings = { tcpMs: number; bannerMs: number; handlerMs: number };
 async function bounded<T>(
   remaining: number,
   run: (signal: AbortSignal) => Promise<T>,
-  parent?: AbortSignal
-): Promise<T | null> {
+  parent?: AbortSignal,
+  timedOut?: () => boolean
+): Promise<T | 'timeout' | null> {
   if (!Number.isSafeInteger(remaining) || remaining <= 0 || parent?.aborted) return null;
   const controller = new AbortController();
   const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
   const timer = setTimeout(() => controller.abort(), Math.min(remaining, BUDGET_MS));
   try {
-    const stopped = new Promise<null>((resolve) => {
-      signal.addEventListener('abort', () => resolve(null), { once: true });
+    const stopped = new Promise<'timeout' | null>((resolve) => {
+      // Only our own deadline is negative latency evidence. Rejected requests,
+      // invalid identification and disconnects are all inconclusive.
+      signal.addEventListener(
+        'abort',
+        () => resolve(controller.signal.aborted && timedOut?.() ? 'timeout' : null),
+        { once: true }
+      );
     });
     return await Promise.race([run(signal), stopped]);
   } catch {
@@ -38,7 +45,7 @@ async function bounded<T>(
 export async function measureWorkerRoute(
   env: Env,
   target: Target
-): Promise<{ tcpMs: number; bannerMs: number; relayMs: number } | null> {
+): Promise<{ tcpMs: number; bannerMs: number; relayMs: number } | 'timeout' | null> {
   const started = Date.now();
   return bounded(BUDGET_MS, async (signal) => {
     const id = env.SSH_SESSION.newUniqueId();
@@ -46,13 +53,15 @@ export async function measureWorkerRoute(
     const stub = locationHint ? env.SSH_SESSION.get(id, { locationHint }) : env.SSH_SESSION.get(id);
     const request = new Request(`https://internal${ROUTE_MEASURE_PATH}`, {
       method: 'POST',
-      headers: { 'x-route-deadline': String(started + BUDGET_MS) },
+      // Leave room to report the DO's verified timeout within the outer deadline.
+      headers: { 'x-route-deadline': String(started + BUDGET_MS - 300) },
       body: JSON.stringify({ host: target.host, port: target.port }),
       signal,
     });
     const response = await stub.fetch(request);
     if (!response.ok) return null;
-    const result = await response.json<Timings | null>();
+    const result = await response.json<Timings | 'timeout' | null>();
+    if (result === 'timeout') return 'timeout' as const;
     if (!result) return null;
     const { tcpMs, bannerMs, handlerMs } = result;
     const elapsed = Date.now() - started;
@@ -109,6 +118,7 @@ function isExcludedRouteIp(ip: string): boolean {
 export async function handleRouteMeasure(request: Request): Promise<Response> {
   const started = Date.now();
   const remaining = Number(request.headers.get('x-route-deadline')) - started;
+  let dialedAt: number | undefined;
   let socket: Socket | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
@@ -129,6 +139,7 @@ export async function handleRouteMeasure(request: Request): Promise<Response> {
         const { connect } = await import('cloudflare:sockets');
         signal.throwIfAborted();
         const dialed = Date.now();
+        dialedAt = dialed;
         socket = connect({ hostname: ip.includes(':') ? `[${ip}]` : ip, port });
         void socket.closed.catch(() => {});
         await socket.opened;
@@ -139,7 +150,10 @@ export async function handleRouteMeasure(request: Request): Promise<Response> {
         const finished = Date.now();
         return { tcpMs, bannerMs: finished - dialed, handlerMs: finished - started };
       },
-      request.signal
+      request.signal,
+      // A slow DO start, DNS timeout, policy rejection or aborted request
+      // must never count as a timeout on the validated public SSH endpoint.
+      () => dialedAt !== undefined && Date.now() - dialedAt >= 2000
     );
     return Response.json(result);
   } finally {

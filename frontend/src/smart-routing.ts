@@ -13,8 +13,20 @@ import type { ServerConfig } from './server-list';
 interface Candidate {
   id: number;
   key: string;
+  ordinal: number;
+  requestedUntil: number;
 }
 class RouteDenied extends Error {}
+class ProbeError extends Error {
+  constructor(readonly reason: 'local-permission' | 'component' | 'no-permit' | 'rate-limit') {
+    super();
+  }
+}
+function routeError(error: unknown) {
+  if (error instanceof ProbeError) return error.reason;
+  if (error instanceof RouteDenied) return 'denied';
+  return 'unavailable';
+}
 interface Issued {
   ticket: RouteTicket;
   keyType?: string;
@@ -72,7 +84,9 @@ function latency(sample?: RouteSample | null) {
     !Number.isFinite(sample.bannerMs) ||
     sample.tcpMs < 0 ||
     sample.tcpMs > sample.bannerMs ||
-    sample.bannerMs > 5000
+    sample.bannerMs > 5000 ||
+    !Number.isFinite(sample.relayMs ?? 0) ||
+    (sample.relayMs ?? 0) < 0
   )
     return null;
   return (sample.tcpMs + sample.bannerMs) / 2 + (sample.relayMs ?? 0);
@@ -88,14 +102,8 @@ class RouteFrame {
   // The iframe may outlive trust. Obtain a fresh, origin-bound permit on *each*
   // operation, even for warm quality data. Never send this permit to the Worker.
   async open(dial = false) {
-    if (
-      !(await canCheckLocalSilently()) ||
-      this.signal.aborted ||
-      document.hidden ||
-      !navigator.onLine
-    ) {
-      throw unavailable();
-    }
+    if (!(await canCheckLocalSilently())) throw new ProbeError('local-permission');
+    if (this.signal.aborted || document.hidden || !navigator.onLine) throw unavailable();
     const signal = AbortSignal.any([this.signal, AbortSignal.timeout(dial ? 1500 : 5000)]);
     const head = await fetch(`${LOCAL_ORIGIN}/`, {
       method: 'HEAD',
@@ -106,15 +114,17 @@ class RouteFrame {
       signal,
     });
     const permit = head.headers.get('X-CloudSSH-Route-Permit');
+    const features = head.headers.get('X-CloudSSH-Features')?.split(/\s+/) ?? [];
     if (
       head.status !== 204 ||
       head.headers.get('X-CloudSSH-Local') !== 'embed-v1' ||
-      !head.headers.get('X-CloudSSH-Features')?.split(/\s+/).includes('smart-route-v3') ||
+      !features.includes('smart-route-v3') ||
       !permit ||
       !/^[\w-]{43}$/.test(permit) ||
       signal.aborted
-    )
-      throw unavailable();
+    ) {
+      throw new ProbeError(features.includes('site-trust-v1') ? 'no-permit' : 'component');
+    }
     if (!this.frame?.isConnected) {
       this.opening ??= this.mount(signal).finally(() => {
         this.opening = undefined;
@@ -202,22 +212,25 @@ export class SmartRouting {
   private loaded: Promise<void>;
   private generation = 0;
   private network = 0;
-  private measuring = false;
+  private measuring?: { entry?: Candidate; done: Promise<void> };
+  private nextProbe = 0;
+  private ordinal = 0;
   private listed = false;
   private ready = false;
   private retry = 0;
   private sessions = new Set<BridgedLocalSocket>();
   private next = new Map<number, number>();
 
-  static create(scope: string, rows: () => ServerConfig[], signal: AbortSignal) {
+  static create(scope: string, rows: () => ServerConfig[], signal: AbortSignal, debug = false) {
     if (location.protocol !== 'https:' || !supportsLocalDevice() || !crypto.subtle) return;
-    return new SmartRouting(scope, rows, signal);
+    return new SmartRouting(scope, rows, signal, debug);
   }
 
   private constructor(
     scope: string,
     private rows: () => ServerConfig[],
-    private signal: AbortSignal
+    private signal: AbortSignal,
+    private readonly debug: boolean
   ) {
     this.frame = new RouteFrame(signal);
     this.loaded = hash(scope).then(async (digest) => {
@@ -252,6 +265,7 @@ export class SmartRouting {
     window.addEventListener(
       'cloudssh:site-trust-changed',
       () => {
+        this.network++;
         this.ready = false;
         this.retry = 0;
         this.next.clear();
@@ -288,7 +302,9 @@ export class SmartRouting {
         .map(async (row) => {
           const old = this.candidates.get(row.id);
           const key = await revision(row);
-          return old?.key === key ? old : { id: row.id, key };
+          return old?.key === key
+            ? old
+            : { id: row.id, key, ordinal: ++this.ordinal, requestedUntil: 0 };
         })
     );
     if (this.signal.aborted || generation !== this.generation) return;
@@ -318,82 +334,135 @@ export class SmartRouting {
     });
     if (!response.ok) {
       if ([401, 403, 409].includes(response.status)) throw new RouteDenied(t('routing.denied'));
+      if (response.status === 429) throw new ProbeError('rate-limit');
       throw unavailable();
     }
     return response.json();
   }
 
-  private async collectDue() {
+  // Do not log server IDs, target details, fingerprints, tokens, or caught errors.
+  private trace(
+    event: 'probe' | 'connect' | 'connected' | 'skip',
+    entry?: Candidate,
+    reason?: string,
+    local?: boolean
+  ) {
+    if (!this.debug) return;
+    const choice = entry && this.quality?.decision(entry.key);
+    console.info('[CloudSSH route]', {
+      event,
+      target: entry ? `#${entry.ordinal}` : undefined,
+      route: (local ?? choice?.prefer) ? 'local' : 'worker',
+      reason: reason ?? choice?.reason ?? 'not-ready',
+      ...(entry ? this.quality?.diagnostics(entry.key) : {}),
+    });
+  }
+
+  // All background and click-triggered observations share one queue, one
+  // in-flight pair and the same per-account and per-server rate limits.
+  private collectDue(clicked?: Candidate): Promise<void> | undefined {
     const quality = this.quality;
+    const now = Date.now();
     if (
       !quality ||
       !this.listed ||
       !this.candidates.size ||
-      this.measuring ||
       this.signal.aborted ||
       document.hidden ||
       !navigator.onLine ||
-      this.retry > Date.now()
+      this.retry > now
     )
       return;
-    const entry = [...this.candidates.values()]
-      .filter((entry) => quality.due(entry.key) && (this.next.get(entry.id) ?? 0) <= Date.now())
-      .sort((a, b) => this.rankServer(b.id) - this.rankServer(a.id))[0];
+    if (this.measuring) {
+      return this.measuring.entry === clicked ? this.measuring.done : undefined;
+    }
+    const due = (item: Candidate) => (this.next.get(item.id) ?? 0) <= now && quality.due(item.key);
+    if (clicked && !due(clicked)) return;
+    const entry =
+      clicked ??
+      [...this.candidates.values()]
+        .filter(due)
+        .sort((a, b) => this.rankServer(b, now) - this.rankServer(a, now))[0];
     // A warm cache still needs a live isolated transport, not an extra target probe.
     if (
       !entry &&
       (this.ready || ![...this.candidates.values()].some((item) => quality.prefer(item.key)))
     )
       return;
+    if (entry && now < this.nextProbe) return;
+    const done = this.collect(entry, quality).finally(() => {
+      this.measuring = undefined;
+    });
+    this.measuring = { entry, done };
+    return done;
+  }
+
+  private async collect(entry: Candidate | undefined, quality: RouteQuality) {
     const network = this.network;
-    this.measuring = true;
     let permit: string | undefined;
+    let attempted = false;
     try {
       permit = await this.frame.open();
+      if (network !== this.network || this.signal.aborted) return;
       this.ready = true;
       if (
         !entry ||
         !this.listed ||
-        this.signal.aborted ||
         document.hidden ||
+        !navigator.onLine ||
         this.candidates.get(entry.id) !== entry
       )
         return;
-      const [local, worker] = await this.measurePair(entry, permit);
-      if (!document.hidden && network === this.network && this.candidates.get(entry.id) === entry) {
-        quality.recordPair(entry.key, local, worker);
+      // Keep a rolling gap even if focus events, list reloads and clicks coincide.
+      this.nextProbe = Date.now() + 6100;
+      attempted = true;
+      const [local, worker, timedOut] = await this.measurePair(entry, permit);
+      if (
+        this.listed &&
+        !this.signal.aborted &&
+        !document.hidden &&
+        navigator.onLine &&
+        network === this.network &&
+        this.candidates.get(entry.id) === entry
+      ) {
+        quality.recordPair(entry.key, local, worker, timedOut);
+        this.trace('probe', entry);
       }
-    } catch {
+    } catch (error) {
+      if (this.signal.aborted || network !== this.network) return;
       if (!permit) {
         this.ready = false;
         this.retry = Date.now() + 60000;
       }
+      this.trace('skip', entry, routeError(error), false);
     } finally {
-      this.measuring = false;
-      if (entry && this.candidates.get(entry.id) === entry)
+      if (entry && attempted && network === this.network && this.candidates.get(entry.id) === entry)
         this.next.set(entry.id, Date.now() + 60000);
     }
   }
 
-  private rankServer(id: number) {
+  private rankServer(entry: Candidate, now: number) {
+    if (entry.requestedUntil > now) return 1e14 + entry.requestedUntil;
     return (
-      (document.getElementById(`card-${id}`) ? 1e13 : 0) +
-      (this.rows().find((item) => item.id === id)?.last_connected_at || 0)
+      (document.getElementById(`card-${entry.id}`) ? 1e13 : 0) +
+      (this.rows().find((item) => item.id === entry.id)?.last_connected_at || 0)
     );
   }
 
   private async measurePair(
     { id, key }: Candidate,
     permit: string
-  ): Promise<[number | null, number | null]> {
+  ): Promise<[number | null, number | null, boolean]> {
     const port = this.frame.channel('measure', permit);
-    let comparison: Promise<number | null> | undefined;
+    let comparison: Promise<number | 'timeout' | null> | undefined;
+    let finished = false;
     const local = await new Promise<number | null>((resolve, reject) => {
       const timer = setTimeout(() => {
-        port.close();
+        finish();
         resolve(null);
       }, 10500);
       const finish = () => {
+        finished = true;
         clearTimeout(timer);
         port.close();
       };
@@ -411,6 +480,8 @@ export class SmartRouting {
             const { ticket } = await this.api<Issued>(id, 'measure', { nonce: data.nonce });
             const row = this.rows().find((row) => row.id === id);
             if (
+              finished ||
+              !this.listed ||
               document.hidden ||
               !navigator.onLine ||
               this.candidates.get(id)?.key !== key ||
@@ -420,21 +491,23 @@ export class SmartRouting {
               throw unavailable();
             port.postMessage({ kind: 'ticket', ticket });
             const started = performance.now();
-            comparison = this.api<{ sample: RouteSample | null; processingMs: number }>(
-              id,
-              'measurePair',
-              { ticketId: ticket.signature }
-            )
-              .then(({ sample, processingMs }) => {
+            comparison = this.api<{
+              sample: RouteSample | null;
+              processingMs: number;
+              timedOut?: true;
+            }>(id, 'measurePair', { ticketId: ticket.signature })
+              .then(({ sample, processingMs, timedOut }) => {
+                if (!Number.isFinite(processingMs) || processingMs < 0) return null;
+                if (timedOut === true && sample === null) return 'timeout' as const;
                 const measured = latency(sample);
                 return measured === null
                   ? null
                   : measured + Math.max(0, performance.now() - started - processingMs);
               })
               .catch(() => null);
-          } catch {
+          } catch (error) {
             finish();
-            reject(unavailable());
+            reject(error);
           }
         } else {
           finish();
@@ -442,29 +515,62 @@ export class SmartRouting {
         }
       };
     });
-    return [local, comparison ? await comparison : null];
+    const worker = comparison ? await comparison : null;
+    return [local, worker === 'timeout' ? null : worker, worker === 'timeout'];
   }
 
   /** Only a failure before TCP/KEX may transparently select Worker. Never retry userauth. */
   async connect(row: ServerConfig): Promise<BridgedLocalSocket | null> {
     const entry = this.candidates.get(row.id);
-    if (
-      !entry ||
-      !this.listed ||
-      !eligible(row) ||
-      !this.ready ||
-      !this.quality?.prefer(entry.key) ||
-      entry.key !== (await revision(row))
-    )
+    const quality = this.quality;
+    if (!entry || !this.listed || !quality || !eligible(row)) {
+      const reason = isHostKeyFingerprint(row.route_fingerprint)
+        ? 'ineligible'
+        : 'missing-fingerprint';
+      this.trace('connect', entry, this.listed ? reason : 'not-ready', false);
       return null;
+    }
     const { id, key } = entry;
-    const withdrawn = () => this.signal.aborted || this.candidates.get(id) !== entry;
-    const permit = await this.frame.open(true).catch(() => null);
+    const network = this.network;
+    const withdrawn = () =>
+      this.signal.aborted || !this.listed || this.candidates.get(id) !== entry;
+    if (key !== (await revision(row)) || withdrawn()) {
+      this.trace('connect', entry, 'changed', false);
+      return null;
+    }
+    entry.requestedUntil = Date.now() + 4 * 60000;
+    if (!quality.prefer(key)) {
+      const pending = this.collectDue(entry);
+      if (pending && quality.canConfirm(key)) {
+        // Do not wait on a stalled frame/API, or on a different target.
+        await Promise.race([pending, new Promise<void>((resolve) => setTimeout(resolve, 1200))]);
+      }
+    }
+    if (withdrawn()) throw new RouteDenied(t('routing.denied'));
+    if (network !== this.network || !quality.prefer(key) || this.retry > Date.now()) {
+      this.trace(
+        'connect',
+        entry,
+        this.retry > Date.now() ? 'component-backoff' : undefined,
+        false
+      );
+      return null;
+    }
+    // A cached choice is not authority. Every dial still requires a fresh permit.
+    const permit = await this.frame.open(true).catch((error) => {
+      this.trace('connect', entry, routeError(error), false);
+      return null;
+    });
     if (withdrawn()) throw new RouteDenied(t('routing.denied'));
     if (!permit) {
       this.ready = false;
       return null;
     }
+    if (network !== this.network || !quality.prefer(key)) {
+      this.trace('connect', entry, 'recheck', false);
+      return null;
+    }
+    this.trace('connect', entry);
     const port = this.frame.channel('dial', permit);
     return new Promise((resolve, reject) => {
       let opened = false;
@@ -490,8 +596,12 @@ export class SmartRouting {
         port.postMessage({ kind: 'cancel' });
         done();
         release();
-        if (denied || withdrawn()) return reject(new RouteDenied(t('routing.denied')));
+        if (denied || withdrawn()) {
+          this.trace('skip', entry, 'identity-or-denied', true);
+          return reject(new RouteDenied(t('routing.denied')));
+        }
         this.quality?.failure(key, 'local');
+        this.trace('skip', entry, opened ? 'network-after-open' : 'network-fallback', opened);
         // After TCP has opened, leave a new login to an explicit user action.
         if (opened) reject(new Error(t('terminal.connectionError')));
         else resolve(null);
@@ -539,6 +649,7 @@ export class SmartRouting {
               { routeKey: key, agentToken, sessionId }
             );
             this.sessions.add(socket);
+            this.trace('connected', entry, 'direct', true);
             done();
             resolve(socket);
           } else stop(data.reason === 'identity' || data.kind !== 'failed');

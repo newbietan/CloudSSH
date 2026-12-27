@@ -466,6 +466,7 @@ export default {
           // 保留现有 /api/config 字段名以兼容已加载的前端。
           githubAuthRequired: isAuthRequired(env) || authMode === 'cf_access',
           sshSharingEnabled: true,
+          ...(env.DEBUG_MODE === 'true' ? { routeDebug: true } : {}),
           ...(rdpAssets && url.protocol === 'https:' ? { rdpEnabled: true } : {}),
           ...(rdpAssets?.peer && url.protocol === 'https:' && authMode !== 'anonymous' && env.RDP_AUTHORITY
             ? { rdpConnectorEnabled: true, ...(rdpAssets.connectorPreview ? { rdpConnectorPreview: true } : {}) } : {}),
@@ -542,8 +543,9 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
     if (!result.ok) return new Response(null, { status: result.status, headers });
     if (input.action === 'measurePair') {
       const target = await result.json<{host:string;port:number;locationHint?:string}>();
-      const sample = await measureWorkerRoute(env, target);
-      return Response.json({ sample, processingMs: Date.now() - receivedAt }, { headers });
+      const measured = await measureWorkerRoute(env, target);
+      const timing = measured === 'timeout' ? { sample: null, timedOut: true } : { sample: measured };
+      return Response.json({ ...timing, processingMs: Date.now() - receivedAt }, { headers });
     }
     const value = await result.json<Record<string, unknown>>();
     if (input.action === 'dial') value.idleMs = parseIdleTimeout(env.IDLE_TIMEOUT);

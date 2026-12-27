@@ -42,6 +42,25 @@ it('measures only a bounded SSH identification on the selected Worker leg, witho
     expect(write).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledOnce();
   }
+  vi.useFakeTimers();
+  try {
+    const close = vi.fn(async () => {});
+    connect.mockReturnValueOnce({
+      opened: new Promise(() => {}), closed: Promise.resolve(), close,
+    });
+    const slow = measureWorkerRoute(env, target);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await slow).toBe('timeout');
+    expect(close).toHaveBeenCalledOnce();
+    const stalled = { SSH_SESSION: {
+      newUniqueId: () => 'test', get: () => ({ fetch: () => new Promise(() => {}) }),
+    } } as unknown as Env;
+    const missing = measureWorkerRoute(stalled, target);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await missing).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 const binding = routeEncode(crypto.getRandomValues(new Uint8Array(64)));

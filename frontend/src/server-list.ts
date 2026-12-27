@@ -286,7 +286,7 @@ export class ServerList {
   ) {
     this.user = user;
     this.routing = SmartRouting.create(`${config.authMode}:${serverOwnerKey(user)}:${user.id}`,
-      () => this.servers, this.modalEvents.signal);
+      () => this.servers, this.modalEvents.signal, config.routeDebug === true);
     this.browserDevices = new BrowserDevices(this.modalEvents.signal, () => {
       this.currentPage = 1;
       this.renderServerGrid();

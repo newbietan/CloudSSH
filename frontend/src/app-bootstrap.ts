@@ -5,6 +5,7 @@ export interface AppConfig {
   githubAuthEnabled: boolean;
   githubAuthRequired: boolean;
   sshSharingEnabled?: boolean;
+  routeDebug?: boolean;
   rdpEnabled?: boolean;
   rdpConnectorEnabled?: boolean;
   rdpConnectorPreview?: boolean;

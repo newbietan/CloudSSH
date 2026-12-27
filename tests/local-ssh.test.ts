@@ -137,6 +137,67 @@ describe('Local Agent and direct route bridges', () => {
     }));
   });
 
+  it('prioritizes the clicked candidate, shares probes, and never treats the cache as a permit', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true });
+    vi.stubGlobal('location', { protocol: 'https:' });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+    const rows = [11, 12, 13].map(id => ({ id, host: `private-${id}.example.com`, port: 22,
+      username: 'sensitive-user', auth_method: 'password', route_fingerprint: `SHA256:${'A'.repeat(43)}`,
+    } as ServerConfig));
+    const logs = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      for (const debug of [false, true]) {
+        const lifetime = new AbortController();
+        const routing = SmartRouting.create('sensitive-account', () => rows, lifetime.signal, debug)!;
+        // Replace only the two I/O boundaries. Real ranking, clocks, quality and connect policy.
+        const io = routing as unknown as {
+          frame: { open(dial?: boolean): Promise<string> };
+          measurePair(entry: {id: number}): Promise<[number, number, boolean]>;
+        };
+        const checks = vi.spyOn(io.frame, 'open').mockImplementation(async dial => {
+          if (dial) throw new Error('secret-permit'); // trust withdrawn between probes and dial
+          return 'secret-permit';
+        });
+        const pairs = vi.spyOn(io, 'measurePair').mockResolvedValue([20, 200, false]);
+        try {
+          await routing.refresh();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(pairs.mock.calls.map(([entry]) => entry.id)).toEqual([11]);
+          expect(await routing.connect(rows[2])).toBeNull();
+          expect(pairs).toHaveBeenCalledOnce(); // no click bypass of global budget
+          await vi.advanceTimersByTimeAsync(8000);
+          expect(pairs.mock.calls.map(([entry]) => entry.id)).toEqual([11, 13]);
+          let complete!: (pair: [number, number, boolean]) => void;
+          const second = new Promise<[number, number, boolean]>(resolve => { complete = resolve; });
+          pairs.mockImplementation(async entry => entry.id === 13 ? second : [20, 200, false]);
+          await vi.advanceTimersByTimeAsync(64000);
+          expect(pairs.mock.calls.map(([entry]) => entry.id)).toEqual([11, 13, 12, 11, 13]);
+          const decision = routing.connect(rows[2]);
+          complete([29, 201, false]);
+          expect(await decision).toBeNull();
+          expect(checks).toHaveBeenLastCalledWith(true);
+          expect(pairs).toHaveBeenCalledTimes(5);
+          if (debug) {
+            expect(logs).toHaveBeenCalledWith('[CloudSSH route]', expect.objectContaining({
+              event: 'probe', route: 'local', localMs: 29, workerMs: 201, reason: 'clear-gain',
+            }));
+            expect(logs).toHaveBeenLastCalledWith('[CloudSSH route]', expect.objectContaining({
+              event: 'connect', route: 'worker', reason: 'unavailable',
+            }));
+            expect(JSON.stringify(logs.mock.calls)).not.toMatch(/secret|sensitive|private-|SHA256|serverId/);
+          } else expect(logs).not.toHaveBeenCalled();
+        } finally {
+          lifetime.abort();
+        }
+      }
+    } finally {
+      logs.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([false, true])('relays only cloud activity and clears it on drop or disposal (direct: %s)', direct => {
     const sockets: any[] = [];
     vi.stubGlobal('window', { location: { href: 'https://app.example/' } });
@@ -240,6 +301,26 @@ describe('RouteQuality', () => {
     expect(quality.prefer('a')).toBe(false);
   });
 
+  it('confirms clear gains in two independent rounds and requires reliable timeout evidence', () => {
+    for (const [index, local] of [20, 29, 20].entries()) {
+      quality.recordPair('fast', local, index === 1 ? 201 : 200);
+      quality.recordPair('fast', 21, 190); // repeated observation in the same minute
+      quality.recordPair('slow', 300, null, true);
+      quality.recordPair('timeout', local, null, true);
+      quality.recordPair('unknown', local, null);
+      quality.recordPair('mixed', local, index === 1 ? null : 200, index === 1);
+      expect(quality.prefer('fast')).toBe(index >= 1);
+      expect(quality.prefer('timeout')).toBe(index === 2);
+      expect(quality.prefer('mixed')).toBe(index === 2);
+      expect(quality.prefer('unknown')).toBe(false);
+      expect(quality.prefer('slow')).toBe(false);
+      vi.advanceTimersByTime(minute);
+    }
+    expect(quality.due('fast')).toBe(false);
+    expect(quality.due('unknown')).toBe(true);
+    expect(quality.diagnostics('timeout')).toMatchObject({ workerMs: null, workerTimeout: true });
+  });
+
   it('rejects small, jittery and unpaired wins; compares passive data only like-for-like', () => {
     for (const local of [40, 80, 40]) {
       quality.recordPair('small', 31, 40);
@@ -263,12 +344,18 @@ describe('RouteQuality', () => {
 
   it('immediately cools down local failures and requires fresh wins', () => {
     wins();
-    quality.recordPair('a', null, 100);
-    expect(quality.prefer('a')).toBe(false);
-    expect(quality.due('a')).toBe(false);
-    vi.advanceTimersByTime(30 * minute);
+    for (const wait of [1, 2, 4, 8, 15, 15]) {
+      quality.recordPair('a', null, 100);
+      expect(quality.prefer('a')).toBe(false);
+      quality.failure('a', 'local'); // duplicate failure does not compound backoff
+      vi.advanceTimersByTime(wait * minute - 1);
+      expect(quality.due('a')).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(quality.due('a')).toBe(true);
+    }
     wins();
     quality.failure('a', 'local');
+    expect(quality.diagnostics('a').retrySeconds).toBe(60);
     expect(quality.prefer('a')).toBe(false);
   });
 

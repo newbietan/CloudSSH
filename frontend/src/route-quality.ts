@@ -1,5 +1,5 @@
 type Route = 'local' | 'worker';
-type Pair = { at: number; local: number | null; worker: number | null };
+type Pair = { at: number; local: number | null; worker: number | null; workerTimeout?: true };
 type Reading<T = number> = { at: number; value: T };
 type Passive = {
   rtt: Reading<number | null>[];
@@ -14,6 +14,7 @@ type History = {
   worker: Passive;
   holdUntil: number;
   retryAt: number;
+  failures?: number;
 };
 
 const MINUTE = 60_000;
@@ -36,7 +37,7 @@ function fresh<T extends { at: number }>(items: T[], now: number) {
   return items.filter((item) => item.at <= now && now - item.at < TTL).slice(-WINDOW);
 }
 
-// Called only for windows with at least three successful measurements.
+// At least two paired probes or three passive observations.
 function statistics(values: number[]) {
   const sorted = [...values].sort((a, b) => a - b);
   const p50 = sorted[Math.ceil(values.length * 0.5) - 1];
@@ -51,50 +52,75 @@ function statistics(values: number[]) {
   return { p50, p90, jitter, cost: (2 * p50 + p90 + ewma) / 4 + jitter / 2 };
 }
 
-// Allow a few ms of timer noise, but never trade a worse tail for the median.
+// A few ms of extra variability must not erase a large absolute saving.
+// Cap jitter tolerance at 30ms even on much faster routes.
 function stable(local: ReturnType<typeof statistics>, worker: ReturnType<typeof statistics>) {
-  return local.jitter <= worker.jitter + 5 && local.p90 <= worker.p90 + 5;
+  const extra = Math.min(30, 5 + 0.15 * Math.max(0, worker.p50 - local.p50));
+  return local.jitter <= worker.jitter + extra && local.p90 <= worker.p90 + 5;
 }
 
-function qualifies(history: History, now: number) {
-  const pairs = fresh(history.pairs, now).filter((pair) => pair.at >= history.retryAt);
-  if (
-    pairs.length < 3 ||
-    !pairs
-      .slice(-3)
-      .every(
-        ({ local, worker }) =>
-          local !== null && worker !== null && local <= worker * 0.85 && worker - local >= 10
-      )
-  )
-    return false;
+function wins({ local, worker }: Pair, strong = false) {
+  return (
+    local !== null &&
+    worker !== null &&
+    (strong
+      ? local <= worker * 0.55 && worker - local >= 40
+      : local <= worker * 0.85 && worker - local >= 10)
+  );
+}
 
-  // Compare only simultaneous successes; timeouts affect reliability, not latency.
+function recentPairs(history: History, now: number) {
+  return fresh(history.pairs, now).filter((pair) => pair.at >= history.retryAt);
+}
+
+const worker = (reason: string) => ({ prefer: false, reason });
+const direct = (reason: string) => ({ prefer: true, reason });
+
+function evaluate(history: History, pairs: Pair[], now: number) {
+  if (pairs.length < 2) return worker('collecting');
+  // Two independent large wins are provisional. Ordinary gains still need
+  // three wins; an inconclusive older round should not veto newer evidence.
+  const fast = pairs.slice(-2).every((pair) => wins(pair, true));
+  const window = pairs.slice(fast ? -2 : -3);
+  if (!fast && window.length < 3) return worker('collecting');
   const localTimes: number[] = [];
   const workerTimes: number[] = [];
-  let reliability = 0;
-  for (const pair of pairs) {
-    if (pair.local !== null && pair.worker !== null) {
-      localTimes.push(pair.local);
-      workerTimes.push(pair.worker);
-    }
-    reliability += Number(pair.worker === null) - Number(pair.local === null);
+  let timeouts = 0;
+  for (const pair of window) {
+    if (pair.local === null) return worker('local-unavailable');
+    localTimes.push(pair.local);
+    if (pair.worker !== null) workerTimes.push(pair.worker);
+    else if (pair.workerTimeout === true) timeouts++;
+    else return worker('unpaired');
   }
+
   const local = statistics(localTimes);
-  const worker = statistics(workerTimes);
-  if (!stable(local, worker) || reliability < 0) return false;
-  // Score differences on a common scale. Savings saturate at a 65% latency
-  // improvement; tiny jitter fluctuations near zero should not dominate RTT.
-  const gain = (worker.cost - local.cost) / Math.max(1, worker.cost);
-  let lead =
-    40 * Math.min(1, gain / 0.65) +
-    (25 * (worker.jitter - local.jitter)) / Math.max(25, worker.jitter, local.jitter) +
-    (20 * reliability) / pairs.length;
+  let lead: number;
+  if (timeouts) {
+    // Only a Worker-confirmed probe deadline counts, never an API failure,
+    // invalid target, missing result or 429. No synthetic Worker latency.
+    if (
+      local.p90 > 150 ||
+      local.jitter > 20 ||
+      !window.every((pair) => pair.workerTimeout === true || wins(pair, true))
+    ) {
+      return worker('timeout-inconclusive');
+    }
+    lead = 30;
+  } else {
+    if (!window.every((pair) => wins(pair))) return worker('insufficient-gain');
+    const relay = statistics(workerTimes);
+    if (!stable(local, relay)) return worker('jitter-or-tail');
+    const gain = (relay.cost - local.cost) / Math.max(1, relay.cost);
+    lead =
+      40 * Math.min(1, gain / 0.65) +
+      (25 * (relay.jitter - local.jitter)) / Math.max(25, relay.jitter, local.jitter);
+  }
 
   // Passive evidence can veto or discount a win, never replace a probe or mix
   // SSH RTT with TCP/banner latency. Require three observations on BOTH paths.
   const running = (route: Route) => {
-    const rtt = fresh(history[route].rtt, now);
+    const rtt = fresh(history[route].rtt, now).filter((item) => item.at >= history.retryAt);
     const times = rtt.map((item) => item.value).filter((value) => value !== null);
     if (times.length < 3) return;
     return { ...statistics(times), success: times.length / rtt.length };
@@ -107,7 +133,7 @@ function qualifies(history: History, now: number) {
       localSSH.cost > workerSSH.cost + 5 ||
       localSSH.success < workerSSH.success
     )
-      return false;
+      return worker('ssh-quality');
     lead += 15 * (localSSH.success - workerSSH.success);
   }
   for (const direction of ['upload', 'download']) {
@@ -121,7 +147,9 @@ function qualifies(history: History, now: number) {
       lead -= 30 * Math.max(0, 1 - statistics(localRates).p50 / statistics(workerRates).p50);
     }
   }
-  return lead >= 8;
+  if (lead < 8) return worker('quality-margin');
+  if (timeouts) return direct('worker-timeout');
+  return direct(fast ? 'clear-gain' : 'consistent-gain');
 }
 
 /** Scope and keys must be opaque site/account and server-revision identifiers. */
@@ -167,6 +195,12 @@ export class RouteQuality {
             if (this.reset || removed || expired || row.network !== this.network) {
               store.delete(row.key);
             } else {
+              // Old versions imposed a fixed 30-minute delay after just one miss.
+              if (row.failures === undefined && row.retryAt > now) {
+                row.retryAt = Math.max(0, row.retryAt - HOLD + MINUTE);
+                row.failures = 1;
+                store.put(row);
+              }
               this.entries.set(row.key, row);
             }
           }
@@ -214,6 +248,7 @@ export class RouteQuality {
             pairs: [],
             holdUntil: 0,
             retryAt: 0,
+            failures: 0,
             local: { rtt: [], rates: [] },
             worker: { rtt: [], rates: [] },
           };
@@ -225,43 +260,105 @@ export class RouteQuality {
     store?.put(history);
   }
 
-  prefer(key: string): boolean {
+  decision(key: string) {
     const history = this.entries.get(key);
-    if (!history || this.disposed || globalThis.navigator?.onLine === false) return false;
     const now = Date.now();
+    if (this.disposed || globalThis.navigator?.onLine === false) return worker('offline');
+    if (!history || history.updated > now) return worker('collecting');
+    if (now < history.retryAt) return worker('local-backoff');
+    if (now < history.holdUntil) return direct('stable-hold');
+    return evaluate(history, recentPairs(history, now), now);
+  }
+
+  prefer(key: string): boolean {
+    return this.decision(key).prefer;
+  }
+
+  // Waiting for an in-flight observation is only useful if it could change
+  // this connection's route. Never delay a cold first connection for a probe.
+  canConfirm(key: string): boolean {
+    const history = this.entries.get(key);
+    if (!history) return false;
+    const pairs = recentPairs(history, Date.now());
+    const last = pairs.at(-1);
     return (
-      now >= history.updated &&
-      now >= history.retryAt &&
-      (now < history.holdUntil || qualifies(history, now))
+      !!last &&
+      (wins(last, true) || (pairs.length >= 2 && (wins(last) || last.workerTimeout === true)))
     );
   }
 
-  // Scheduling remains with the caller. Bootstrap at one-minute intervals,
-  // then probe at most once per 15 minutes, even if neither path wins.
+  // Called only for diagnostic logging. Never expose the cache key, target or credentials.
+  diagnostics(key: string) {
+    const history = this.entries.get(key);
+    const now = Date.now();
+    const last = history?.pairs.at(-1);
+    const ms = (n?: number | null) => (n == null ? null : Math.round(n));
+    return {
+      samples: history ? recentPairs(history, now).length : 0,
+      localMs: ms(last?.local),
+      workerMs: ms(last?.worker),
+      workerTimeout: last?.workerTimeout === true,
+      retrySeconds: Math.max(0, Math.ceil(((history?.retryAt ?? 0) - now) / 1000)),
+    };
+  }
+
   due(key: string): boolean {
     if (this.disposed || globalThis.navigator?.onLine === false) return false;
     const history = this.entries.get(key);
     const now = Date.now();
     if (!history || history.updated > now) return true;
     if (now < history.retryAt) return false;
-    const pairs = fresh(history.pairs, now).filter((pair) => pair.at >= history.retryAt);
-    return (
-      !pairs.length || now - pairs[pairs.length - 1].at >= (pairs.length < 3 ? 1 : 15) * MINUTE
+    const pairs = recentPairs(history, now);
+    if (!pairs.length) return true;
+    const elapsed = now - pairs[pairs.length - 1].at;
+    if (elapsed < MINUTE) return false;
+    if (pairs.length < 3) return true;
+
+    // Don't turn one inconclusive round into a 15-minute lockout. Bound
+    // retries on repeatedly noisy links without changing the account budget.
+    const last = pairs.slice(-3);
+    const clearWorker = last.every(
+      (pair) => pair.local !== null && pair.worker !== null && !wins(pair)
     );
+    const clearLocal = last.every((pair) => wins(pair)) && evaluate(history, pairs, now).prefer;
+    if (clearWorker || clearLocal) return elapsed >= 15 * MINUTE;
+    return elapsed >= (pairs.length < 6 ? 1 : 5) * MINUTE;
   }
 
-  recordPair(key: string, local: number | null, worker: number | null): void {
+  private backoff(history: History, now: number) {
+    history.holdUntil = 0;
+    if (now < history.retryAt) return; // duplicate failure notifications
+    history.failures = Math.min(5, (history.failures ?? 0) + 1);
+    history.retryAt = now + Math.min(15, 2 ** (history.failures - 1)) * MINUTE;
+  }
+
+  recordPair(
+    key: string,
+    local: number | null,
+    worker: number | null,
+    workerTimeout = false
+  ): void {
     if ([local, worker].some((ms) => ms !== null && (!Number.isFinite(ms) || ms < 0))) return;
     const last = this.entries.get(key)?.pairs.at(-1);
     const elapsed = last ? Date.now() - last.at : MINUTE;
     if (local !== null && elapsed >= 0 && elapsed < MINUTE) return;
-    const preferred = this.prefer(key);
     this.update(key, (history, now) => {
-      history.pairs = fresh([...history.pairs, { at: now, local, worker }], now);
+      const pair: Pair = { at: now, local, worker };
+      if (worker === null && workerTimeout) pair.workerTimeout = true;
+      history.pairs = fresh([...history.pairs, pair], now);
       if (local === null) {
-        history.holdUntil = 0;
-        history.retryAt = now + HOLD;
-      } else if (!preferred && qualifies(history, now)) {
+        this.backoff(history, now);
+        return;
+      }
+      if (now < history.retryAt) return;
+      history.failures = 0;
+      const pairs = recentPairs(history, now);
+      if (
+        pairs.length >= 3 &&
+        now >= history.holdUntil &&
+        pairs.slice(-3).every((p) => wins(p)) &&
+        evaluate(history, pairs, now).prefer
+      ) {
         history.holdUntil = now + HOLD;
       }
     });
@@ -277,10 +374,7 @@ export class RouteQuality {
   failure(key: string, route: Route): void {
     this.update(key, (history, now) => {
       history[route].rtt = fresh([...history[route].rtt, { at: now, value: null }], now);
-      if (route === 'local') {
-        history.holdUntil = 0;
-        history.retryAt = now + HOLD;
-      }
+      if (route === 'local') this.backoff(history, now);
     });
   }
 
