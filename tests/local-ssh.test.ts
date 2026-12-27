@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localAddress, LOCAL_ORIGIN } from '../src/local-protocol';
+import { canCheckLocalSilently, localDeviceReady, resetLocalAccess } from '../frontend/src/local-access';
 import { localUpdateState, supportsLocalDevice } from '../frontend/src/local-platform';
 import { RouteQuality } from '../frontend/src/route-quality';
 import { LocalAgentClient } from '../frontend/src/agent/local-agent-client';
@@ -98,7 +99,10 @@ describe('CloudSSH Local address selection', () => {
 });
 
 describe('Local Agent and direct route bridges', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    resetLocalAccess();
+    vi.unstubAllGlobals();
+  });
 
   type Sample = {
     local: number;
@@ -152,6 +156,84 @@ describe('Local Agent and direct route bridges', () => {
     expect(probe).toHaveBeenCalledWith(`${LOCAL_ORIGIN}/`, expect.objectContaining({
       method: 'HEAD', credentials: 'omit', redirect: 'error',
     }));
+  });
+
+  it('rechecks a confirmed Local UI despite split permission disagreement, never on a stale hint', async () => {
+    vi.useFakeTimers();
+    const lifetime = new AbortController();
+    const logs = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const status = (state: PermissionState) => Object.assign(new EventTarget(), { state });
+    const loopback = status('prompt');
+    const legacy = status('granted');
+    const lan = status('granted');
+    const names = new Map([['loopback-network', loopback], ['local-network-access', legacy], ['local-network', lan]]);
+    const query = async ({ name }: { name: string }) => {
+      const item = names.get(name);
+      if (!item) throw new TypeError('unsupported');
+      return item;
+    };
+    const seen = new Map([['cloudssh_local_seen', 'true']]);
+    vi.stubGlobal('sessionStorage', {
+      getItem: (k: string) => seen.get(k), setItem: (k: string, v: string) => seen.set(k, v),
+      removeItem: (k: string) => seen.delete(k),
+    });
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true, permissions: { query } });
+    vi.stubGlobal('location', { protocol: 'https:' });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+    const row = { id: 27, host: 'ssh.example.com', username: 'user', port: 22, auth_method: 'password',
+      route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+    const probe = vi.fn(async () => new Response(null, { status: 204, headers: {
+      'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Features': 'site-trust-v1',
+    } }));
+    vi.stubGlobal('fetch', probe);
+    const routing = SmartRouting.create('test', () => [row], lifetime.signal, true)!;
+    try {
+      await routing.refresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(probe).not.toHaveBeenCalled(); // prompt / granted / granted plus a prior tab hint
+      expect(logs).toHaveBeenLastCalledWith('[CloudSSH route]', expect.objectContaining({
+        reason: 'loopback-network-prompt', retrySeconds: 60,
+      }));
+      localDeviceReady();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(probe).toHaveBeenCalledExactlyOnceWith(`${LOCAL_ORIGIN}/`, expect.objectContaining({
+        method: 'HEAD', credentials: 'omit', redirect: 'error', cache: 'no-store',
+      }));
+      expect(logs).toHaveBeenLastCalledWith('[CloudSSH route]', expect.objectContaining({ reason: 'no-permit' }));
+      expect(await routing.connect(row)).toBeNull(); // readiness is never a site grant
+      expect(probe).toHaveBeenCalledOnce();
+      loopback.state = 'denied';
+      loopback.dispatchEvent(new Event('change'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(probe).toHaveBeenCalledOnce();
+      expect(logs).toHaveBeenLastCalledWith('[CloudSSH route]', expect.objectContaining({ reason: 'loopback-network-denied' }));
+      loopback.state = 'prompt';
+      expect(await canCheckLocalSilently()).toBe(false);
+      localDeviceReady();
+      legacy.state = 'denied';
+      expect(await canCheckLocalSilently()).toBe(false);
+      legacy.state = 'granted';
+      expect(await canCheckLocalSilently()).toBe(false);
+      loopback.state = 'granted';
+      loopback.dispatchEvent(new Event('change'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(probe).toHaveBeenCalledTimes(2); // permission grant wakes the queue immediately
+      lifetime.abort();
+      loopback.state = 'prompt';
+      localDeviceReady();
+      expect(await canCheckLocalSilently()).toBe(true);
+      lan.state = 'denied';
+      expect(await canCheckLocalSilently()).toBe(false);
+      names.clear();
+      expect(await canCheckLocalSilently()).toBe(false);
+      localDeviceReady();
+      expect(await canCheckLocalSilently()).toBe(true); // no Permissions API
+    } finally {
+      lifetime.abort();
+      logs.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('prioritizes the clicked candidate, shares probes, and never treats the cache as a permit', async () => {

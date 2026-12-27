@@ -4,6 +4,7 @@ import {
   type LocalBridgeToParent,
 } from '../../src/local-protocol';
 import { getLocale, localizedElement, onLocaleChange, t, type TranslationKey } from './i18n';
+import { canCheckLocalSilently, localDeviceReady, probeLocal, resetLocalAccess } from './local-access';
 import { localFailureKey, type LocalExecResult, type SessionSocket } from './local-session';
 import { beginLocalSetup, localSiteControl, readLocalSite, returningFromLocalSetup } from './local-trust-guide';
 import { createModalHeader } from './modal-ui';
@@ -20,21 +21,6 @@ const targets = [
   ['linux-amd64', 'Linux · x64'], ['linux-arm64', 'Linux · ARM64'],
 ];
 const repo = 'https://github.com/newbietan/CloudSSH';
-
-// A background request must never be the operation that asks for local-network
-// access. On engines without a queryable permission, reuse a successful check
-// from the ordinary Local UI in this tab. This hint cannot authorize a socket.
-let observedLocal = false;
-export async function canCheckLocalSilently(): Promise<boolean> {
-  for (const name of ['loopback-network', 'local-network-access', 'local-network']) {
-    try {
-      const access = await navigator.permissions.query({ name: name as PermissionName });
-      return access.state === 'granted';
-    } catch { /* unsupported permission name */ }
-  }
-  if (observedLocal) return true;
-  try { return sessionStorage.getItem('cloudssh_local_seen') === 'true'; } catch { return false; }
-}
 
 export interface BridgedLocalSession {
   sessionId: string;
@@ -57,6 +43,7 @@ export interface LocalDeviceMount {
 let localSessionHandler: ((session: BridgedLocalSession) => void) | null = null;
 
 export function registerLocalSessionHandler(handler: typeof localSessionHandler): void {
+  if (!handler) resetLocalAccess();
   localSessionHandler = handler;
 }
 
@@ -250,13 +237,6 @@ export class BridgedLocalSocket implements SessionSocket {
   }
 }
 
-function probeLocal(signal: AbortSignal) {
-  return fetch(`${LOCAL_ORIGIN}/`, {
-    method: 'HEAD', credentials: 'omit', cache: 'no-store', redirect: 'error',
-    referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
-  });
-}
-
 // Reloading after setup closes Add Server. If cards are off, finish just the
 // explicit setup in this tab without mounting a frame or asking for permission.
 export function resumeLocalSetup(signal: AbortSignal) {
@@ -273,7 +253,7 @@ export function resumeLocalSetup(signal: AbortSignal) {
         return;
       }
       if (signal.aborted || document.hidden) return;
-      const { headers, status } = await probeLocal(signal);
+      const { headers, status } = await probeLocal(AbortSignal.any([signal, AbortSignal.timeout(6000)]));
       control.update(status === 204 && localUpdateState(headers, __LOCAL_BUILD__) !== 'required'
         ? readLocalSite(headers) : null);
     } catch {
@@ -452,6 +432,7 @@ export function mountLocalDevice(
     const setupKey = install ? 'local.installTitle' : 'local.updateAvailable';
     setup.dataset.i18n = setupKey;
     setup.textContent = t(setupKey);
+    if (ready) localDeviceReady();
     siteControl.update(ready ? site : null);
     if (install) {
       options.onCardsEmpty?.(true);
@@ -568,15 +549,13 @@ export function mountLocalDevice(
       content.replaceChildren();
     }
     try {
-      const response = await probeLocal(signal);
+      const response = await probeLocal(AbortSignal.any([signal, AbortSignal.timeout(6000)]));
       if (signal.aborted) return;
       const mode = response.headers.get('X-CloudSSH-Local');
       if (response.status !== 204 || (mode !== 'embed-v1' && mode !== 'standalone')) {
         unavailable('local.notDetected');
         return;
       }
-      observedLocal = true;
-      try { sessionStorage.setItem('cloudssh_local_seen', 'true'); } catch { /* tab memory only */ }
       const state = localUpdateState(response.headers, __LOCAL_BUILD__);
       if (state === 'required') {
         unavailable('local.update');

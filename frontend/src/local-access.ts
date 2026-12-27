@@ -1,0 +1,115 @@
+import { LOCAL_ORIGIN } from '../../src/local-protocol';
+
+// Only the ordinary Local UI can establish evidence in this document. This is
+// never a site grant, a cached permit, or permission to open an SSH connection.
+const seenKey = 'cloudssh_local_seen';
+let observed = false;
+const watched = new Map<string, PermissionStatus>();
+
+function forgetObservation() {
+  observed = false;
+  try {
+    sessionStorage.removeItem(seenKey);
+  } catch {
+    // Storage is optional.
+  }
+}
+
+export function localDeviceReady() {
+  if (observed) return;
+  observed = true;
+  try {
+    sessionStorage.setItem(seenKey, 'true');
+  } catch {
+    // Evidence is still available to this document.
+  }
+  window.dispatchEvent(new Event('cloudssh:local-device-ready'));
+}
+
+function permissionChanged() {
+  forgetObservation();
+  window.dispatchEvent(new Event('cloudssh:local-permission-changed'));
+}
+
+export function resetLocalAccess() {
+  for (const status of watched.values()) status.removeEventListener('change', permissionChanged);
+  watched.clear();
+  forgetObservation();
+}
+
+type NetworkPermission = 'loopback-network' | 'local-network-access' | 'local-network';
+export type LocalAccessBlock = `${NetworkPermission}-${'prompt' | 'denied'}` | 'local-permission';
+
+async function permission(name: NetworkPermission): Promise<PermissionState | undefined> {
+  let status: PermissionStatus;
+  try {
+    status = await navigator.permissions.query({ name: name as PermissionName });
+  } catch {
+    return undefined; // Not all engines recognize these names.
+  }
+  // Keep one listener per supported name, but re-query before every operation.
+  if (!watched.has(name) && typeof status.addEventListener === 'function') {
+    watched.set(name, status);
+    status.addEventListener('change', permissionChanged);
+  }
+  if (status.state === 'granted' || status.state === 'prompt') return status.state;
+  forgetObservation();
+  return 'denied';
+}
+
+// Only fixed diagnostics leave this module; never expose a PermissionStatus or an error.
+export async function localAccessBlock(): Promise<LocalAccessBlock | null> {
+  const loopback = await permission('loopback-network');
+  if (loopback === 'granted') return null;
+  if (loopback === 'denied') return 'loopback-network-denied';
+  if (loopback === 'prompt') {
+    // Some browsers expose the split permission before they enforce it. A
+    // broader grant alone is NOT enough: split-permission browsers can have
+    // the very same states while actually blocking 127.0.0.1. Never use a
+    // previous page's hint here, or let LAN permission override a denial.
+    if (!observed) return 'loopback-network-prompt';
+    const legacy = await permission('local-network-access');
+    if (legacy === 'denied') return 'local-network-access-denied';
+    if (legacy !== 'granted') return 'loopback-network-prompt';
+    if ((await permission('local-network')) === 'denied') return 'local-network-denied';
+    return observed ? null : 'loopback-network-prompt';
+  }
+  for (const name of ['local-network-access', 'local-network'] as const) {
+    const state = await permission(name);
+    if (state !== undefined) return state === 'granted' ? null : `${name}-${state}`;
+  }
+  // Only engines with no queryable name can reuse an ordinary check from
+  // earlier in this tab. This cannot turn a queryable prompt into a grant.
+  if (observed) return null;
+  try {
+    if (sessionStorage.getItem(seenKey) === 'true') return null;
+  } catch {
+    // Storage is optional.
+  }
+  return 'local-permission';
+}
+
+export async function canCheckLocalSilently() {
+  return (await localAccessBlock()) === null;
+}
+
+/** Fixed, credentialless HEAD for both ordinary setup and silent rechecks. */
+export async function probeLocal(signal: AbortSignal) {
+  try {
+    const response = await fetch(`${LOCAL_ORIGIN}/`, {
+      method: 'HEAD',
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      signal,
+    });
+    if (response.status !== 204 || response.headers.get('X-CloudSSH-Local') !== 'embed-v1') {
+      forgetObservation();
+    }
+    return response;
+  } catch (error) {
+    if (!signal.aborted || signal.reason?.name === 'TimeoutError') forgetObservation();
+    throw error;
+  }
+}

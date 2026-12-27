@@ -5,8 +5,9 @@ import { type RouteBox, routeDecode, routeEncode } from '../../src/route-auth';
 import type { RouteSample, RouteTarget, RouteTicket } from '../../src/route-protocol';
 import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
 import { t } from './i18n';
+import { type LocalAccessBlock, localAccessBlock, probeLocal } from './local-access';
 import { supportsLocalDevice } from './local-platform';
-import { BridgedLocalSocket, canCheckLocalSilently } from './local-setup';
+import { BridgedLocalSocket } from './local-setup';
 import { RouteQuality } from './route-quality';
 import type { ServerConfig } from './server-list';
 
@@ -18,7 +19,7 @@ interface Candidate {
 }
 class RouteDenied extends Error {}
 class ProbeError extends Error {
-  constructor(readonly reason: 'local-permission' | 'component' | 'no-permit' | 'rate-limit') {
+  constructor(readonly reason: LocalAccessBlock | 'component' | 'no-permit' | 'rate-limit') {
     super();
   }
 }
@@ -116,17 +117,11 @@ class RouteFrame {
   // The iframe may outlive trust. Obtain a fresh, origin-bound permit on *each*
   // operation, even for warm quality data. Never send this permit to the Worker.
   async open(dial = false, checkOnly = false) {
-    if (!(await canCheckLocalSilently())) throw new ProbeError('local-permission');
+    const blocked = await localAccessBlock();
+    if (blocked) throw new ProbeError(blocked);
     if (this.signal.aborted || document.hidden || !navigator.onLine) throw unavailable();
     const signal = AbortSignal.any([this.signal, AbortSignal.timeout(dial ? 1500 : 5000)]);
-    const head = await fetch(`${LOCAL_ORIGIN}/`, {
-      method: 'HEAD',
-      credentials: 'omit',
-      cache: 'no-store',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer',
-      signal,
-    });
+    const head = await probeLocal(signal);
     const permit = head.headers.get('X-CloudSSH-Route-Permit');
     const features = head.headers.get('X-CloudSSH-Features')?.split(/\s+/) ?? [];
     if (
@@ -282,10 +277,23 @@ export class SmartRouting {
     window.addEventListener('offline', resume, { signal });
     window.addEventListener('focus', resume, { signal });
     window.addEventListener('pageshow', resume, { signal });
+    const recheck = (event: Event) => {
+      this.changed(
+        event.type === 'cloudssh:site-trust-changed' ? 'trust-changed' : 'permission-changed'
+      );
+      void this.collectDue();
+    };
+    window.addEventListener('cloudssh:site-trust-changed', recheck, { signal });
+    window.addEventListener('cloudssh:local-permission-changed', recheck, { signal });
     window.addEventListener(
-      'cloudssh:site-trust-changed',
-      () => {
-        this.changed('trust-changed');
+      'cloudssh:local-device-ready',
+      async () => {
+        // A permission query already in flight may just be about to set the
+        // component cooldown. Only release that cooldown, never a target budget.
+        await this.measuring?.done;
+        if (!this.retry || signal.aborted) return;
+        this.retry = 0;
+        this.lastCheck = -Infinity;
         void this.collectDue();
       },
       { signal }
@@ -392,12 +400,18 @@ export class SmartRouting {
   ) {
     if (!this.debug) return;
     const choice = entry && this.quality?.decision(entry.key);
+    const timing = entry && this.quality?.diagnostics(entry.key);
+    if (timing)
+      timing.retrySeconds = Math.max(
+        timing.retrySeconds,
+        Math.ceil((this.retry - Date.now()) / 1000)
+      );
     console.info('[CloudSSH route]', {
       event,
       target: entry ? `#${entry.ordinal}` : undefined,
       route: (local ?? choice?.prefer) ? 'local' : 'worker',
       reason: reason ?? choice?.reason ?? 'not-ready',
-      ...(entry ? this.quality?.diagnostics(entry.key) : {}),
+      ...timing,
     });
   }
 
