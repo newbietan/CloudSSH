@@ -33,6 +33,7 @@ import { ShareManager } from './share-manager';
 import type { SSHHostInfo } from './terminal';
 import type { SessionSocket } from './local-session';
 import { SmartRouting } from './smart-routing';
+import { updateRoutePicker } from './route-picker';
 import { confirmAction, notify } from './ui-feedback';
 import {
   formatCompactTimestamp,
@@ -287,6 +288,8 @@ export class ServerList {
     this.user = user;
     this.routing = SmartRouting.create(`${config.authMode}:${serverOwnerKey(user)}:${user.id}`,
       () => this.servers, this.modalEvents.signal, config.routeDebug === true);
+    const routing = this.routing;
+    if (routing) routing.onUpdate = id => updateRoutePicker(routing, id);
     this.browserDevices = new BrowserDevices(this.modalEvents.signal, () => {
       this.currentPage = 1;
       this.renderServerGrid();
@@ -952,9 +955,14 @@ export class ServerList {
         continue;
       }
       const server = entry.row;
-      document
-        .getElementById(`connect-${server.id}`)
-        ?.addEventListener('click', event => this.connectServer(server.id, event));
+      const connect = document.getElementById(`connect-${server.id}`);
+      connect?.addEventListener('click', event => this.connectServer(server.id, event));
+      if (this.routing) {
+        const hint = () => this.routing?.prioritize(server.id);
+        connect?.addEventListener('pointerenter', hint);
+        connect?.addEventListener('focus', hint);
+        updateRoutePicker(this.routing, server.id);
+      }
       document
         .getElementById(`clone-${server.id}`)
         ?.addEventListener('click', () => this.showModal('clone', server));
@@ -1290,6 +1298,7 @@ export class ServerList {
             <span class="text-dim">${t('server.lastConnected')}</span>
             <span class="text-on-surface min-w-0 truncate" title="${this.escapeAttr(lastConnectedTitle)}">${this.escapeHtml(lastConnectedText)}</span>
           </div>
+          ${this.routing ? `<div id="route-picker-${server.id}" class="items-center justify-between gap-2 min-w-0" hidden></div>` : ''}
           ${expiryMarkup}
           ${tagMarkup}
         </div>

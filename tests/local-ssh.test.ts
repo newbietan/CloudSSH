@@ -116,7 +116,7 @@ describe('Local Agent and direct route bridges', () => {
       open(dial?: boolean, checkOnly?: boolean, click?: MouseEvent): Promise<{ permit: string; marker: string }>;
       channel(action: string, permit: string): MessagePort;
     };
-    measurePair(entry: {id: number}): Promise<Sample>;
+    measurePair(entry: {id: number}, permit: string, progress: { localDone: boolean }): Promise<Sample>;
     quality: RouteQuality;
     candidates: Map<number, { key: string }>;
   };
@@ -247,16 +247,22 @@ describe('Local Agent and direct route bridges', () => {
     vi.stubGlobal('window', new EventTarget());
     vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
     try {
-      for (const scenario of ['denied', 'dismissed', 'untrusted', 'approved']) {
+      for (const scenario of ['denied', 'dismissed', 'untrusted', 'approved', 'grant-on-click']) {
         const lifetime = new AbortController();
-        const loopback = scenario === 'denied' ? 'denied' : 'prompt';
-        const query = async ({ name }: { name: string }) => ({
-          state: name === 'loopback-network' ? loopback : 'granted',
+        const loopback = Object.assign(new EventTarget(), {
+          state: scenario === 'denied' ? 'denied' : 'prompt',
         });
+        const query = async ({ name }: { name: string }) =>
+          name === 'loopback-network' ? loopback : { state: 'granted' };
         vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true, userActivation, permissions: { query } });
+        const granted = scenario === 'grant-on-click';
         const probe = vi.fn(async () => {
           if (scenario === 'dismissed') throw new TypeError('Failed to fetch');
-          const trusted = scenario === 'approved';
+          const trusted = scenario === 'approved' || (granted && loopback.state === 'prompt');
+          if (granted && trusted) {
+            loopback.state = 'granted';
+            loopback.dispatchEvent(new Event('change'));
+          }
           return new Response(null, { status: 204, headers: {
             'X-CloudSSH-Local': 'embed-v1',
             'X-CloudSSH-Features': trusted ? 'site-trust-v1 smart-route-v3' : 'site-trust-v1',
@@ -267,7 +273,9 @@ describe('Local Agent and direct route bridges', () => {
         const routing = SmartRouting.create('test', () => [row], lifetime.signal, true)!;
         const io = routing as unknown as RouteIO;
         Object.assign(io.frame, { frame: { isConnected: true, remove() {} } });
-        const pairs = vi.spyOn(io, 'measurePair').mockResolvedValue({ local: 15, worker: 160, timedOut: false });
+        const pairs = vi.spyOn(io, 'measurePair').mockResolvedValue({
+          local: 62, worker: granted ? 2283 : 160, timedOut: false,
+        });
         try {
           await routing.refresh();
           await vi.advanceTimersByTimeAsync(0);
@@ -279,6 +287,19 @@ describe('Local Agent and direct route bridges', () => {
           expect(probe).not.toHaveBeenCalled();
           expect(await routing.connect(row, click)).toBeNull();
           await vi.advanceTimersByTimeAsync(0);
+          if (granted) {
+            // Permission changed mid-HEAD. The SAME click got the first win,
+            // then had to obtain another permit; revocation blocked the dial.
+            expect(pairs).toHaveBeenCalledOnce();
+            expect(probe).toHaveBeenCalledTimes(2);
+            expect(logs).toHaveBeenCalledWith('[CloudSSH route]', expect.objectContaining({
+              event: 'probe', route: 'local', samples: 1, reason: 'first-gain',
+            }));
+            expect(logs).toHaveBeenLastCalledWith('[CloudSSH route]', expect.objectContaining({
+              event: 'connect', route: 'worker', reason: 'no-permit',
+            }));
+            continue;
+          }
           expect(probe).toHaveBeenCalledTimes(scenario === 'denied' ? 0 : 1);
           if (scenario !== 'denied') expect(probe).toHaveBeenCalledWith(`${LOCAL_ORIGIN}/`, expect.objectContaining({
             method: 'HEAD', credentials: 'omit', redirect: 'error', cache: 'no-store',
@@ -305,6 +326,259 @@ describe('Local Agent and direct route bridges', () => {
     }
   });
 
+  it.each([
+    { relay: 2283, local: 62, direct: true, deadline: 2283 },
+    { relay: 6000, local: 62, direct: false, deadline: 4200 },
+    { relay: 2283, local: 250, direct: false, deadline: 250 },
+  ])('uses a completed pair on the same click without waiting for another round: $local/$relay', async ({
+    relay, local, direct, deadline,
+  }) => {
+    vi.useFakeTimers();
+    const lifetime = new AbortController();
+    const origin = 'https://ssh.example';
+    const row = { id: 11, host: 'ssh.example.com', port: 22, username: 'test', auth_method: 'publickey',
+      route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+    vi.stubGlobal('location', { protocol: 'https:', origin });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true });
+    const payload = btoa(JSON.stringify({
+      site: origin, serverId: row.id, host: row.host, port: row.port, fingerprint: row.route_fingerprint,
+      username: row.username, authMethod: row.auth_method,
+    })).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+    const routing = SmartRouting.create('test', () => [row], lifetime.signal)!;
+    const io = routing as unknown as RouteIO;
+    const calls: string[] = [];
+    const dial = vi.spyOn(io.frame, 'open').mockImplementation(async isDial => {
+      if (isDial) throw new Error('stop at the new permit check');
+      return { permit: 'measure-only', marker: 'fixture' };
+    });
+    vi.spyOn(io.frame, 'channel').mockImplementation(() => {
+      const emit = (data: unknown) => port.onmessage?.call(port, { data } as MessageEvent);
+      const port: MessagePort = {
+        postMessage: () => setTimeout(() => emit({ kind: 'sample', tcpMs: local, bannerMs: local }), local),
+        close() {},
+      } as unknown as MessagePort;
+      void Promise.resolve().then(() => emit({ kind: 'nonce', nonce: 'n' }));
+      return port;
+    });
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const { action } = JSON.parse(String(init.body));
+      calls.push(action);
+      if (action === 'measure') return Response.json({ ticket: { payload, signature: 's' } });
+      await new Promise(resolve => setTimeout(resolve, relay));
+      return Response.json({ sample: { tcpMs: relay, bannerMs: relay }, processingMs: relay });
+    });
+    try {
+      await routing.refresh(); // a background pair has just started
+      let joined!: () => void;
+      const ready = new Promise<void>(resolve => { joined = resolve; });
+      const evaluate = io.quality.pendingDecision.bind(io.quality);
+      vi.spyOn(io.quality, 'pendingDecision').mockImplementation((...args) => {
+        joined();
+        return evaluate(...args);
+      });
+      const settled = vi.fn();
+      const click = { type: 'click', isTrusted: true } as MouseEvent;
+      const decision = routing.connect(row, click).then(settled);
+      await ready; // the click joined the in-flight probe before advancing virtual time
+      await vi.advanceTimersByTimeAsync(deadline - 1);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await decision;
+      expect(settled).toHaveBeenCalledWith(null);
+      expect(dial.mock.calls.filter(([isDial]) => isDial)).toHaveLength(direct ? 1 : 0);
+      await vi.advanceTimersByTimeAsync(6500);
+      expect(calls).toEqual(['measure', 'measurePair']);
+      expect(settled).toHaveBeenCalledOnce();
+    } finally {
+      lifetime.abort();
+      vi.useRealTimers();
+    }
+  });
+
+  describe('interactive route scheduling', () => {
+    const click = { type: 'click', isTrusted: true } as MouseEvent;
+    const rows = Array.from({ length: 14 }, (_, index) => ({
+      id: index + 1, host: `saved-${index}.example.com`, port: 22, username: 'user',
+      auth_method: 'publickey', route_fingerprint: `SHA256:${'A'.repeat(43)}`,
+    } as ServerConfig));
+    let lifetime: AbortController;
+    beforeEach(() => {
+      vi.useFakeTimers();
+      lifetime = new AbortController();
+      vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true });
+      vi.stubGlobal('location', { protocol: 'https:' });
+      vi.stubGlobal('window', new EventTarget());
+      vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+    });
+    afterEach(() => {
+      lifetime.abort();
+      vi.useRealTimers();
+    });
+    async function setup(scope = 'account', servers = rows) {
+      const routing = SmartRouting.create(scope, () => servers, lifetime.signal)!;
+      const io = routing as unknown as RouteIO;
+      const access = vi.spyOn(io.frame, 'open').mockImplementation(async dial => {
+        if (dial) throw new Error('stop before real dial');
+        return { permit: 'for-measure-only', marker: 'stable' };
+      });
+      const probes = vi.spyOn(io, 'measurePair').mockResolvedValue({ local: 62, worker: 2283, timedOut: false });
+      await routing.refresh();
+      return { routing, probes, access, io };
+    }
+
+    it('lets a cold click on card 12 get the first paired measurement and a fresh dial permit', async () => {
+      const { routing, probes, access } = await setup();
+      routing.prioritize(1);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(access).not.toHaveBeenCalled();
+      await routing.connect(rows[11], click);
+      expect(probes.mock.calls.map(([entry]) => entry.id)).toEqual([12]);
+      expect(access.mock.calls.map(([dial]) => dial)).toEqual([false, true]);
+      expect(routing.status(12)).toMatchObject({ localMs: 62, workerMs: 2283, reason: 'first-gain' });
+      await vi.advanceTimersByTimeAsync(1700);
+      expect(probes).toHaveBeenCalledOnce();
+    });
+
+    it('allows a real click past an unrelated slow relay tail, without stealing either result', async () => {
+      const { routing, probes, access } = await setup();
+      let resolve!: (value: Sample) => void;
+      probes.mockImplementationOnce(async (_entry, _permit, progress) => {
+        progress.localDone = true;
+        return new Promise<Sample>(done => { resolve = done; });
+      });
+      await vi.advanceTimersByTimeAsync(4700);
+      expect(routing.status(1)?.measuring).toBe(true);
+      await routing.connect(rows[4], click);
+      expect(probes.mock.calls.map(([entry]) => entry.id)).toEqual([1, 5]);
+      expect(access.mock.calls.map(([dial]) => dial)).toEqual([false, false, true]);
+      expect(routing.status(1)?.measuring).toBe(true);
+      expect(routing.status(5)?.reason).toBe('first-gain');
+      resolve({ local: 260, worker: 40, timedOut: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(routing.status(1)).toMatchObject({ measuring: false, workerMs: 40 });
+      expect(routing.status(5)).toMatchObject({ measuring: false, workerMs: 2283 });
+    });
+
+    it('hands a first-click winner to the local transport through a new dial and authenticated proof', async () => {
+      const { routing, io, access } = await setup();
+      const row = rows[5];
+      const origin = 'https://ssh.example';
+      vi.stubGlobal('location', { protocol: 'https:', origin });
+      const payload = btoa(JSON.stringify({ site: origin, serverId: row.id, host: row.host,
+        port: row.port, fingerprint: row.route_fingerprint, username: row.username, authMethod: row.auth_method,
+      })).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+      const actions: string[] = [];
+      vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+        const { action } = JSON.parse(String(init.body));
+        actions.push(action);
+        if (action === 'dial') return Response.json({ ticket: { payload, signature: 'ticket' } });
+        return Response.json({ sessionId: 'session', agentToken: 'token', box: {} });
+      });
+      access.mockImplementation(async dial => ({ permit: dial ? 'fresh' : 'measurement', marker: 'stable' }));
+      const channel = vi.spyOn(io.frame, 'channel').mockImplementation(() => {
+        const emit = (kind: string, ports: MessagePort[] = []) => queueMicrotask(() =>
+          port.onmessage?.call(port, { data: { kind, nonce: 'n', device: 'd' }, ports } as unknown as MessageEvent));
+        const port = {
+          close() {},
+          postMessage({ kind }: { kind: string }) {
+            if (kind === 'ticket') { emit('connected'); emit('proof'); }
+            if (kind === 'authenticated') emit('ready', [{ postMessage() {}, close() {} } as unknown as MessagePort]);
+          },
+        } as unknown as MessagePort;
+        emit('nonce');
+        return port;
+      });
+      const socket = await routing.connect(row, click);
+      expect(channel).toHaveBeenCalledExactlyOnceWith('dial', 'fresh');
+      expect(socket?.smartRoute?.sessionId).toBe('session');
+      expect(actions).toEqual(['dial', 'authenticate']);
+      socket?.close();
+      expect(actions).toEqual(['dial', 'authenticate', 'release']);
+    });
+
+    it('covers all cold candidates before repeating visible background winners', async () => {
+      const { probes } = await setup();
+      await vi.advanceTimersByTimeAsync(120000);
+      const first = probes.mock.calls.slice(0, rows.length).map(([entry]) => entry.id);
+      expect(new Set(first).size).toBe(rows.length);
+    });
+
+    it('scopes manual preferences, never persists grants, and excludes Worker-only targets from probes', async () => {
+      const saved = new Map<string, string>();
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => saved.get(key),
+        setItem: (key: string, value: string) => saved.set(key, value),
+      });
+      const { routing, probes, access, io } = await setup();
+      for (const row of rows) routing.setPreference(row.id, 'worker');
+      const key = io.candidates.get(1)!.key;
+      io.quality.recordPair(key, 22, 320);
+      await routing.connect(rows[0], click);
+      await vi.advanceTimersByTimeAsync(16000);
+      expect(access).not.toHaveBeenCalled();
+      expect(probes).not.toHaveBeenCalled();
+      routing.setPreference(2, 'local');
+      await routing.connect(rows[1], click);
+      expect(access).toHaveBeenCalledExactlyOnceWith(true, false, click);
+      expect(probes).not.toHaveBeenCalled();
+      expect(routing.status(2)?.samples).toBe(0);
+      io.quality.failure(io.candidates.get(2)!.key, 'local');
+      await routing.connect(rows[1], click);
+      expect(access).toHaveBeenCalledOnce(); // preference cannot defeat local backoff
+      expect(JSON.stringify([...saved])).not.toMatch(/account|example|user|SHA256|permit|stable/);
+      const next = await setup();
+      expect(next.routing.status(2)?.preference).toBe('local');
+      expect(next.routing.status(1)?.preference).toBe('worker');
+      expect((await setup('another-account')).routing.status(2)?.preference).toBe('auto');
+      const edited = rows.map(row => ({ ...row, port: 2222 }));
+      expect((await setup('account', edited)).routing.status(2)?.preference).toBe('auto');
+      next.routing.setPreference(2, 'auto');
+      expect((await setup()).routing.status(2)?.preference).toBe('auto');
+    });
+
+    it('does not turn a synthetic click into a manual dial or retry an identity failure', async () => {
+      const { routing, io, access } = await setup();
+      routing.setPreference(3, 'local');
+      await routing.connect(rows[2], { type: 'click', isTrusted: false } as MouseEvent);
+      expect(access).not.toHaveBeenCalled();
+      access.mockResolvedValueOnce({ permit: 'dial-only', marker: 'path' });
+      vi.spyOn(io.frame, 'channel').mockImplementation(() => {
+        const port = { close() {}, postMessage() {} } as unknown as MessagePort;
+        queueMicrotask(() => port.onmessage?.call(port, {
+          data: { kind: 'failed', reason: 'identity' }, ports: [],
+        } as unknown as MessageEvent));
+        return port;
+      });
+      await expect(routing.connect(rows[2], click)).rejects.toThrow();
+      expect(access).toHaveBeenCalledOnce();
+    });
+
+    it('reserves two slots for active clicks, respects the global gap and the rolling ten-slot limit', async () => {
+      const { routing, probes } = await setup();
+      await vi.advanceTimersByTimeAsync(1500);
+      await routing.connect(rows[0], click);
+      await vi.advanceTimersByTimeAsync(54500); // 1.5s and seven background slots from 8s to 56s
+      expect(probes).toHaveBeenCalledTimes(8);
+      await routing.connect(rows[10], click);
+      expect(probes).toHaveBeenCalledTimes(8);
+      await vi.advanceTimersByTimeAsync(1200);
+      await routing.connect(rows[10], click);
+      await routing.connect(rows[11], click);
+      expect(probes.mock.calls.at(-1)?.[0].id).toBe(11);
+      await vi.advanceTimersByTimeAsync(1200);
+      await routing.connect(rows[11], click);
+      await vi.advanceTimersByTimeAsync(1200);
+      await routing.connect(rows[12], click);
+      expect(probes).toHaveBeenCalledTimes(10);
+      expect(probes.mock.calls.slice(-2).map(([e]) => e.id)).toEqual([11, 12]);
+      await vi.advanceTimersByTimeAsync(2000); // 61.6s, only the first reservation expired
+      await routing.connect(rows[12], click);
+      expect(probes).toHaveBeenCalledTimes(11);
+    });
+  });
+
   it('prioritizes the clicked candidate, shares probes, and never treats the cache as a permit', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true });
@@ -325,15 +599,17 @@ describe('Local Agent and direct route bridges', () => {
           if (dial) throw new Error('secret-permit'); // trust withdrawn between probes and dial
           return { permit: 'secret-permit', marker: 'secret-local' };
         });
-        const sample = { local: 20, worker: 200, timedOut: false };
+        const sample = { local: 20, worker: 160, timedOut: false };
         const pairs = vi.spyOn(io, 'measurePair').mockResolvedValue(sample);
         try {
           await routing.refresh();
-          await vi.advanceTimersByTimeAsync(0);
+          await vi.advanceTimersByTimeAsync(3199);
+          expect(pairs).not.toHaveBeenCalled(); // reserve the first slot for a real click
+          await vi.advanceTimersByTimeAsync(1);
           expect(pairs.mock.calls.map(([entry]) => entry.id)).toEqual([11]);
           expect(await routing.connect(rows[2])).toBeNull();
           expect(pairs).toHaveBeenCalledOnce(); // no click bypass of global budget
-          await vi.advanceTimersByTimeAsync(8000);
+          await vi.advanceTimersByTimeAsync(12800);
           expect(pairs.mock.calls.map(([entry]) => entry.id)).toEqual([11, 13]);
           let complete!: (pair: Sample) => void;
           const second = new Promise<Sample>(resolve => { complete = resolve; });
@@ -570,14 +846,48 @@ describe('RouteQuality', () => {
     expect(quality.prefer('a')).toBe(false);
   });
 
+  it('uses a decisive first pair briefly, without a hold or an exception to local backoff', () => {
+    expect(quality.pendingDecision('fast', false)).toBeUndefined();
+    expect(quality.pendingDecision('fast', true)).toBe('first');
+    for (const key of ['fast', 'expired', 'failed', 'rtt']) {
+      quality.recordPair(key, 62, 2283);
+      expect(quality.decision(key)).toEqual({ prefer: true, reason: 'first-gain' });
+      expect(quality.due(key)).toBe(false);
+    }
+    quality.recordPair('relative', 120, 330);
+    quality.recordPair('small', 10, 159);
+    quality.recordPair('slow', 151, 2283);
+    quality.recordPair('timeout', 62, null, true);
+    quality.recordPair('unknown', 62, null);
+    quality.recordPair('invalid', 62, Infinity);
+    quality.recordPair('failed-local', null, 2283);
+    for (let i = 0; i < 3; i++) {
+      quality.sample('rtt', 'local', 200);
+      quality.sample('rtt', 'worker', 20);
+    }
+    quality.failure('failed', 'local');
+    for (const key of ['relative', 'small', 'slow', 'timeout', 'unknown', 'invalid', 'failed-local', 'failed', 'rtt']) {
+      expect(quality.prefer(key), key).toBe(false);
+    }
+    vi.advanceTimersByTime(minute);
+    expect(quality.due('fast')).toBe(true);
+    quality.recordPair('fast', 160, 90);
+    expect(quality.prefer('fast')).toBe(false);
+    quality.recordPair('failed', 62, 2283);
+    expect(quality.prefer('failed')).toBe(false);
+    expect(quality.prefer('expired')).toBe(true);
+    vi.advanceTimersByTime(minute);
+    expect(quality.prefer('expired')).toBe(false);
+  });
+
   it('confirms clear gains in two independent rounds and requires reliable timeout evidence', () => {
     for (const [index, local] of [20, 29, 20].entries()) {
-      quality.recordPair('fast', local, index === 1 ? 201 : 200);
+      quality.recordPair('fast', local, index === 1 ? 161 : 160);
       quality.recordPair('fast', 21, 190); // repeated observation in the same minute
       quality.recordPair('slow', 300, null, true);
       quality.recordPair('timeout', local, null, true);
       quality.recordPair('unknown', local, null);
-      quality.recordPair('mixed', local, index === 1 ? null : 200, index === 1);
+      quality.recordPair('mixed', local, index === 1 ? null : 160, index === 1);
       expect(quality.prefer('fast')).toBe(index >= 1);
       expect(quality.prefer('timeout')).toBe(index === 2);
       expect(quality.prefer('mixed')).toBe(index === 2);
@@ -608,6 +918,55 @@ describe('RouteQuality', () => {
     wins(); // One-sided SSH RTT is not evidence against paired banner times.
     for (const key of ['small', 'relative', 'jitter', 'timeout', 'rtt', 'rate']) {
       expect(quality.prefer(key), key).toBe(false);
+    }
+  });
+
+  it('accepts two clear wins despite harmless jitter and does not learn from missing responses', () => {
+    quality.recordPair('missing', 20, null);
+    for (const [index, local] of [30, 55].entries()) {
+      quality.recordPair('dominant', local, 160);
+      quality.recordPair('moderate', 95, 155);
+      quality.recordPair('ordinary', 80, 100);
+      quality.recordPair('reversal', index === 0 ? 70 : 200, 150);
+      expect(quality.prefer('dominant')).toBe(index === 1);
+      expect(quality.prefer('moderate')).toBe(index === 1);
+      expect(quality.prefer('ordinary')).toBe(false);
+      expect(quality.prefer('reversal')).toBe(false);
+      vi.advanceTimersByTime(minute);
+    }
+    quality.recordPair('ordinary', 80, 100);
+    expect(quality.prefer('ordinary')).toBe(true);
+    expect(quality.pendingDecision('missing', true)).toBe('first');
+    quality.recordPair('missing', 20, 230);
+    expect(quality.decision('missing').reason).toBe('first-gain');
+    quality.recordPair('dominant', 24, null);
+    expect(quality.decision('dominant').reason).toBe('unpaired');
+  });
+
+  it('uses comparable real SSH RTT to break ties and overturn a hold, not one-sided statistics', () => {
+    for (let i = 0; i < 3; i++) {
+      quality.recordPair('held', 60, 150);
+      quality.recordPair('close', 90, 100);
+      quality.sample('close', 'worker', 200);
+      vi.advanceTimersByTime(minute);
+    }
+    expect(quality.decision('held').reason).toBe('stable-hold');
+    expect(quality.prefer('close')).toBe(false);
+    for (let i = 0; i < 3; i++) {
+      quality.sample('held', 'local', 250);
+      quality.sample('held', 'worker', 120);
+      quality.sample('close', 'local', 60);
+    }
+    expect(quality.decision('held').reason).toBe('ssh-quality');
+    expect(quality.decision('close').reason).toBe('ssh-gain');
+  });
+
+  it('ends a hold on two measured reversals but not on one outlier', () => {
+    wins();
+    for (let i = 0; i < 2; i++) {
+      vi.advanceTimersByTime(minute);
+      quality.recordPair('a', 210, 70);
+      expect(quality.prefer('a')).toBe(i === 0);
     }
   });
 

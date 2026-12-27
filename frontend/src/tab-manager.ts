@@ -888,7 +888,7 @@ export class TabManager {
         } else if (tab.cfLatency !== undefined) {
           latencyItems.push({
             label: local ? `${t('local.title')}: ${tab.cfLatency}ms` :
-              `CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
+              `${tab.hostInfo?.routeObserver ? t('routing.relay') + ' · ' : ''}CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
             quality: getNetworkQuality(tab.cfLatency, 'cf'),
           });
         }
@@ -897,6 +897,9 @@ export class TabManager {
             label: `RTT: ${tab.wsLatency}ms`,
             quality: getNetworkQuality(tab.wsLatency, 'ws'),
           });
+        }
+        if (!local && !direct && tab.hostInfo?.routeObserver && tab.cfLatency === undefined) {
+          latencyItems.unshift({ label: t('routing.relay'), quality: 'unknown' });
         }
         if (latencyItems.length > 0) {
           const fragment = document.createDocumentFragment();

@@ -26,9 +26,12 @@ export function localDeviceReady(source: 'device' | 'connect' = 'device') {
   if (source === 'device') window.dispatchEvent(new Event('cloudssh:local-device-ready'));
 }
 
-function permissionChanged() {
+function permissionChanged(event: Event) {
   forgetObservation();
-  window.dispatchEvent(new Event('cloudssh:local-permission-changed'));
+  const granted = (event.currentTarget as PermissionStatus).state === 'granted';
+  window.dispatchEvent(
+    new CustomEvent('cloudssh:local-permission-changed', { detail: { granted } })
+  );
 }
 
 export function resetLocalAccess() {

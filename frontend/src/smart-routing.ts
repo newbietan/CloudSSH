@@ -14,14 +14,40 @@ import {
 } from './local-access';
 import { supportsLocalDevice } from './local-platform';
 import { BridgedLocalSocket } from './local-setup';
-import { RouteQuality } from './route-quality';
+import { FIRST_GAIN_MS, quickLocal, RouteQuality } from './route-quality';
 import type { ServerConfig } from './server-list';
 
+export type RoutePreference = 'auto' | 'local' | 'worker';
 interface Candidate {
   id: number;
   key: string;
   ordinal: number;
   requestedUntil: number;
+  preference: RoutePreference;
+}
+
+// Scope by both account and target revision. Never persist an address, a
+// trust decision, or a capability. Invalid or unavailable storage is Auto.
+function preferences(scope: string): Map<string, RoutePreference> {
+  const items = new Map<string, RoutePreference>();
+  try {
+    const saved = JSON.parse(localStorage.getItem(scope) ?? '[]');
+    if (Array.isArray(saved)) {
+      for (const item of saved.slice(-128)) {
+        if (!Array.isArray(item)) continue;
+        const [key, mode] = item;
+        if (
+          typeof key === 'string' &&
+          /^[\w-]{43}$/.test(key) &&
+          (mode === 'local' || mode === 'worker')
+        )
+          items.set(key, mode);
+      }
+    }
+  } catch {
+    // Optional browser preference only.
+  }
+  return items;
 }
 class RouteDenied extends Error {}
 class ProbeError extends Error {
@@ -41,6 +67,46 @@ interface Measurement {
   edge?: string;
   pairedEdge?: string;
 }
+class ProbeProgress {
+  permitted = false;
+  fastLocal = false;
+  localDone = false;
+  // Stop waiting as soon as either leg rules out a first-pair win. The
+  // measurement itself still completes and consumes its ordinary budget.
+  decline!: () => void;
+  readonly declined = new Promise<void>((resolve) => {
+    this.decline = resolve;
+  });
+}
+interface Probe {
+  entry?: Candidate;
+  progress: ProbeProgress;
+  done: Promise<void>;
+}
+
+async function waitForProbe(probe: Probe, first: boolean) {
+  // Only spend more time once Local has proved available. The full pair,
+  // never the elapsed wait or a missing result, decides the actual route.
+  const { done, progress } = probe;
+  const settled = first ? Promise.race([done, progress.declined]) : done;
+  const wait = async (ms: number) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), ms);
+    });
+    try {
+      return await Promise.race([settled, expired]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  if (!(await wait(1200)) || !first || !progress.permitted) return;
+  // A slow ticket can precede a fast local banner. Give the Worker leg
+  // its own bounded window only after a successful, fast local result.
+  if (!progress.fastLocal && !(await wait(1500))) return;
+  if (progress.fastLocal) await wait(3000);
+}
+
 interface Issued {
   ticket: RouteTicket;
   keyType?: string;
@@ -245,14 +311,24 @@ export class SmartRouting {
   private loaded: Promise<void>;
   private generation = 0;
   private network = 0;
-  private measuring?: { entry?: Candidate; done: Promise<void> };
+  private measuring?: Probe;
+  private relayTail?: Probe;
   private nextProbe = 0;
+  private nextBackground = 0;
+  private reservations: number[] = [];
+  private firstList = true;
+  private reserveUntil = 0;
+  private preferenceKey = '';
+  private hint?: { id: number; until: number };
+  private blocked?: string;
+  onUpdate?: (id: number) => void;
   private ordinal = 0;
   private listed = false;
   private lastCheck = -Infinity;
   private suspended = 0;
   private retry = 0;
   private waitingForPermission = false;
+  private openingDials = 0;
   private sessions = new Set<BridgedLocalSocket>();
   private next = new Map<number, number>();
 
@@ -270,6 +346,7 @@ export class SmartRouting {
     this.frame = new RouteFrame(signal, () => this.trace('access', undefined, 'check-on-click'));
     this.loaded = hash(scope).then(async (digest) => {
       if (signal.aborted) return;
+      this.preferenceKey = `cloudssh-route-preference:${digest}`;
       this.quality = new RouteQuality(digest);
       await this.quality.load();
     });
@@ -302,27 +379,33 @@ export class SmartRouting {
     window.addEventListener('offline', resume, { signal });
     window.addEventListener('focus', resume, { signal });
     window.addEventListener('pageshow', resume, { signal });
+    const resumeLocal = async () => {
+      // A silent check might still be about to set the component cooldown.
+      await this.measuring?.done;
+      if (!this.retry || signal.aborted) return;
+      this.retry = 0;
+      this.lastCheck = -Infinity;
+      void this.collectDue();
+    };
     const recheck = (event: Event) => {
-      this.changed(
-        event.type === 'cloudssh:site-trust-changed' ? 'trust-changed' : 'permission-changed'
-      );
+      const trust = event.type === 'cloudssh:site-trust-changed';
+      // The browser may announce a grant during the very HEAD that asked
+      // for it. Don't invalidate that probe. Revocation still cancels it.
+      if (
+        !trust &&
+        (this.measuring || this.openingDials) &&
+        (event as CustomEvent).detail?.granted === true
+      ) {
+        this.trace('network', undefined, 'permission-changed', false);
+        void resumeLocal();
+        return;
+      }
+      this.changed(trust ? 'trust-changed' : 'permission-changed');
       void this.collectDue();
     };
     window.addEventListener('cloudssh:site-trust-changed', recheck, { signal });
     window.addEventListener('cloudssh:local-permission-changed', recheck, { signal });
-    window.addEventListener(
-      'cloudssh:local-device-ready',
-      async () => {
-        // A permission query already in flight may just be about to set the
-        // component cooldown. Only release that cooldown, never a target budget.
-        await this.measuring?.done;
-        if (!this.retry || signal.aborted) return;
-        this.retry = 0;
-        this.lastCheck = -Infinity;
-        void this.collectDue();
-      },
-      { signal }
-    );
+    window.addEventListener('cloudssh:local-device-ready', resumeLocal, { signal });
     document.addEventListener('visibilitychange', resume, { signal });
     const timer = setInterval(() => void this.collectDue(), 8000);
     signal.addEventListener(
@@ -339,6 +422,8 @@ export class SmartRouting {
   private changed(reason: string) {
     this.network++;
     this.retry = 0;
+    this.blocked = undefined;
+    this.updateCards();
     this.lastCheck = -Infinity;
     // Keep both measurement budgets and every open SSH/SFTP stream intact.
     this.trace('network', undefined, reason, false);
@@ -348,6 +433,46 @@ export class SmartRouting {
     if (this.quality?.observePath(source, marker)) {
       this.changed(source === 'local' ? 'local-path-changed' : 'edge-path-changed');
     }
+  }
+
+  private updateCards() {
+    if (!this.onUpdate || this.signal.aborted) return;
+    for (const id of this.candidates.keys()) this.onUpdate(id);
+  }
+
+  // A hover or keyboard focus only ranks already permitted background work.
+  // It never initiates a request or passes activation to a later task.
+  prioritize(id: number) {
+    this.hint = { id, until: Date.now() + 5000 };
+  }
+
+  status(id: number) {
+    const entry = this.candidates.get(id);
+    if (!entry || !this.quality || !this.listed) return;
+    const stats = this.quality.diagnostics(entry.key);
+    return {
+      preference: entry.preference,
+      measuring: this.measuring?.entry === entry || this.relayTail?.entry === entry,
+      blocked: this.retry > Date.now() ? this.blocked : undefined,
+      reason: this.quality.decision(entry.key).reason,
+      ...stats,
+    };
+  }
+
+  setPreference(id: number, value: string) {
+    const entry = this.candidates.get(id);
+    if (!entry || !this.listed || this.signal.aborted) return;
+    if (value !== 'local' && value !== 'worker' && value !== 'auto') return;
+    entry.preference = value;
+    const saved = preferences(this.preferenceKey);
+    saved.delete(entry.key);
+    if (value !== 'auto') saved.set(entry.key, value);
+    try {
+      localStorage.setItem(this.preferenceKey, JSON.stringify([...saved].slice(-128)));
+    } catch {
+      // Still valid for this page.
+    }
+    this.onUpdate?.(id);
   }
 
   async refresh() {
@@ -360,6 +485,7 @@ export class SmartRouting {
     }
     await this.loaded;
     if (this.signal.aborted || generation !== this.generation) return;
+    const saved = preferences(this.preferenceKey);
     const entries = await Promise.all(
       this.rows()
         .filter(eligible)
@@ -368,7 +494,13 @@ export class SmartRouting {
           const key = await revision(row);
           return old?.key === key
             ? old
-            : { id: row.id, key, ordinal: ++this.ordinal, requestedUntil: 0 };
+            : {
+                id: row.id,
+                key,
+                ordinal: ++this.ordinal,
+                requestedUntil: 0,
+                preference: saved.get(key) ?? 'auto',
+              };
         })
     );
     if (this.signal.aborted || generation !== this.generation) return;
@@ -387,6 +519,17 @@ export class SmartRouting {
     this.candidates = next;
     this.quality?.retain(entries.map((entry) => entry.key));
     this.listed = true;
+    this.updateCards();
+    // Don't spend the first global slot on an arbitrary card while the user
+    // is choosing. A single target can always be joined, so start it now.
+    if (this.firstList && entries.length) {
+      this.firstList = false;
+      if (entries.filter((e) => e.preference !== 'worker').length > 1) {
+        this.reserveUntil = Date.now() + 3200;
+        const idle = setTimeout(() => void this.collectDue(), 3200);
+        this.signal.addEventListener('abort', () => clearTimeout(idle), { once: true });
+      }
+    }
     void this.collectDue();
   }
 
@@ -440,13 +583,9 @@ export class SmartRouting {
     });
   }
 
-  // All background and click-triggered observations share one queue, one
-  // in-flight pair and the same per-account and per-server rate limits.
-  private collectDue(
-    clicked?: Candidate,
-    wake = false,
-    click?: MouseEvent
-  ): Promise<void> | undefined {
+  // All observations share one queue and one local probe. A completed local
+  // leg can leave one slow relay response draining behind an active click.
+  private collectDue(clicked?: Candidate, wake = false, click?: MouseEvent): Probe | undefined {
     const quality = this.quality;
     const now = Date.now();
     if (
@@ -459,37 +598,70 @@ export class SmartRouting {
       this.retry > now
     )
       return;
+    if (clicked && this.relayTail?.entry === clicked) return this.relayTail;
+    const interactive = !!clicked && activeClick(click);
     if (this.measuring) {
-      return this.measuring.entry === clicked ? this.measuring.done : undefined;
+      if (this.measuring.entry === clicked) return this.measuring;
+      if (!interactive || this.relayTail || !this.measuring.progress.localDone) return;
     }
+    if (now < this.reserveUntil && !interactive) return;
     const due = (item: Candidate) => (this.next.get(item.id) ?? 0) <= now && quality.due(item.key);
-    const pool = clicked ? [clicked] : [...this.candidates.values()];
-    const entry = pool
-      .filter(due)
-      .sort((a, b) => this.rankServer(b, now) - this.rankServer(a, now))[0];
-    if (entry && now < this.nextProbe) return;
+    const pool = (clicked ? [clicked] : [...this.candidates.values()]).filter(
+      (item) => item.preference !== 'worker'
+    );
+    if (!pool.length) return;
+    let entry: Candidate | undefined;
+    let best = -Infinity;
+    for (const item of pool) {
+      if (!due(item)) continue;
+      const rank = this.rankServer(item, now);
+      if (rank > best) {
+        entry = item;
+        best = rank;
+      }
+    }
+    // Locally mirror the rolling budget (the issuer and bridge still
+    // arbitrate across tabs). Reserve two of ten slots for actual clicks.
+    // Preserve spacing between background probes and the bridge's global
+    // one-second gap, including slow ticket issuance and failed attempts.
+    this.reservations = this.reservations.filter((at) => now - at < 60000);
+    if (
+      entry &&
+      (now < this.nextProbe ||
+        (!interactive && now < this.nextBackground) ||
+        this.reservations.length >= (interactive ? 10 : 8))
+    )
+      return;
     // No target due? Use a single lightweight path check for the entire list,
     // even if all the cached choices favor Worker. Never ping an SSH target here.
     if (!entry && now - this.lastCheck < (wake || clicked ? wakeInterval : checkInterval)) return;
+    if (this.measuring) {
+      if (!entry) return;
+      this.relayTail = this.measuring;
+    }
     const network = this.network;
-    const done = this.collect(entry, quality, clicked, click).finally(() => {
-      this.measuring = undefined;
+    const progress = new ProbeProgress();
+    const done = this.collect(entry, quality, progress, clicked ?? pool[0], click).finally(() => {
+      if (this.relayTail?.progress === progress) this.relayTail = undefined;
+      else this.measuring = undefined;
+      this.updateCards();
       if (network !== this.network) void this.collectDue();
     });
-    this.measuring = { entry, done };
-    return done;
+    this.measuring = { entry, done, progress };
+    if (entry) this.onUpdate?.(entry.id);
+    return this.measuring;
   }
 
   private async collect(
     entry: Candidate | undefined,
     quality: RouteQuality,
-    clicked?: Candidate,
+    progress: ProbeProgress,
+    fallback: Candidate,
     click?: MouseEvent
   ) {
     let network = this.network;
     const suspended = this.suspended;
-    const target = entry ?? clicked ?? this.candidates.values().next().value;
-    if (!target) return;
+    const target = entry ?? fallback;
     const current = () =>
       network === this.network &&
       suspended === this.suspended &&
@@ -497,13 +669,14 @@ export class SmartRouting {
       this.listed &&
       !document.hidden &&
       navigator.onLine &&
-      this.candidates.get(target.id) === target;
-    let permitted = false;
+      this.candidates.get(target.id) === target &&
+      target.preference !== 'worker';
     this.lastCheck = Date.now();
     try {
       const { permit, marker } = await this.frame.open(false, !entry, click);
       if (!current()) return;
-      permitted = true;
+      progress.permitted = true;
+      this.blocked = undefined;
       this.waitingForPermission = false;
       this.observe('local', marker);
       network = this.network;
@@ -513,9 +686,16 @@ export class SmartRouting {
         return;
       }
       // Reserve before awaiting either side; never lose the guard on an epoch change.
-      this.nextProbe = Date.now() + 6100;
-      this.next.set(entry.id, Date.now() + 60000);
-      const { local, worker, timedOut, edge, pairedEdge } = await this.measurePair(entry, permit);
+      const started = Date.now();
+      this.reservations.push(started);
+      this.nextBackground = started + 6100;
+      this.nextProbe = started + 1100;
+      this.next.set(entry.id, started + 60000);
+      const { local, worker, timedOut, edge, pairedEdge } = await this.measurePair(
+        entry,
+        permit,
+        progress
+      );
       if (!current()) return;
       if (edge !== undefined) this.observe('edge', edge);
       if (pairedEdge !== undefined && pairedEdge !== edge) {
@@ -526,27 +706,37 @@ export class SmartRouting {
       this.trace('probe', entry);
     } catch (error) {
       if (!current()) return;
-      if (!permitted) {
-        this.waitingForPermission = mayRequestLocalAccess(routeError(error));
+      if (!progress.permitted) {
+        this.blocked = routeError(error);
+        this.waitingForPermission = mayRequestLocalAccess(this.blocked);
         this.retry = Date.now() + 60000;
       }
       this.trace('skip', entry, routeError(error), false);
     } finally {
       if (suspended === this.suspended) this.lastCheck = Date.now();
-      if (entry && permitted && this.candidates.get(entry.id) === entry)
+      if (entry && progress.permitted && this.candidates.get(entry.id) === entry)
         this.next.set(entry.id, Date.now() + 60000);
     }
   }
 
   private rankServer(entry: Candidate, now: number) {
-    if (entry.requestedUntil > now) return 1e14 + entry.requestedUntil;
+    if (entry.requestedUntil > now) return 1e15 + entry.requestedUntil;
+    if (this.hint?.id === entry.id && this.hint.until > now) return 1e14;
+    // Cover unseen cards first, then oldest due time first. A visible
+    // noisy target must not starve the other cards on every pass.
+    const next = this.next.get(entry.id);
+    if (next !== undefined) return -next;
     return (
       (document.getElementById(`card-${entry.id}`) ? 1e13 : 0) +
       (this.rows().find((item) => item.id === entry.id)?.last_connected_at || 0)
     );
   }
 
-  private async measurePair({ id, key }: Candidate, permit: string): Promise<Measurement> {
+  private async measurePair(
+    { id, key }: Candidate,
+    permit: string,
+    progress: ProbeProgress
+  ): Promise<Measurement> {
     const network = this.network;
     const suspended = this.suspended;
     const obsolete = () => network !== this.network || suspended !== this.suspended;
@@ -572,6 +762,7 @@ export class SmartRouting {
               obsolete() ||
               !this.listed ||
               this.candidates.get(id)?.key !== key ||
+              this.candidates.get(id)?.preference === 'worker' ||
               document.hidden ||
               !navigator.onLine
             ) {
@@ -588,10 +779,12 @@ export class SmartRouting {
               document.hidden ||
               !navigator.onLine ||
               this.candidates.get(id)?.key !== key ||
+              this.candidates.get(id)?.preference === 'worker' ||
               !row ||
               !matches(ticket, row)
             )
               throw unavailable();
+            this.nextProbe = Date.now() + 1100;
             port.postMessage({ kind: 'ticket', ticket });
             const started = performance.now();
             comparison = this.api<{
@@ -609,6 +802,9 @@ export class SmartRouting {
                   : measured + Math.max(0, performance.now() - started - processingMs);
               })
               .catch(() => null);
+            void comparison.then((ms) => {
+              if (typeof ms !== 'number' || ms < FIRST_GAIN_MS) progress.decline();
+            });
           } catch (error) {
             finish();
             reject(error);
@@ -619,6 +815,9 @@ export class SmartRouting {
         }
       };
     });
+    progress.localDone = true;
+    progress.fastLocal = quickLocal(local);
+    if (!progress.fastLocal) progress.decline();
     const worker = comparison ? await comparison : null;
     return {
       local,
@@ -648,45 +847,74 @@ export class SmartRouting {
       this.trace('connect', entry, 'changed', false);
       return null;
     }
+    const interactive = activeClick(click);
+    if (entry.preference === 'worker') {
+      this.trace('connect', entry, 'worker-preference', false);
+      return null;
+    }
+    // A user-selected transport is not a quality sample or a trust grant.
+    // Only an actual click can request it, and a failed path still cools down.
+    const manual = entry.preference === 'local' && interactive;
+    const prefer = () => {
+      if (entry.preference === 'worker') return false;
+      const choice = quality.decision(key);
+      return manual && entry.preference === 'local'
+        ? choice.reason !== 'local-backoff' && choice.reason !== 'offline'
+        : choice.prefer;
+    };
     entry.requestedUntil = Date.now() + 4 * 60000;
-    if (this.waitingForPermission && activeClick(click)) {
+    if (this.waitingForPermission && interactive) {
       // Only lift a previous silent skip. Both probe budgets still apply.
       this.waitingForPermission = false;
       this.retry = 0;
       this.lastCheck = -Infinity;
     }
-    if (!quality.prefer(key)) {
+    let fallback: string | undefined;
+    if (!prefer() && !manual) {
       const pending = this.collectDue(entry, false, click);
-      if (pending && quality.canConfirm(key)) {
-        // Do not wait on a stalled frame/API, or on a different target.
-        await Promise.race([pending, new Promise<void>((resolve) => setTimeout(resolve, 1200))]);
+      if (pending?.entry === entry) {
+        const decision = quality.pendingDecision(key, interactive);
+        if (decision) await waitForProbe(pending, decision === 'first');
+        if (decision && this.measuring === pending) fallback = 'probe-pending';
+      } else if (quality.due(key) && !pending) {
+        fallback = this.measuring ? 'probe-busy' : 'probe-budget';
       }
     }
     if (withdrawn()) throw new RouteDenied(t('routing.denied'));
-    if (network !== this.network || !quality.prefer(key) || this.retry > Date.now()) {
-      this.trace(
-        'connect',
-        entry,
-        this.retry > Date.now() ? 'component-backoff' : undefined,
-        false
-      );
+    if (network !== this.network || !prefer() || this.retry > Date.now()) {
+      if (network !== this.network) fallback = 'recheck';
+      if (this.retry > Date.now()) fallback = 'component-backoff';
+      this.trace('connect', entry, fallback, false);
       return null;
     }
     // A cached choice is not authority. Every dial still requires a fresh permit.
     const suspended = this.suspended;
-    const fresh = await this.frame.open(true, false, click).catch((error) => {
-      this.trace('connect', entry, routeError(error), false);
-      return null;
-    });
+    this.openingDials++;
+    const fresh = await this.frame
+      .open(true, false, click)
+      .catch((error) => {
+        const reason = routeError(error);
+        if (error instanceof ProbeError && network === this.network && !withdrawn()) {
+          this.blocked = reason;
+          this.waitingForPermission = mayRequestLocalAccess(reason);
+          this.retry = Date.now() + 60000;
+          this.updateCards();
+        }
+        this.trace('connect', entry, reason, false);
+        return null;
+      })
+      .finally(() => {
+        this.openingDials--;
+      });
     if (withdrawn()) throw new RouteDenied(t('routing.denied'));
     if (!fresh || suspended !== this.suspended || document.hidden) return null;
     if (network === this.network) this.observe('local', fresh.marker);
-    if (network !== this.network || !quality.prefer(key)) {
+    if (network !== this.network || !prefer()) {
       void this.collectDue(entry);
       this.trace('connect', entry, 'recheck', false);
       return null;
     }
-    this.trace('connect', entry);
+    this.trace('connect', entry, manual ? 'local-preference' : undefined, true);
     const port = this.frame.channel('dial', fresh.permit);
     return new Promise((resolve, reject) => {
       let opened = false;
@@ -721,7 +949,10 @@ export class SmartRouting {
           void this.collectDue(entry);
           return resolve(null);
         }
-        if (network === this.network) this.quality?.failure(key, 'local');
+        if (network === this.network) {
+          this.quality?.failure(key, 'local');
+          this.onUpdate?.(id);
+        }
         this.trace('skip', entry, opened ? 'network-after-open' : 'network-fallback', opened);
         // After TCP has opened, leave a new login to an explicit user action.
         if (opened) reject(new Error(t('terminal.connectionError')));
@@ -748,7 +979,7 @@ export class SmartRouting {
             // the bridge before both observations agree with the chosen path.
             if (suspended !== this.suspended || document.hidden) return stop(false, true);
             if (network === this.network) this.observe('edge', marker);
-            if (network !== this.network || !quality.prefer(key)) return stop(false, true);
+            if (network !== this.network || !prefer()) return stop(false, true);
             this.lastCheck = Date.now();
             ticket = issued.ticket;
             port.postMessage({ kind: 'ticket', ...issued });
@@ -801,7 +1032,12 @@ export class SmartRouting {
       network === this.network && this.candidates.get(id)?.key === key ? this.quality : undefined;
     return {
       rtt: (ms: number) => current()?.sample(key, route, ms),
-      failure: () => current()?.failure(key, route),
+      failure: () => {
+        const quality = current();
+        if (!quality) return;
+        quality.failure(key, route);
+        this.onUpdate?.(id);
+      },
       transfer: (bytes: number, ms: number, direction: 'upload' | 'download') =>
         current()?.transfer(key, route, bytes, ms, direction),
     };
