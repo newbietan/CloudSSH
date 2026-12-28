@@ -91,12 +91,28 @@ export async function localAccessBlock(interactive = false): Promise<LocalAccess
   return 'local-permission';
 }
 
+export function activeLocalClick(event?: MouseEvent): boolean {
+  return event?.type === 'click' && event.isTrusted && navigator.userActivation?.isActive !== false;
+}
+
 export function mayRequestLocalAccess(reason: string) {
   return reason === 'local-permission' || reason.endsWith('-prompt');
 }
 
 export async function canCheckLocalSilently() {
   return (await localAccessBlock()) === null;
+}
+
+/** The guide may verify availability, but every route operation needs its own HEAD. */
+export function readRoutePermit(head: Response) {
+  const permit = head.headers.get('X-CloudSSH-Route-Permit');
+  return head.status === 204 &&
+    head.headers.get('X-CloudSSH-Local') === 'embed-v1' &&
+    head.headers.get('X-CloudSSH-Features')?.split(/\s+/).includes('smart-route-v3') &&
+    permit &&
+    /^[\w-]{43}$/.test(permit)
+    ? permit
+    : null;
 }
 
 /** Fixed, credentialless HEAD for both ordinary setup and silent rechecks. */
