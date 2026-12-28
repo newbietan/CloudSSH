@@ -5,6 +5,24 @@ import { readLocalSite } from './local-trust-guide';
 // Its success is never a site grant, a cached permit, or authority to dial.
 const seenKey = 'cloudssh_local_seen';
 const presentKey = 'cloudssh_local_present';
+export const smartRoutingOptOutKey = 'cloudssh_smart_routing_disabled';
+
+export function isSmartRoutingDisabled() {
+  try {
+    return localStorage.getItem(smartRoutingOptOutKey) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function enableSmartRouting() {
+  try {
+    localStorage.removeItem(smartRoutingOptOutKey);
+  } catch {
+    // Storage may be unavailable.
+  }
+  window.dispatchEvent(new Event('cloudssh:smart-routing-enabled'));
+}
 let observed = false;
 // UI/probe hint only. Neither a prior observation nor a stored marker grants
 // browser permission or site trust; failures and explicit denials clear both.

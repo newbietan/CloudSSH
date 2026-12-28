@@ -4,7 +4,15 @@ import {
   type LocalBridgeToParent,
 } from '../../src/local-protocol';
 import { getLocale, localizedElement, onLocaleChange, t, type TranslationKey } from './i18n';
-import { canCheckLocalSilently, localDeviceReady, probeLocal, resetLocalAccess } from './local-access';
+import {
+  canCheckLocalSilently,
+  enableSmartRouting,
+  isSmartRoutingDisabled,
+  localDeviceReady,
+  probeLocal,
+  resetLocalAccess,
+  smartRoutingOptOutKey,
+} from './local-access';
 import { localFailureKey, type LocalExecResult, type SessionSocket } from './local-session';
 import { beginLocalSetup, localSiteControl, readLocalSite, returningFromLocalSetup } from './local-trust-guide';
 import { createModalHeader } from './modal-ui';
@@ -376,6 +384,30 @@ export function mountLocalDevice(
   // A banner above a cards iframe would offset that row from adjacent cloud cards.
   if (cards) document.getElementById('server-device-filter')?.after(setup);
   else bar.append(setup);
+  const reenableRouting = !cards ? localizedElement('button', 'routing.reenable') : null;
+  const syncReenable = (ready = online) => {
+    if (!reenableRouting) return;
+    const showButton = ready && location.protocol === 'https:' && isSmartRoutingDisabled();
+    if (showButton) {
+      if (reenableRouting.parentNode !== setup.parentNode) setup.before(reenableRouting);
+    } else {
+      reenableRouting.remove();
+    }
+  };
+  if (reenableRouting) {
+    reenableRouting.type = 'button';
+    reenableRouting.className = 'local-routing-reenable text-xs text-primary';
+    reenableRouting.addEventListener('click', (event) => {
+      if (!event.isTrusted) return;
+      enableSmartRouting();
+      reenableRouting.remove();
+      notify(t('routing.reenabled'), { variant: 'success' });
+    });
+    window.addEventListener('cloudssh:smart-routing-enabled', () => syncReenable(), { signal: events.signal });
+    window.addEventListener('storage', (event) => {
+      if (event.key === smartRoutingOptOutKey) syncReenable();
+    }, { signal: events.signal });
+  }
   const siteControl = localSiteControl(events.signal, () => refresh(), cards ? undefined : setup);
   let site: ReturnType<typeof readLocalSite> = null;
   let setupDialog: HTMLDialogElement | undefined;
@@ -434,6 +466,7 @@ export function mountLocalDevice(
     setup.textContent = t(setupKey);
     if (ready) localDeviceReady();
     siteControl.update(ready ? site : null);
+    syncReenable(ready);
     if (install) {
       options.onCardsEmpty?.(true);
       // A restored preference or a late probe must not interrupt another task.

@@ -326,24 +326,32 @@ export class RouteStore {
         }
         if (action === 'measure') {
           // Serialized in the account shard, so tabs cannot multiply the measurement budget.
-          if (
-            this.sql
-              .exec(
-                'SELECT 1 FROM ssh_route_grants WHERE user_id=? AND measured>? LIMIT 1 OFFSET 9',
-                userId,
-                now - 60_000
-              )
-              .toArray().length ||
-            this.sql
-              .exec(
-                'SELECT 1 FROM ssh_route_grants WHERE user_id=? AND server_id=? AND measured>?',
-                userId,
-                serverId,
-                now - 55_000
-              )
-              .toArray().length
-          )
-            return denied(429);
+          const globalRow = this.sql
+            .exec<{ measured: number }>(
+              'SELECT measured FROM ssh_route_grants WHERE user_id=? AND measured>? ORDER BY measured DESC LIMIT 1 OFFSET 9',
+              userId,
+              now - 60_000
+            )
+            .toArray()[0];
+          const serverRow = this.sql
+            .exec<{ measured: number }>(
+              'SELECT measured FROM ssh_route_grants WHERE user_id=? AND server_id=? AND measured>? ORDER BY measured DESC LIMIT 1',
+              userId,
+              serverId,
+              now - 55_000
+            )
+            .toArray()[0];
+          if (globalRow || serverRow) {
+            const until = Math.max(
+              globalRow ? globalRow.measured + 60_000 : 0,
+              serverRow ? serverRow.measured + 55_000 : 0
+            );
+            const retryAfter = Math.max(1, Math.min(60, Math.ceil((until - now) / 1000)));
+            return new Response(null, {
+              status: 429,
+              headers: { 'Retry-After': String(retryAfter) },
+            });
+          }
           this.sql.exec('UPDATE ssh_route_grants SET measured=? WHERE id=?', now, grant);
         }
         const expires = now + 45_000;

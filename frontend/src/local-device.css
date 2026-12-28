@@ -196,13 +196,16 @@ html:has(#local-saved-list), body:has(#local-saved-list) {
   border-radius: 50%;
   background: var(--accent);
 }
+.local-device-status > span { margin-inline-end: auto; }
 .local-device-status > button { flex-shrink: 0; }
-.local-device-status.is-online { flex-wrap: wrap; gap: 4px 12px; }
-.local-site-trust {
+.local-device-status.is-online { flex-wrap: wrap; gap: 4px 14px; }
+.local-site-trust,
+.local-routing-reenable {
   display: inline-flex;
   align-items: center;
 }
 .local-site-trust,
+.local-routing-reenable,
 .local-update-button {
   min-height: 28px;
   text-decoration: underline;
@@ -211,6 +214,7 @@ html:has(#local-saved-list), body:has(#local-saved-list) {
 }
 .local-trust-actions button:focus-visible,
 .local-site-trust:focus-visible,
+.local-routing-reenable:focus-visible,
 .local-update-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* The guide stays in the setup area, never in or above a single device card. */
 .local-device-status:has(> .local-trust-guide),

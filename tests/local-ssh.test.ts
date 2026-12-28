@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localAddress, LOCAL_ORIGIN } from '../src/local-protocol';
-import { canCheckLocalSilently, localDeviceReady, probeLocal, resetLocalAccess } from '../frontend/src/local-access';
+import {
+  canCheckLocalSilently,
+  enableSmartRouting,
+  isSmartRoutingDisabled,
+  localDeviceReady,
+  probeLocal,
+  resetLocalAccess,
+} from '../frontend/src/local-access';
 import { localUpdateState, supportsLocalDevice } from '../frontend/src/local-platform';
 import { checkRouteAccess } from '../frontend/src/route-access';
 import { latencyStats, RouteQuality } from '../frontend/src/route-quality';
@@ -352,7 +359,7 @@ describe('Local Agent and direct route bridges', () => {
         expect(await routing.connect(row, click)).toBeNull();
         expect(await routing.connect(row, click)).toBeNull();
         expect(probe).toHaveBeenCalledOnce();
-        expect(guide).toHaveBeenCalledExactlyOnceWith('browser', expect.any(AbortSignal));
+        expect(guide).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal));
         expect(storage.has('cloudssh_local_present')).toBe(false);
       } finally {
         lifetime.abort();
@@ -444,7 +451,7 @@ describe('Local Agent and direct route bridges', () => {
             continue;
           }
           if (scenario === 'dismissed') {
-            expect(guide).toHaveBeenCalledExactlyOnceWith('browser', expect.any(AbortSignal));
+            expect(guide).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal));
           } else {
             expect(guide).not.toHaveBeenCalled();
           }
@@ -648,7 +655,7 @@ describe('Local Agent and direct route bridges', () => {
       expect(await routing.connect(row, click)).toBeNull();
       await vi.advanceTimersByTimeAsync(64000);
       expect(await routing.connect(row, click)).toBeNull();
-      expect(guide).toHaveBeenCalledExactlyOnceWith('browser', expect.any(AbortSignal));
+      expect(guide).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal));
       expect(fetch).toHaveBeenCalledOnce();
       const key = 'cloudssh_smart_routing_disabled';
       if (action === 'dismiss') {
@@ -661,6 +668,7 @@ describe('Local Agent and direct route bridges', () => {
         window.dispatchEvent(Object.assign(new Event('storage'), { key, newValue: 'true' }));
       }
       expect(storage.get(key)).toBe('true');
+      expect(isSmartRoutingDisabled()).toBe(true);
       query.mockClear();
       fetch.mockClear();
       permission.state = 'granted';
@@ -674,6 +682,11 @@ describe('Local Agent and direct route bridges', () => {
       expect(query).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
       expect(guide).toHaveBeenCalledOnce();
+      // Re-enabling clears the opt-out flag and lets a fresh SmartRouting instance start.
+      enableSmartRouting();
+      expect(isSmartRoutingDisabled()).toBe(false);
+      expect(storage.has(key)).toBe(false);
+      expect(SmartRouting.create('another-user', () => [row], lifetime.signal)).toBeDefined();
     } finally {
       lifetime.abort();
       resetLocalAccess();
@@ -961,7 +974,8 @@ describe('Local Agent and direct route bridges', () => {
       vi.stubGlobal('localStorage', { getItem, removeItem });
       const { routing, probes } = await setup();
       expect(removeItem).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^cloudssh-route-preference:[\w-]{43}$/));
-      expect(getItem).toHaveBeenCalledExactlyOnceWith('cloudssh_smart_routing_disabled');
+      expect(getItem).toHaveBeenCalledWith('cloudssh_smart_routing_disabled');
+      expect(getItem.mock.calls.some(([k]) => String(k).startsWith('cloudssh-route-preference:'))).toBe(false);
       await routing.connect(rows[0], click);
       expect(probes).toHaveBeenCalledOnce();
       await setup('other');
@@ -1166,6 +1180,62 @@ describe('Local Agent and direct route bridges', () => {
     } finally {
       lifetime.abort();
       logs.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('persists probe cooldowns across reloads and honors server 429 Retry-After', async () => {
+    vi.useFakeTimers();
+    const lifetime = new AbortController();
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    });
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true });
+    vi.stubGlobal('location', { protocol: 'https:', origin: 'https://ssh.example' });
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+    const row = { id: 26, host: 'server-26.example.org', port: 22, username: 'root',
+      auth_method: 'password', route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+    let status = 429;
+    let measureCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      const { action } = JSON.parse(String(init.body));
+      if (action === 'measure') {
+        measureCalls++;
+        if (status === 429) return new Response(null, { status: 429, headers: { 'Retry-After': '12' } });
+      }
+      return new Response(null, { status: 204 });
+    }));
+    const mount = () => {
+      const routing = SmartRouting.create('cooldown-account', () => [row], lifetime.signal)!;
+      const io = routing as unknown as RouteIO;
+      vi.spyOn(io.frame, 'open').mockResolvedValue({ permit: 'p'.repeat(43), marker: 'm'.repeat(43) });
+      vi.spyOn(io.frame, 'channel').mockImplementation(() => {
+        const port = { postMessage() {}, close() {} } as unknown as MessagePort;
+        queueMicrotask(() => port.onmessage?.call(port, {
+          data: { kind: 'nonce', nonce: 'n'.repeat(43) }, ports: [],
+        } as unknown as MessageEvent));
+        return port;
+      });
+      return routing;
+    };
+    try {
+      const first = mount();
+      await first.refresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(measureCalls).toBe(1);
+      // Reloading immediately (or in a sibling tab) honors the 12s Retry-After instead of hitting 429 again.
+      const second = mount();
+      await second.refresh();
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(measureCalls).toBe(1);
+      status = 200;
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(measureCalls).toBe(2);
+    } finally {
+      lifetime.abort();
       vi.useRealTimers();
     }
   });

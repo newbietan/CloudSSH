@@ -729,7 +729,10 @@ describe('UserDBDO SSH Credential Library', () => {
     expect(paired.status).toBe(200);
     expect(paired.headers.get('X-CloudSSH-Network')).toBe(tag);
     expect((await route(pair)).status).toBe(403);
-    expect((await measure()).status).toBe(429);
+    const limited = await measure();
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get('Retry-After'))).toBeGreaterThanOrEqual(1);
+    expect(Number(limited.headers.get('Retry-After'))).toBeLessThanOrEqual(60);
 
     const inFlight = await pending();
     expect((await upgrade(inFlight.loginToken)).status).toBe(204);

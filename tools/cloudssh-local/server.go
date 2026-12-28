@@ -230,6 +230,15 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func serveAsset(w http.ResponseWriter, path string) {
 	var mime string
 	switch {
+	case path == "/route":
+		mime = "text/html; charset=utf-8"
+		if data, err := assets.ReadFile("web/dist/route.html.gz"); err == nil {
+			w.Header().Set("Content-Type", mime)
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write(data)
+			return
+		}
+		path = "/index.html"
 	case path == "/" || frameOnly(path):
 		path = "/index.html"
 		mime = "text/html; charset=utf-8"

@@ -534,7 +534,10 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
       return new Response(null, { status: 400 });
     }
     const client = request.headers.get('CF-Connecting-IP');
-    if (client && getRateLimitRetryAfter(`route:${input.action}:${client}`)) return new Response(null, { status: 429 });
+    const ipRetry = client ? getRateLimitRetryAfter(`route:${input.action}:${client}`) : null;
+    if (ipRetry !== null) {
+      return new Response(null, { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(ipRetry) } });
+    }
     const owner = await routeOwner(request, user, env);
     // The browser cannot supply the edge observation. Do not forward arbitrary
     // headers, any client-supplied path identifier or IPs to the local bridge.
@@ -545,7 +548,11 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
       method: 'POST', body: JSON.stringify({ site: url.origin, owner, userId: user.id, serverId: Number(route[1]), input, ingress }),
     }));
     const headers = new Headers({ 'Cache-Control': 'no-store' });
-    if (!result.ok) return new Response(null, { status: result.status, headers });
+    if (!result.ok) {
+      const retryAfter = result.status === 429 ? result.headers.get('Retry-After') : null;
+      if (retryAfter && /^[1-9]\d{0,2}$/.test(retryAfter)) headers.set('Retry-After', retryAfter);
+      return new Response(null, { status: result.status, headers });
+    }
     const tag = result.headers.get('X-CloudSSH-Network');
     if (observe && tag && /^[\w-]{43}$/.test(tag)) headers.set('X-CloudSSH-Network', tag);
     if (input.action === 'network') return new Response(null, { status: 204, headers });

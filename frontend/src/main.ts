@@ -1052,8 +1052,6 @@ async function init(): Promise<void> {
     return;
   }
   if (LOCAL_APP && location.pathname === '/route') {
-    initI18n();
-    restoreTheme();
     initRouteFrame();
     return;
   }

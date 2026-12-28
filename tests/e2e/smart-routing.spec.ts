@@ -159,6 +159,14 @@ for (const action of ['未检测到组件', '直通启用', '手动刷新', '停
     await expect.poll(() => worker).toBe(2);
     await expect(dialog).toHaveCount(0);
     expect(await seen()).toMatchObject({ heads: 1, pairs: 0, windows: 0 });
+    // Re-enabling restarts routing in place without a reload once permission is available.
+    await page.evaluate(async () => {
+      const { enableSmartRouting } = await (window as any).eval("import('/src/local-access.ts')");
+      (window as any).seen.state = 'granted';
+      enableSmartRouting();
+    });
+    expect(await page.evaluate(() => localStorage.getItem('cloudssh_smart_routing_disabled'))).toBeNull();
+    await expect.poll(seen).toMatchObject({ heads: 2, pairs: 1, windows: 0 });
     return;
   }
   await expect(dialog).toContainText('设置完成后，请刷新页面');
@@ -192,7 +200,7 @@ test('Firefox 明确拒绝时显示设备访问权限名称并提示刷新，关
     Object.defineProperty(navigator, 'permissions', {
       configurable: true, value: { query: async () => ({ state: 'denied' }) },
     });
-    (window as any).routeAccessResult = requestRouteAccess('browser', new AbortController().signal);
+    (window as any).routeAccessResult = requestRouteAccess(new AbortController().signal);
   });
   const dialog = page.getByRole('dialog', { name: '是否授权启用智能路由？' });
   await expect(dialog).toContainText('允许「访问此设备」');
@@ -211,14 +219,14 @@ for (const trusted of [true, false]) test(`允许回环后不再弹引导，本�
   // access to a real bridge or the network outside the fixture is needed.
   await page.route('https://routing.example.test/**', async route => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' });
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><body><button id="connect" type="button">Connect</button></body>' });
     if (!/^\/(src|@fs|@id|node_modules)\//.test(url.pathname)) return route.abort();
     const response = await request.get(new URL(url.pathname + url.search, baseURL).href);
     await route.fulfill({ response });
   });
   await page.goto('https://routing.example.test/?lang=zh-CN');
   await page.evaluate(async hasTrust => {
-    const { requestRouteAccess } = await (window as any).eval("import('/src/route-access.ts')");
+    const { checkRouteAccess } = await (window as any).eval("import('/src/route-access.ts')");
     let state = 'prompt';
     Object.defineProperty(navigator, 'permissions', {
       configurable: true,
@@ -240,12 +248,12 @@ for (const trusted of [true, false]) test(`允许回环后不再弹引导，本�
         'X-CloudSSH-Route-Permit': hasTrust ? 'p'.repeat(43) : '',
       } });
     };
-    (window as any).routeAccessResult = requestRouteAccess('prompt', new AbortController().signal);
+    document.getElementById('connect')!.addEventListener('click', event => {
+      (window as any).routeAccessResult = checkRouteAccess(new AbortController().signal, event);
+    });
   }, trusted);
-  const dialog = page.getByRole('dialog');
   expect(await page.evaluate(() => (window as any).routeAccessAttempts)).toEqual([]);
-  await dialog.getByRole('button', { name: '请求授权' }).click();
-  await expect(dialog).toHaveCount(0);
+  await page.locator('#connect').click();
   expect(await page.evaluate(() => (window as any).routeAccessResult)).toBe(trusted ? 'ready' : 'continue');
   expect(await page.evaluate(() => (window as any).routeAccessAttempts)).toEqual(
     ['HEAD http://127.0.0.1:37629/ omit']

@@ -9,31 +9,59 @@ import {
   activeLocalClick,
   forgetRememberedLocal,
   hasLocalEvidence,
+  isSmartRoutingDisabled,
   type LocalAccessBlock,
   localAccessBlock,
   mayRequestLocalAccess,
   pendingLocalPermission,
   probeLocal,
   readRoutePermit,
+  smartRoutingOptOutKey,
 } from './local-access';
 import { supportsLocalDevice } from './local-platform';
 import { BridgedLocalSocket } from './local-setup';
 import { readLocalSite } from './local-trust-guide';
-import {
-  checkRouteAccess,
-  type RouteAccessDecision,
-  type RouteAccessIssue,
-} from './route-access';
+import { checkRouteAccess, type RouteAccessDecision } from './route-access';
 import { FIRST_GAIN_MS, quickLocal, RouteQuality } from './route-quality';
 import type { ServerConfig } from './server-list';
 
-const optOutKey = 'cloudssh_smart_routing_disabled';
+const optOutKey = smartRoutingOptOutKey;
+const maxCooldownKeys = 64;
 
-function optedOut() {
+function readCooldowns(storageKey: string, now: number): Record<string, number> {
   try {
-    return localStorage.getItem(optOutKey) === 'true';
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const active: Record<string, number> = {};
+    for (const [key, until] of Object.entries(parsed)) {
+      if (typeof until === 'number' && Number.isFinite(until) && until > now && until <= now + 65000) {
+        active[key] = until;
+      }
+    }
+    return active;
   } catch {
-    return false;
+    return {};
+  }
+}
+
+function writeCooldown(
+  storageKey: string,
+  key: string,
+  until: number,
+  now: number,
+  overwrite = false
+) {
+  try {
+    const active = readCooldowns(storageKey, now);
+    active[key] = overwrite ? until : Math.max(active[key] ?? 0, until);
+    const entries = Object.entries(active)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, maxCooldownKeys);
+    localStorage.setItem(storageKey, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Storage is optional.
   }
 }
 
@@ -46,7 +74,10 @@ interface Candidate {
 
 class RouteDenied extends Error {}
 class ProbeError extends Error {
-  constructor(readonly reason: LocalAccessBlock | 'component' | 'no-permit' | 'rate-limit') {
+  constructor(
+    readonly reason: LocalAccessBlock | 'component' | 'no-permit' | 'rate-limit',
+    readonly retryAfterMs?: number
+  ) {
     super();
   }
 }
@@ -286,6 +317,7 @@ function relayLogin(id: number, token: string, port: MessagePort): () => void {
 export class SmartRouting {
   private candidates = new Map<number, Candidate>();
   private quality?: RouteQuality;
+  private cooldownKey?: string;
   private frame: RouteFrame;
   private loaded: Promise<void>;
   private generation = 0;
@@ -303,21 +335,30 @@ export class SmartRouting {
   private lastCheck = -Infinity;
   private suspended = 0;
   private retry = 0;
-  private accessBlock?: RouteAccessIssue;
+  private accessBlock?: 'prompt' | 'browser';
   private guided = false;
   private authorizing = false;
   // Stop new route work independently of the lifetime of open SSH sessions.
   private readonly disabled = new AbortController();
   private readonly routing: AbortSignal;
-  onAccessNeeded?: (issue: RouteAccessIssue, signal: AbortSignal) => Promise<RouteAccessDecision>;
+  onAccessNeeded?: (signal: AbortSignal) => Promise<RouteAccessDecision>;
   private openingDials = 0;
   private sessions = new Set<BridgedLocalSocket>();
   private next = new Map<number, number>();
 
   static create(scope: string, rows: () => ServerConfig[], signal: AbortSignal, debug = false) {
-    if (location.protocol !== 'https:' || !supportsLocalDevice() || !crypto.subtle || optedOut())
+    if (
+      location.protocol !== 'https:' ||
+      !supportsLocalDevice() ||
+      !crypto.subtle ||
+      isSmartRoutingDisabled()
+    )
       return;
     return new SmartRouting(scope, rows, signal, debug);
+  }
+
+  isActive() {
+    return !this.routing.aborted;
   }
 
   private constructor(
@@ -338,6 +379,7 @@ export class SmartRouting {
     );
     this.loaded = hash(scope).then(async (digest) => {
       if (routing.aborted) return;
+      this.cooldownKey = `cloudssh-route-cooldown:${digest}`;
       // Retire per-server preferences without applying them.
       try {
         localStorage.removeItem(`cloudssh-route-preference:${digest}`);
@@ -456,6 +498,16 @@ export class SmartRouting {
     this.hint = { id, until: Date.now() + 5000 };
   }
 
+  private sharedCooldown(key: string, now: number) {
+    if (!this.cooldownKey) return 0;
+    return readCooldowns(this.cooldownKey, now)[key] ?? 0;
+  }
+
+  private recordCooldown(key: string, until: number, now = Date.now(), overwrite = false) {
+    if (!this.cooldownKey) return;
+    writeCooldown(this.cooldownKey, key, until, now, overwrite);
+  }
+
   async refresh() {
     if (this.routing.aborted) return;
     const generation = ++this.generation;
@@ -488,13 +540,15 @@ export class SmartRouting {
     for (const [id, old] of this.candidates) {
       if (next.get(id) !== old) this.next.delete(id);
     }
-    // Carry the one-minute guard across reloads, even when the first live
-    // observation invalidates the cached measurements immediately afterwards.
+    // Carry the one-minute guard across reloads, network changes and sibling
+    // tabs so refreshes do not collide with the server's 55-second per-target limit.
+    const now = Date.now();
+    const shared = this.cooldownKey ? readCooldowns(this.cooldownKey, now) : {};
     for (const entry of entries) {
       const last = this.quality?.lastProbe(entry.key);
-      if (last && last <= Date.now()) {
-        this.next.set(entry.id, Math.max(this.next.get(entry.id) ?? 0, last + 60000));
-      }
+      const localUntil = last && last <= now ? last + 60000 : 0;
+      const until = Math.max(this.next.get(entry.id) ?? 0, localUntil, shared[entry.key] ?? 0);
+      if (until > now) this.next.set(entry.id, until);
     }
     this.candidates = next;
     this.quality?.retain(entries.map((entry) => entry.key));
@@ -531,7 +585,14 @@ export class SmartRouting {
     });
     if (!response.ok) {
       if ([401, 403, 409].includes(response.status)) throw new RouteDenied(t('routing.denied'));
-      if (response.status === 429) throw new ProbeError('rate-limit');
+      if (response.status === 429) {
+        const retryAfter = Number(response.headers?.get('Retry-After'));
+        const retryAfterMs =
+          Number.isFinite(retryAfter) && retryAfter >= 1 && retryAfter <= 60
+            ? Math.ceil(retryAfter) * 1000
+            : 60000;
+        throw new ProbeError('rate-limit', retryAfterMs);
+      }
       throw unavailable();
     }
     const value = response.status === 204 ? undefined : await response.json();
@@ -584,7 +645,9 @@ export class SmartRouting {
       if (!interactive || this.relayTail || !this.measuring.progress.localDone) return;
     }
     if (now < this.reserveUntil && !interactive) return;
-    const due = (item: Candidate) => (this.next.get(item.id) ?? 0) <= now && quality.due(item.key);
+    const due = (item: Candidate) =>
+      Math.max(this.next.get(item.id) ?? 0, this.sharedCooldown(item.key, now)) <= now &&
+      quality.due(item.key);
     const pool = clicked ? [clicked] : [...this.candidates.values()];
     let entry: Candidate | undefined;
     let best = -Infinity;
@@ -643,6 +706,7 @@ export class SmartRouting {
       !document.hidden &&
       navigator.onLine &&
       this.candidates.get(target.id) === target;
+    let rateLimited = false;
     this.lastCheck = Date.now();
     try {
       const { permit, marker } = await this.frame.open(false, !entry);
@@ -662,6 +726,7 @@ export class SmartRouting {
       this.nextBackground = started + 6100;
       this.nextProbe = started + 1100;
       this.next.set(entry.id, started + 60000);
+      this.recordCooldown(entry.key, started + 60000, started);
       const { local, worker, timedOut, edge, pairedEdge } = await this.measurePair(
         entry,
         permit,
@@ -677,12 +742,23 @@ export class SmartRouting {
       this.trace('probe', entry);
     } catch (error) {
       if (!current()) return;
-      if (!progress.permitted) this.deferAccess(routeError(error));
+      if (error instanceof ProbeError && error.reason === 'rate-limit' && entry) {
+        rateLimited = true;
+        const now = Date.now();
+        const until = now + (error.retryAfterMs ?? 60000);
+        this.next.set(entry.id, until);
+        this.recordCooldown(entry.key, until, now, true);
+      } else if (!progress.permitted) {
+        this.deferAccess(routeError(error));
+      }
       this.trace('skip', entry, routeError(error), false);
     } finally {
       if (suspended === this.suspended) this.lastCheck = Date.now();
-      if (entry && progress.permitted && this.candidates.get(entry.id) === entry)
-        this.next.set(entry.id, Date.now() + 60000);
+      if (entry && progress.permitted && !rateLimited && this.candidates.get(entry.id) === entry) {
+        const now = Date.now();
+        this.next.set(entry.id, now + 60000);
+        this.recordCooldown(entry.key, now + 60000, now);
+      }
     }
   }
 
@@ -827,10 +903,7 @@ export class SmartRouting {
       this.trace('connect', entry, reason, false);
       return null;
     };
-    const showAccessGuide = async (
-      reason: string,
-      issue: RouteAccessIssue
-    ): Promise<BridgedLocalSocket | null> => {
+    const showAccessGuide = async (reason: string): Promise<BridgedLocalSocket | null> => {
       if (
         !interactive ||
         !this.onAccessNeeded ||
@@ -841,16 +914,11 @@ export class SmartRouting {
       )
         return fallback(reason);
       this.guided = true;
-      this.trace(
-        'access',
-        entry,
-        issue === 'prompt' ? 'request-access' : 'browser-permission',
-        false
-      );
+      this.trace('access', entry, 'browser-permission', false);
       this.authorizing = true;
       let decision: RouteAccessDecision;
       try {
-        decision = await this.onAccessNeeded(issue, this.routing);
+        decision = await this.onAccessNeeded(this.routing);
       } finally {
         this.authorizing = false;
       }
@@ -915,7 +983,7 @@ export class SmartRouting {
           this.reserveUntil = 0;
           return this.attempt(row, undefined, true);
         }
-        if (outcome === 'browser') return showAccessGuide(blocked, 'browser');
+        if (outcome === 'browser') return showAccessGuide(blocked);
         return fallback(blocked);
       }
       if (this.accessBlock) {

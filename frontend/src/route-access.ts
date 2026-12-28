@@ -1,4 +1,4 @@
-import { localizedElement, t } from './i18n';
+import { localizedElement } from './i18n';
 import {
   activeLocalClick,
   localAccessBlock,
@@ -11,7 +11,6 @@ import {
 import { readLocalSite } from './local-trust-guide';
 import { createModalHeader } from './modal-ui';
 
-export type RouteAccessIssue = 'prompt' | 'browser';
 export type RouteAccessDecision = 'ready' | 'continue' | 'disabled';
 
 export async function checkRouteAccess(
@@ -55,11 +54,8 @@ export async function checkRouteAccess(
   return 'ready';
 }
 
-/** Only reached from a real Connect/Duplicate, never from a background measurement. */
-export function requestRouteAccess(
-  issue: RouteAccessIssue,
-  signal: AbortSignal
-): Promise<RouteAccessDecision> {
+/** Only reached when a real Connect/Duplicate probe failed while permission still asks. */
+export function requestRouteAccess(signal: AbortSignal): Promise<RouteAccessDecision> {
   if (signal.aborted || document.hidden) return Promise.resolve('continue');
   return new Promise((resolve) => {
     const dialog = document.createElement('dialog');
@@ -72,12 +68,11 @@ export function requestRouteAccess(
     const { header } = createModalHeader('route-access-title', 'routing.accessTitle', () =>
       dialog.close()
     );
-    const canAsk = issue === 'prompt';
     // Only the wording varies by browser. Access is decided by the Permissions API.
     const help = /\bFirefox\//i.test(navigator.userAgent)
       ? 'routing.browserHelpFirefox'
       : 'routing.browserHelp';
-    const hint = localizedElement('p', canAsk ? 'routing.promptHelp' : help);
+    const hint = localizedElement('p', help);
     hint.id = 'route-access-help';
     hint.className = 'text-sm text-muted mt-3 leading-relaxed whitespace-pre-line';
     hint.setAttribute('role', 'status');
@@ -93,51 +88,17 @@ export function requestRouteAccess(
     panel.append(header, hint, actions);
     dialog.append(panel);
 
-    const lifetime = new AbortController();
     const cancel = () => dialog.close();
     signal.addEventListener('abort', cancel, { once: true });
     dialog.addEventListener(
       'close',
       () => {
-        lifetime.abort();
         signal.removeEventListener('abort', cancel);
         dialog.remove();
-        const decision = dialog.returnValue;
-        if (!signal.aborted && (decision === 'disabled' || decision === 'ready')) resolve(decision);
-        else resolve('continue');
+        resolve(!signal.aborted && dialog.returnValue === 'disabled' ? 'disabled' : 'continue');
       },
       { once: true }
     );
-
-    if (canAsk) {
-      const ask = localizedElement('button', 'routing.accessRequest');
-      ask.type = 'button';
-      ask.className = 'cyber-button text-primary text-xs px-3 py-2';
-      actions.append(ask);
-      ask.onclick = async (event) => {
-        if (
-          !activeLocalClick(event) ||
-          ask.disabled ||
-          !dialog.open ||
-          document.hidden ||
-          signal.aborted
-        )
-          return;
-        ask.disabled = true;
-        const result = checkRouteAccess(AbortSignal.any([signal, lifetime.signal]), event);
-        hint.dataset.i18n = 'routing.requesting';
-        hint.textContent = t('routing.requesting');
-        const decision = await result;
-        if (!dialog.open || signal.aborted) return;
-        if (decision !== 'browser') {
-          dialog.close(decision);
-          return;
-        }
-        ask.remove();
-        hint.dataset.i18n = help;
-        hint.textContent = t(help);
-      };
-    }
     document.body.append(dialog);
     dialog.showModal();
   });

@@ -247,7 +247,9 @@ export class ServerList {
   private checkingOwner = false;
   private retryOwnerCheck = false;
   private onLogout: () => void;
-  private readonly routing?: SmartRouting;
+  private routing?: SmartRouting;
+  private readonly routingScope: string;
+  private readonly routeDebug: boolean;
   private onConnect: (connection: string | SessionSocket, serverName: string, hostInfo?: SSHHostInfo) => void;
   private editingServerId: number | null = null;
   private editingOriginalAuthMethod: ServerConfig['auth_method'] | null = null;
@@ -286,9 +288,17 @@ export class ServerList {
     private readonly openRdp?: (id: string) => void,
   ) {
     this.user = user;
-    this.routing = SmartRouting.create(`${config.authMode}:${serverOwnerKey(user)}:${user.id}`,
-      () => this.servers, this.modalEvents.signal, config.routeDebug === true);
-    if (this.routing) this.routing.onAccessNeeded = requestRouteAccess;
+    this.routingScope = `${config.authMode}:${serverOwnerKey(user)}:${user.id}`;
+    this.routeDebug = config.routeDebug === true;
+    this.initSmartRouting();
+    window.addEventListener('cloudssh:smart-routing-enabled', () => this.initSmartRouting(), {
+      signal: this.modalEvents.signal,
+    });
+    window.addEventListener('storage', (event) => {
+      if (event.key === 'cloudssh_smart_routing_disabled' && event.newValue !== 'true') {
+        this.initSmartRouting();
+      }
+    }, { signal: this.modalEvents.signal });
     this.browserDevices = new BrowserDevices(this.modalEvents.signal, () => {
       this.currentPage = 1;
       this.renderServerGrid();
@@ -956,11 +966,9 @@ export class ServerList {
       const server = entry.row;
       const connect = document.getElementById(`connect-${server.id}`);
       connect?.addEventListener('click', event => this.connectServer(server.id, event));
-      if (this.routing) {
-        const hint = () => this.routing?.prioritize(server.id);
-        connect?.addEventListener('pointerenter', hint);
-        connect?.addEventListener('focus', hint);
-      }
+      const hint = () => this.routing?.prioritize(server.id);
+      connect?.addEventListener('pointerenter', hint);
+      connect?.addEventListener('focus', hint);
       document
         .getElementById(`clone-${server.id}`)
         ?.addEventListener('click', () => this.showModal('clone', server));
@@ -1321,6 +1329,20 @@ export class ServerList {
   }
 
   // ==================== 服务器操作 ====================
+
+  private initSmartRouting(): void {
+    if (this.disposed || this.routing?.isActive()) return;
+    this.routing = SmartRouting.create(
+      this.routingScope,
+      () => this.servers,
+      this.modalEvents.signal,
+      this.routeDebug
+    );
+    if (this.routing) {
+      this.routing.onAccessNeeded = requestRouteAccess;
+      if (this.servers.length) void this.routing.refresh();
+    }
+  }
 
   workerObserver(serverId: number) {
     return this.routing?.routeObserver(serverId, false);
