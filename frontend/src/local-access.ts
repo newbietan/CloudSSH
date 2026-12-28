@@ -4,43 +4,87 @@ import { readLocalSite } from './local-trust-guide';
 // Both Local UI and explicit SSH connections use the same loopback HEAD.
 // Its success is never a site grant, a cached permit, or authority to dial.
 const seenKey = 'cloudssh_local_seen';
+const presentKey = 'cloudssh_local_present';
 let observed = false;
-// UI evidence only. Neither a previous tab nor a permission setting proves
-// that CloudSSH Local is installed here. Never probe just to show a prompt.
+// UI/probe hint only. Neither a prior observation nor a stored marker grants
+// browser permission or site trust; failures and explicit denials clear both.
 let detectedAt: number | undefined;
 export function recentlyDetectedLocal() {
   if (detectedAt === undefined) return false;
   const age = Date.now() - detectedAt;
   return age >= 0 && age < 5 * 60_000;
 }
+
+function rememberLocal() {
+  try {
+    localStorage.setItem(presentKey, 'true');
+  } catch {
+    // Storage is optional.
+  }
+}
+
+export function forgetRememberedLocal() {
+  try {
+    localStorage.removeItem(presentKey);
+  } catch {
+    // Storage is optional.
+  }
+}
+
+export function hasRememberedLocal() {
+  try {
+    return localStorage.getItem(presentKey) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function hasLocalEvidence() {
+  return recentlyDetectedLocal() || hasRememberedLocal();
+}
+
 const watched = new Map<string, PermissionStatus>();
 
-function forgetObservation() {
+function forgetObservation(clearEvidence = false) {
   observed = false;
   try {
     sessionStorage.removeItem(seenKey);
   } catch {
     // Storage is optional.
   }
+  if (clearEvidence) {
+    detectedAt = undefined;
+    forgetRememberedLocal();
+  }
 }
 
-export function localDeviceReady(source: 'device' | 'connect' = 'device') {
-  detectedAt = Date.now();
-  if (observed) return;
+function recordObservation(routeCapable: boolean, notifyReady: boolean) {
+  if (routeCapable) {
+    detectedAt = Date.now();
+    rememberLocal();
+  } else {
+    detectedAt = undefined;
+    forgetRememberedLocal();
+  }
+  const wasObserved = observed;
   observed = true;
   try {
     sessionStorage.setItem(seenKey, 'true');
   } catch {
     // Evidence is still available to this document.
   }
-  if (source === 'device') window.dispatchEvent(new Event('cloudssh:local-device-ready'));
+  if (notifyReady && !wasObserved) window.dispatchEvent(new Event('cloudssh:local-device-ready'));
+}
+
+export function localDeviceReady(source: 'device' | 'connect' = 'device') {
+  recordObservation(true, source === 'device');
 }
 
 function permissionChanged(event: Event) {
-  forgetObservation();
-  const granted = (event.currentTarget as PermissionStatus).state === 'granted';
+  const state = (event.currentTarget as PermissionStatus).state;
+  forgetObservation(state === 'denied');
   window.dispatchEvent(
-    new CustomEvent('cloudssh:local-permission-changed', { detail: { granted } })
+    new CustomEvent('cloudssh:local-permission-changed', { detail: { granted: state === 'granted' } })
   );
 }
 
@@ -48,10 +92,13 @@ export function resetLocalAccess() {
   for (const status of watched.values()) status.removeEventListener('change', permissionChanged);
   watched.clear();
   detectedAt = undefined;
-  forgetObservation();
+  forgetObservation(false);
 }
 
-type NetworkPermission = 'loopback-network' | 'local-network-access' | 'local-network';
+// For 127.0.0.1, use the most specific supported permission. On Edge the
+// combined alias can report a LAN-only grant or denial, not loopback access.
+const permissionOrder = ['loopback-network', 'local-network-access', 'local-network'] as const;
+type NetworkPermission = (typeof permissionOrder)[number];
 export type LocalAccessBlock = `${NetworkPermission}-${'prompt' | 'denied'}` | 'local-permission';
 
 async function permission(name: NetworkPermission): Promise<PermissionState | undefined> {
@@ -67,36 +114,25 @@ async function permission(name: NetworkPermission): Promise<PermissionState | un
     status.addEventListener('change', permissionChanged);
   }
   if (status.state === 'granted' || status.state === 'prompt') return status.state;
-  forgetObservation();
+  forgetObservation(true);
   return 'denied';
 }
 
 // Only fixed diagnostics leave this module; never expose a PermissionStatus or an error.
-export async function localAccessBlock(
-  interactive = false,
-  allowTabHint = false
-): Promise<LocalAccessBlock | null> {
-  const loopback = await permission('loopback-network');
-  if (loopback === 'granted') return null;
-  if (loopback === 'denied') return 'loopback-network-denied';
-  if (loopback === 'prompt') {
-    // LAN and loopback are distinct. A LAN denial (or a combined alias)
-    // cannot veto a user's request for 127.0.0.1 when loopback itself asks.
-    // Silent probes still need current-page evidence AND an older grant.
-    if (!observed) return 'loopback-network-prompt';
-    const legacy = await permission('local-network-access');
-    if (legacy === 'denied')
-      return interactive ? 'loopback-network-prompt' : 'local-network-access-denied';
-    if ((await permission('local-network')) === 'denied')
-      return interactive ? 'loopback-network-prompt' : 'local-network-denied';
-    return observed && legacy === 'granted' ? null : 'loopback-network-prompt';
-  }
-  for (const name of ['local-network-access', 'local-network'] as const) {
+export async function localAccessBlock(allowTabHint = false): Promise<LocalAccessBlock | null> {
+  for (const name of permissionOrder) {
     const state = await permission(name);
-    if (state !== undefined) return state === 'granted' ? null : `${name}-${state}`;
+    if (state !== undefined) {
+      if (state === 'granted') return null;
+      if (state === 'denied') return `${name}-denied`;
+      // Never infer loopback access from a LAN or combined alias. Only a live,
+      // verified 204 from 127.0.0.1:37629 in this document proves this browser
+      // allows loopback access without prompting.
+      return observed ? null : `${name}-prompt`;
+    }
   }
   // Only engines with no queryable name can reuse an ordinary check from
-  // earlier in this tab. This cannot turn a queryable prompt into a grant.
+  // earlier in this tab. This cannot override a queryable denial.
   if (observed) return null;
   try {
     if (allowTabHint && sessionStorage.getItem(seenKey) === 'true') return null;
@@ -106,11 +142,11 @@ export async function localAccessBlock(
   return 'local-permission';
 }
 
-// The preflight before showing the dialog installed the live listener. A
-// still-pending native request can start in the button's own click handler.
-// Never use this for silent checks or to infer a grant.
+// The preflight installed the live listener. A still-pending native request can
+// start synchronously in the click handler without an extra permissions await.
 export function pendingLocalPermission(): LocalAccessBlock | undefined {
-  for (const name of ['loopback-network', 'local-network-access', 'local-network'] as const) {
+  if (observed) return undefined;
+  for (const name of permissionOrder) {
     const status = watched.get(name);
     if (status) return status.state === 'prompt' ? `${name}-prompt` : undefined;
   }
@@ -125,7 +161,7 @@ export function mayRequestLocalAccess(reason: string) {
 }
 
 export async function canCheckLocalSilently() {
-  return (await localAccessBlock(false, true)) === null;
+  return (await localAccessBlock(true)) === null;
 }
 
 /** The guide may verify availability, but every route operation needs its own HEAD. */
@@ -141,7 +177,7 @@ export function readRoutePermit(head: Response) {
 }
 
 /** Fixed, credentialless HEAD for both ordinary setup and silent rechecks. */
-export async function probeLocal(signal: AbortSignal) {
+export async function probeLocal(signal: AbortSignal, source: 'device' | 'connect' = 'device') {
   try {
     // Browsers that implement Local Network Access can classify this
     // request up front. Older Fetch implementations ignore the hint.
@@ -157,17 +193,15 @@ export async function probeLocal(signal: AbortSignal) {
     const response = await fetch(`${LOCAL_ORIGIN}/`, options);
     if (signal.aborted) return response;
     if (response.status !== 204 || response.headers.get('X-CloudSSH-Local') !== 'embed-v1') {
-      detectedAt = undefined;
-      forgetObservation();
+      forgetObservation(true);
     } else {
-      detectedAt =
-        readRoutePermit(response) || readLocalSite(response.headers) ? Date.now() : undefined;
+      const routeCapable = Boolean(readRoutePermit(response) || readLocalSite(response.headers));
+      recordObservation(routeCapable, routeCapable && source === 'device');
     }
     return response;
   } catch (error) {
     if (!signal.aborted || signal.reason?.name === 'TimeoutError') {
-      detectedAt = undefined;
-      forgetObservation();
+      forgetObservation(true);
     }
     throw error;
   }

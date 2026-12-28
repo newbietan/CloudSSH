@@ -1,7 +1,6 @@
 import { localizedElement, t } from './i18n';
 import {
   activeLocalClick,
-  canCheckLocalSilently,
   localAccessBlock,
   localDeviceReady,
   mayRequestLocalAccess,
@@ -15,23 +14,29 @@ import { createModalHeader } from './modal-ui';
 export type RouteAccessIssue = 'prompt' | 'browser';
 export type RouteAccessDecision = 'ready' | 'continue' | 'disabled';
 
-// Only the first explicit permission button can ask the browser. Retrying
-// after a manual settings change must be silent.
-export async function checkRouteAccess(signal: AbortSignal, request?: MouseEvent) {
-  const active = activeLocalClick(request);
-  const pending = active ? pendingLocalPermission() : undefined;
-  const blocked = pending ?? (await localAccessBlock(active));
-  if (blocked && (!mayRequestLocalAccess(blocked) || !activeLocalClick(request))) return 'browser';
+export async function checkRouteAccess(
+  signal: AbortSignal,
+  request: MouseEvent
+): Promise<'ready' | 'continue' | 'browser'> {
+  if (!activeLocalClick(request)) return 'browser';
+  const blocked = pendingLocalPermission() ?? (await localAccessBlock());
+  if (blocked && !mayRequestLocalAccess(blocked)) return 'continue';
+  if (!activeLocalClick(request)) return 'browser';
   if (signal.aborted || document.hidden || !navigator.onLine) return 'continue';
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(blocked ? 30000 : 5000)]);
   let head: Response;
   try {
-    head = await probeLocal(deadline);
+    head = await probeLocal(deadline, 'connect');
   } catch {
-    // A browser can grant access even if Local is not running. Don't ask
-    // for the same grant again, and never treat a failure as a permit.
-    if (signal.aborted) return 'continue';
-    return blocked && (await canCheckLocalSilently()) ? 'continue' : 'browser';
+    // Abort or 30s timeout: let the user's connection proceed through Worker.
+    if (signal.aborted || deadline.aborted) return 'continue';
+    // Re-check permission after the failed request:
+    // - null ('granted'): browser allowed access, so CloudSSH Local is not running -> silent Worker.
+    // - '*-denied': user explicitly declined the native browser prompt -> silent Worker.
+    // - '*-prompt' / 'local-permission': native prompt was suppressed or dismissed -> show guidance.
+    const after = await localAccessBlock();
+    if (after === null || after.endsWith('-denied')) return 'continue';
+    return 'browser';
   }
   if (
     deadline.aborted ||
@@ -44,7 +49,10 @@ export async function checkRouteAccess(signal: AbortSignal, request?: MouseEvent
   // Local trust is separate. Without a permit, continue through Worker
   // rather than opening another guide or granting trust on the user's behalf.
   if (!permitted) return 'continue';
-  return (await canCheckLocalSilently()) ? 'ready' : 'browser';
+  // A verified 204 + valid permit from 127.0.0.1:37629 is direct proof that
+  // loopback access works in this browser, even when Permissions API still
+  // reports 'prompt' (e.g., local proxy or non-blocking LNA rollout).
+  return 'ready';
 }
 
 /** Only reached from a real Connect/Duplicate, never from a background measurement. */
@@ -64,8 +72,12 @@ export function requestRouteAccess(
     const { header } = createModalHeader('route-access-title', 'routing.accessTitle', () =>
       dialog.close()
     );
-    let canAsk = issue === 'prompt';
-    const hint = localizedElement('p', canAsk ? 'routing.promptHelp' : 'routing.browserHelp');
+    const canAsk = issue === 'prompt';
+    // Only the wording varies by browser. Access is decided by the Permissions API.
+    const help = /\bFirefox\//i.test(navigator.userAgent)
+      ? 'routing.browserHelpFirefox'
+      : 'routing.browserHelp';
+    const hint = localizedElement('p', canAsk ? 'routing.promptHelp' : help);
     hint.id = 'route-access-help';
     hint.className = 'text-sm text-muted mt-3 leading-relaxed whitespace-pre-line';
     hint.setAttribute('role', 'status');
@@ -77,13 +89,7 @@ export function requestRouteAccess(
     later.onclick = (event) => {
       if (activeLocalClick(event)) dialog.close('disabled');
     };
-    const recheck = localizedElement(
-      'button',
-      canAsk ? 'routing.accessRequest' : 'routing.accessCheck'
-    );
-    recheck.type = 'button';
-    recheck.className = 'cyber-button text-primary text-xs px-3 py-2';
-    actions.append(later, recheck);
+    actions.append(later);
     panel.append(header, hint, actions);
     dialog.append(panel);
 
@@ -103,33 +109,35 @@ export function requestRouteAccess(
       { once: true }
     );
 
-    recheck.onclick = async (event) => {
-      if (
-        !activeLocalClick(event) ||
-        recheck.disabled ||
-        !dialog.open ||
-        document.hidden ||
-        signal.aborted
-      )
-        return;
-      recheck.disabled = true;
-      const request = canAsk ? event : undefined;
-      canAsk = false;
-      const pending = request ? 'routing.requesting' : 'local.checking';
-      hint.dataset.i18n = pending;
-      hint.textContent = t(pending);
-      const result = await checkRouteAccess(AbortSignal.any([signal, lifetime.signal]), request);
-      if (!dialog.open || signal.aborted) return;
-      if (result !== 'browser') {
-        dialog.close(result);
-        return;
-      }
-      hint.dataset.i18n = 'routing.browserHelp';
-      hint.textContent = t('routing.browserHelp');
-      recheck.dataset.i18n = 'routing.accessCheck';
-      recheck.textContent = t('routing.accessCheck');
-      recheck.disabled = false;
-    };
+    if (canAsk) {
+      const ask = localizedElement('button', 'routing.accessRequest');
+      ask.type = 'button';
+      ask.className = 'cyber-button text-primary text-xs px-3 py-2';
+      actions.append(ask);
+      ask.onclick = async (event) => {
+        if (
+          !activeLocalClick(event) ||
+          ask.disabled ||
+          !dialog.open ||
+          document.hidden ||
+          signal.aborted
+        )
+          return;
+        ask.disabled = true;
+        const result = checkRouteAccess(AbortSignal.any([signal, lifetime.signal]), event);
+        hint.dataset.i18n = 'routing.requesting';
+        hint.textContent = t('routing.requesting');
+        const decision = await result;
+        if (!dialog.open || signal.aborted) return;
+        if (decision !== 'browser') {
+          dialog.close(decision);
+          return;
+        }
+        ask.remove();
+        hint.dataset.i18n = help;
+        hint.textContent = t(help);
+      };
+    }
     document.body.append(dialog);
     dialog.showModal();
   });

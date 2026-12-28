@@ -7,17 +7,23 @@ import { isRestrictedTcpPort } from '../../src/tcp-port-policy';
 import { t } from './i18n';
 import {
   activeLocalClick,
+  forgetRememberedLocal,
+  hasLocalEvidence,
   type LocalAccessBlock,
   localAccessBlock,
   mayRequestLocalAccess,
+  pendingLocalPermission,
   probeLocal,
   readRoutePermit,
-  recentlyDetectedLocal,
 } from './local-access';
 import { supportsLocalDevice } from './local-platform';
 import { BridgedLocalSocket } from './local-setup';
 import { readLocalSite } from './local-trust-guide';
-import type { RouteAccessDecision, RouteAccessIssue } from './route-access';
+import {
+  checkRouteAccess,
+  type RouteAccessDecision,
+  type RouteAccessIssue,
+} from './route-access';
 import { FIRST_GAIN_MS, quickLocal, RouteQuality } from './route-quality';
 import type { ServerConfig } from './server-list';
 
@@ -187,7 +193,7 @@ class RouteFrame {
     if (blocked) throw new ProbeError(blocked);
     if (this.signal.aborted || document.hidden || !navigator.onLine) throw unavailable();
     const signal = AbortSignal.any([this.signal, AbortSignal.timeout(dial ? 1500 : 5000)]);
-    const head = await probeLocal(signal);
+    const head = await probeLocal(signal, 'connect');
     if (signal.aborted || document.hidden || !navigator.onLine) throw unavailable();
     const permit = readRoutePermit(head);
     if (!permit) {
@@ -373,7 +379,7 @@ export class SmartRouting {
     const resumeLocal = async () => {
       // A silent check might still be about to set the component cooldown.
       await this.measuring?.done;
-      if (!this.retry || routing.aborted) return;
+      if ((!this.retry && !this.accessBlock) || routing.aborted) return;
       this.retry = 0;
       this.accessBlock = undefined;
       this.lastCheck = -Infinity;
@@ -385,7 +391,7 @@ export class SmartRouting {
       // for it. Don't invalidate that probe. Revocation still cancels it.
       if (
         !trust &&
-        (this.measuring || this.openingDials) &&
+        (this.measuring || this.openingDials || this.authorizing) &&
         (event as CustomEvent).detail?.granted === true
       ) {
         this.trace('network', undefined, 'permission-changed', false);
@@ -817,25 +823,23 @@ export class SmartRouting {
     }
     const interactive = activeLocalClick(click);
     const prefer = () => quality.prefer(key);
-    // This branch runs only BEFORE any SSH dial. Do not carry the original
-    // activation across a dialog or silently retry a failed SSH connection.
-    const fallbackToWorker = async (reason?: string, requested?: RouteAccessIssue) => {
-      const fallback = () => {
-        this.trace('connect', entry, reason, false);
-        return null;
-      };
-      const issue = requested ?? (this.retry > Date.now() ? this.accessBlock : undefined);
+    const fallback = (reason?: string) => {
+      this.trace('connect', entry, reason, false);
+      return null;
+    };
+    const showAccessGuide = async (
+      reason: string,
+      issue: RouteAccessIssue
+    ): Promise<BridgedLocalSocket | null> => {
       if (
         !interactive ||
-        !issue ||
         !this.onAccessNeeded ||
-        !recentlyDetectedLocal() ||
         this.guided ||
         this.disabled.signal.aborted ||
         document.hidden ||
         !navigator.onLine
       )
-        return fallback();
+        return fallback(reason);
       this.guided = true;
       this.trace(
         'access',
@@ -851,6 +855,7 @@ export class SmartRouting {
         this.authorizing = false;
       }
       if (decision === 'disabled') {
+        forgetRememberedLocal();
         try {
           localStorage.setItem(optOutKey, 'true');
         } catch {
@@ -865,7 +870,7 @@ export class SmartRouting {
         document.hidden ||
         !navigator.onLine
       )
-        return fallback();
+        return fallback(reason);
       this.retry = 0;
       this.accessBlock = undefined;
       this.lastCheck = -Infinity;
@@ -874,28 +879,61 @@ export class SmartRouting {
     };
     entry.requestedUntil = Date.now() + 4 * 60000;
     // Permission is a prerequisite, not a side effect of winning a probe slot.
-    // The in-page dialog gets its own gesture. No activation enters the queue.
+    // On a real Connect click with prior Local evidence, probe directly first so
+    // non-blocking browsers enable silently and strict LNA browsers can show
+    // their native prompt immediately. Show in-page guidance only if the browser
+    // suppressed or failed to complete the native request; explicit denial or
+    // a missing component stays silent.
     if (interactive && this.onAccessNeeded && !document.hidden && navigator.onLine) {
-      const blocked = await localAccessBlock(true);
+      const blocked = pendingLocalPermission() ?? (await localAccessBlock());
       if (withdrawn()) throw new RouteDenied(t('routing.denied'));
-      if (blocked)
-        return fallbackToWorker(blocked, mayRequestLocalAccess(blocked) ? 'prompt' : 'browser');
+      if (blocked) {
+        if (
+          !mayRequestLocalAccess(blocked) ||
+          !hasLocalEvidence() ||
+          this.guided ||
+          this.authorizing
+        ) {
+          return fallback(blocked);
+        }
+        this.trace('access', entry, 'request-access', false);
+        this.authorizing = true;
+        let outcome: 'ready' | 'continue' | 'browser';
+        try {
+          outcome = await checkRouteAccess(this.routing, click!);
+        } finally {
+          this.authorizing = false;
+        }
+        if (key !== (await revision(row)) || withdrawn())
+          throw new RouteDenied(t('routing.denied'));
+        if (this.disabled.signal.aborted || document.hidden || !navigator.onLine)
+          return fallback(blocked);
+        if (outcome === 'ready') {
+          this.retry = 0;
+          this.accessBlock = undefined;
+          this.lastCheck = -Infinity;
+          this.reserveUntil = 0;
+          return this.attempt(row, undefined, true);
+        }
+        if (outcome === 'browser') return showAccessGuide(blocked, 'browser');
+        return fallback(blocked);
+      }
       if (this.accessBlock) {
         this.accessBlock = undefined;
         this.retry = 0;
         this.lastCheck = -Infinity;
       }
     }
-    let fallback: string | undefined;
+    let fallbackReason: string | undefined;
     if (!prefer()) {
       const decision = quality.pendingDecision(key, interactive || checked);
       const pending = this.collectDue(entry, false, interactive || checked);
       if (pending?.entry === entry) {
         if (decision) await waitForProbe(pending, decision);
         if (decision && (this.measuring === pending || this.relayTail === pending))
-          fallback = 'probe-pending';
+          fallbackReason = 'probe-pending';
       } else if (quality.due(key) && !pending) {
-        fallback = this.measuring ? 'probe-busy' : 'probe-budget';
+        fallbackReason = this.measuring ? 'probe-busy' : 'probe-budget';
       }
     }
     if (withdrawn()) throw new RouteDenied(t('routing.denied'));
@@ -903,9 +941,9 @@ export class SmartRouting {
     // joins a probe. Recheck the actual permission at the dial instead.
     const paused = this.retry > Date.now() && !(interactive && this.accessBlock === 'prompt');
     if (network !== this.network || !prefer() || paused) {
-      if (network !== this.network) fallback = 'recheck';
-      if (paused) fallback = 'component-backoff';
-      return fallbackToWorker(fallback);
+      if (network !== this.network) fallbackReason = 'recheck';
+      if (paused) fallbackReason = 'component-backoff';
+      return fallback(fallbackReason);
     }
     // A cached choice is not authority. Every dial still requires a fresh permit.
     const suspended = this.suspended;
@@ -917,14 +955,14 @@ export class SmartRouting {
         if (error instanceof ProbeError && network === this.network && !withdrawn()) {
           this.deferAccess(reason);
         }
-        fallback = reason;
+        fallbackReason = reason;
         return null;
       })
       .finally(() => {
         this.openingDials--;
       });
     if (withdrawn()) throw new RouteDenied(t('routing.denied'));
-    if (!fresh) return fallbackToWorker(fallback);
+    if (!fresh) return fallback(fallbackReason);
     if (suspended !== this.suspended || document.hidden) return null;
     if (network === this.network) {
       this.retry = 0;

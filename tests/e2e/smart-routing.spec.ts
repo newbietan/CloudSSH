@@ -58,6 +58,23 @@ test('服务器自动选路，不显示手动选择器，刷新后复用同一�
 
   await load();
   await expect.poll(() => page.evaluate(() => (window as any).measuredTargets)).toEqual([1]);
+  // The mock records its call before the asynchronous IndexedDB write.
+  // Navigate only after the pair is readable from a separate transaction.
+  await expect.poll(() => page.evaluate(async () => {
+    const db = (await indexedDB.databases()).find(item => item.name?.startsWith('cloudssh-route-quality:'));
+    if (!db?.name) return 0;
+    const name = db.name;
+    return new Promise<number>((resolve, reject) => {
+      const open = indexedDB.open(name);
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const read = open.result.transaction('metrics').objectStore('metrics').getAll();
+        read.onsuccess = () => resolve(read.result[0]?.pairs?.length ?? 0);
+        read.onerror = () => reject(read.error);
+        open.result.close();
+      };
+    });
+  })).toBe(1);
   await expect(page.locator('#card-1, #card-2').getByRole('combobox')).toHaveCount(0);
   await expect(page.locator('[id^="route-picker-"]')).toHaveCount(0);
   await load();
@@ -65,19 +82,24 @@ test('服务器自动选路，不显示手动选择器，刷新后复用同一�
   expect(await page.evaluate(() => (window as any).measuredTargets)).toEqual([]);
 });
 
-for (const action of ['未检测到组件', '手动重试', '停用'] as const) test(`智能路由：${action}后继续原目标`, async ({ page }) => {
+for (const action of ['未检测到组件', '直通启用', '手动刷新', '停用'] as const) test(`智能路由：${action}后继续原目标`, async ({ page }) => {
   const load = await mockRoutingList(page);
   let worker = 0;
   await page.route('**/api/servers/1/connect', route => {
     worker++;
     return route.fulfill({ status: 503, json: { error: 'Unavailable' } });
   });
-  await load(async () => {
+  const openList = () => load(async () => {
     const { SmartRouting } = await (window as any).eval("import('/src/smart-routing.ts')");
-    const seen = (window as any).seen = { windows: 0, heads: 0, pairs: 0, state: 'prompt' };
+    const seen = (window as any).seen = {
+      windows: 0, heads: 0, pairs: 0, state: (window as any).permissionAfterReload ?? 'prompt',
+      passthrough: (window as any).passthrough === true,
+    };
     window.open = () => { seen.windows++; return null; };
     Object.defineProperty(navigator, 'permissions', {
-      configurable: true, value: { query: async () => ({ state: seen.state }) },
+      // The combined permission can say granted while Apps on device still asks.
+      configurable: true, value: { query: async ({ name }: { name: string }) =>
+        ({ state: name === 'loopback-network' ? seen.state : 'granted' }) },
     });
     const fetch = window.fetch;
     window.fetch = async (url, init) => {
@@ -85,7 +107,7 @@ for (const action of ['未检测到组件', '手动重试', '停用'] as const) 
       if (init?.method !== 'HEAD' || init.credentials !== 'omit' || init.redirect !== 'error')
         throw new Error('Unexpected loopback request');
       seen.heads++;
-      if (seen.state !== 'granted') throw new TypeError('Failed to fetch');
+      if (seen.state !== 'granted' && !seen.passthrough) throw new TypeError('Failed to fetch');
       return new Response(null, { status: 204, headers: {
         'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Features': 'smart-route-v3',
         'X-CloudSSH-Route-Permit': String(seen.heads).repeat(43),
@@ -95,20 +117,19 @@ for (const action of ['未检测到组件', '手动重试', '停用'] as const) 
       const routing = new SmartRouting(...args);
       routing.frame.frame = { isConnected: true, remove() {} };
       routing.measurePair = async (entry: { id: number }, permit: string) => {
-        if (entry.id === 1 && permit === '3'.repeat(43)) seen.pairs++;
+        if (entry.id === 1 && /^[\w-]{43}$/.test(permit)) seen.pairs++;
         return { local: 140, worker: 80, timedOut: false };
       };
       return routing;
     };
   });
+  if (action === '直通启用') await page.addInitScript(() => { (window as any).passthrough = true; });
+  await openList();
   const seen = () => page.evaluate(() => (window as any).seen);
   const dialog = page.getByRole('dialog', { name: '是否授权启用智能路由？' });
   await expect(dialog).toHaveCount(0);
   if (action !== '未检测到组件') {
-    await page.evaluate(async () => {
-      const { localDeviceReady } = await (window as any).eval("import('/src/local-access.ts')");
-      localDeviceReady('connect');
-    });
+    await page.evaluate(() => localStorage.setItem('cloudssh_local_present', 'true'));
   }
   await page.locator('#connect-1').click();
   if (action === '未检测到组件') {
@@ -118,6 +139,15 @@ for (const action of ['未检测到组件', '手动重试', '停用'] as const) 
     expect(await page.evaluate(() => localStorage.getItem('cloudssh_smart_routing_disabled'))).toBeNull();
     return;
   }
+  if (action === '直通启用') {
+    // Non-blocking browser (all permissions stay 'prompt' while 127.0.0.1 responds 204): enables silently with zero modals.
+    await expect.poll(() => worker).toBe(1);
+    await expect(dialog).toHaveCount(0);
+    expect(await seen()).toMatchObject({ heads: 2, pairs: 1, windows: 0 });
+    expect(await page.evaluate(() => localStorage.getItem('cloudssh_local_present'))).toBe('true');
+    return;
+  }
+  // Native prompt was suppressed (HEAD failed while still 'prompt') -> show in-page guidance directly.
   await expect(dialog).toBeVisible();
   expect(await dialog.evaluate(node => node.matches('dialog.app-modal:modal'))).toBe(true);
   if (action === '停用') {
@@ -128,29 +158,28 @@ for (const action of ['未检测到组件', '手动重试', '停用'] as const) 
     await page.locator('#connect-1').click();
     await expect.poll(() => worker).toBe(2);
     await expect(dialog).toHaveCount(0);
-    expect(await seen()).toMatchObject({ heads: 0, pairs: 0, windows: 0 });
+    expect(await seen()).toMatchObject({ heads: 1, pairs: 0, windows: 0 });
     return;
   }
-  const ask = dialog.getByRole('button', { name: '请求授权' });
-  await ask.evaluate(node => (node as HTMLButtonElement).click());
-  expect(await seen()).toMatchObject({ heads: 0, pairs: 0, windows: 0 });
-  await ask.click();
-  await expect(dialog).toContainText('浏览器阻止弹窗，请确保一下：');
-  await expect(dialog).toContainText('本地组件正常运行中');
-  const check = dialog.getByRole('button', { name: '重试' });
-  await check.click();
-  await expect(dialog).toContainText('浏览器站点权限中允许访问本地网络/回环网络');
-  await expect(dialog).toContainText('上述任务完成后请重试～');
+  await expect(dialog).toContainText('设置完成后，请刷新页面');
+  await expect(dialog).toContainText('CloudSSH Local 正在运行');
+  await expect(dialog).toContainText('允许「设备上的应用」');
+  await expect(dialog).toContainText('若只有「本地网络」或「本地网络访问」');
+  await expect(dialog.getByRole('button', { name: /重试|请求授权/ })).toHaveCount(0);
+  await expect(dialog).not.toContainText('阻止弹窗');
   expect(await seen()).toMatchObject({ heads: 1, pairs: 0, windows: 0 });
   expect(worker).toBe(0);
-  await page.evaluate(() => { (window as any).seen.state = 'granted'; });
-  await check.click();
-  await expect(dialog).toHaveCount(0);
+  // Only a new document sees the grant. The application must not reload itself.
+  await page.addInitScript(() => { (window as any).permissionAfterReload = 'granted'; });
+  await openList();
+  await expect.poll(seen).toMatchObject({ heads: 1, pairs: 1, windows: 0 });
+  await page.locator('#connect-1').click();
   await expect.poll(() => worker).toBe(1);
-  expect(await seen()).toMatchObject({ heads: 3, pairs: 1, windows: 0 });
+  await expect(dialog).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('cloudssh_smart_routing_disabled'))).toBeNull();
 });
 
-test('浏览器未授权时提示站点设置，拒绝时复核不访问回环，关闭后可继续连接', async ({ page }) => {
+test('Firefox 明确拒绝时显示设备访问权限名称并提示刷新，关闭后可继续连接', async ({ page }) => {
   const requests: string[] = [];
   await page.route('http://127.0.0.1:37629/**', route => {
     requests.push(route.request().method());
@@ -159,15 +188,17 @@ test('浏览器未授权时提示站点设置，拒绝时复核不访问回环�
   await page.goto('/?lang=zh-CN');
   await page.evaluate(async () => {
     const { requestRouteAccess } = await (window as any).eval("import('/src/route-access.ts')");
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'Mozilla/5.0 Firefox/153.0' });
     Object.defineProperty(navigator, 'permissions', {
       configurable: true, value: { query: async () => ({ state: 'denied' }) },
     });
     (window as any).routeAccessResult = requestRouteAccess('browser', new AbortController().signal);
   });
   const dialog = page.getByRole('dialog', { name: '是否授权启用智能路由？' });
-  await expect(dialog).toContainText('浏览器站点权限');
-  await dialog.getByRole('button', { name: '重试' }).click();
-  await expect(dialog).toContainText('本地网络/回环网络');
+  await expect(dialog).toContainText('允许「访问此设备」');
+  await expect(dialog).toContainText('设备应用和服务');
+  await expect(dialog).toContainText('请刷新页面');
+  await expect(dialog.getByRole('button', { name: /重试|请求授权/ })).toHaveCount(0);
   await expect(dialog.getByRole('link')).toHaveCount(0);
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
