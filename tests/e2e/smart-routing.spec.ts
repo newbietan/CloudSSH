@@ -187,7 +187,7 @@ for (const action of ['未检测到组件', '直通启用', '手动刷新', '停
   expect(await page.evaluate(() => localStorage.getItem('cloudssh_smart_routing_disabled'))).toBeNull();
 });
 
-test('Firefox 明确拒绝时显示设备访问权限名称并提示刷新，关闭后可继续连接', async ({ page }) => {
+test('Firefox 回退站内指引时显示设备访问权限名称并提示刷新，关闭后可继续连接', async ({ page }) => {
   const requests: string[] = [];
   await page.route('http://127.0.0.1:37629/**', route => {
     requests.push(route.request().method());
@@ -197,9 +197,6 @@ test('Firefox 明确拒绝时显示设备访问权限名称并提示刷新，关
   await page.evaluate(async () => {
     const { requestRouteAccess } = await (window as any).eval("import('/src/route-access.ts')");
     Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'Mozilla/5.0 Firefox/153.0' });
-    Object.defineProperty(navigator, 'permissions', {
-      configurable: true, value: { query: async () => ({ state: 'denied' }) },
-    });
     (window as any).routeAccessResult = requestRouteAccess(new AbortController().signal);
   });
   const dialog = page.getByRole('dialog', { name: '是否授权启用智能路由？' });
@@ -212,6 +209,57 @@ test('Firefox 明确拒绝时显示设备访问权限名称并提示刷新，关
   await expect(dialog).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).routeAccessResult)).toBe('continue');
   expect(requests).toEqual([]);
+});
+
+test('HTTPS 本地设备状态栏在停用智能路由时提供重新启用按钮并点击恢复', async ({ page, request, baseURL }) => {
+  await page.route('https://routing.example.test/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/') {
+      return route.fulfill({ contentType: 'text/html', body: '<!doctype html><body><div id="modal"><div id="host"></div></div></body>' });
+    }
+    if (!/^\/(src|@fs|@id|node_modules)\//.test(url.pathname)) return route.abort();
+    const response = await request.get(new URL(url.pathname + url.search, baseURL).href);
+    await route.fulfill({ response });
+  });
+  await page.route('http://127.0.0.1:37629/**', route =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<!doctype html><script>window.addEventListener("message",()=>window.parent.postMessage({type:"cloudssh-local-layout",terminal:false,height:320},"*"));</script>',
+    })
+  );
+  await page.goto('https://routing.example.test/?lang=zh-CN');
+  await page.evaluate(async () => {
+    Object.assign(window, { __LOCAL_BUILD__: null, __LOCAL_ARTIFACTS__: '', __CLOUDSSH_LOCAL__: false });
+    const fetch = window.fetch;
+    window.fetch = async (url, init) => {
+      if (url !== 'http://127.0.0.1:37629/') return fetch(url, init);
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'X-CloudSSH-Local': 'embed-v1',
+          'X-CloudSSH-Session': 'single-use',
+          'X-CloudSSH-Vault': 'v1',
+          'X-CloudSSH-Credentials': 'browser-key',
+          'X-CloudSSH-Features': 'early-pong device-cards device-edit unified-tabs site-trust-v1 smart-route-v3',
+        },
+      });
+    };
+    const { initI18n } = await (window as any).eval("import('/src/i18n/index.ts')");
+    const { mountLocalDevice, registerLocalSessionHandler } = await (window as any).eval("import('/src/local-setup.ts')");
+    initI18n();
+    localStorage.setItem('cloudssh_smart_routing_disabled', 'true');
+    (window as any).reenabledEvents = 0;
+    window.addEventListener('cloudssh:smart-routing-enabled', () => { (window as any).reenabledEvents++; });
+    registerLocalSessionHandler(() => {});
+    mountLocalDevice(document.getElementById('host')!, document.getElementById('modal')!, 'add');
+  });
+  const btn = page.locator('.local-routing-reenable');
+  await expect(btn).toBeVisible();
+  await expect(btn).toHaveText('重新启用智能路由');
+  await btn.click();
+  await expect(btn).toHaveCount(0);
+  expect(await page.evaluate(() => localStorage.getItem('cloudssh_smart_routing_disabled'))).toBeNull();
+  expect(await page.evaluate(() => (window as any).reenabledEvents)).toBe(1);
 });
 
 for (const trusted of [true, false]) test(`允许回环后不再弹引导，本站信任仍独立校验 (trusted=${trusted})`, async ({ page, request, baseURL }) => {
