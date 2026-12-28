@@ -266,6 +266,7 @@ describe('密码认证 — 模式解析（/api/config）', () => {
     }>();
     expect(config.authMode).toBe('anonymous');
     expect(config.githubAuthEnabled).toBe(false);
+    expect(config).not.toHaveProperty('routeDebug');
     expect(config.passwordAuth).toBeNull();
     expect(config.passwordHashInvalid).toBe(false);
     expect(resolveAuthMode({ ADMIN_PASSWORD_HASH: '', GITHUB_CLIENT_ID: 'cid' } as Env)).toBe('anonymous');
@@ -278,6 +279,9 @@ describe('密码认证 — 模式解析（/api/config）', () => {
     const config = await res.json<{ authMode: string; githubAuthEnabled: boolean }>();
     expect(config.authMode).toBe('github');
     expect(config.githubAuthEnabled).toBe(true);
+    expect(config).not.toHaveProperty('routeDebug');
+    const debug = await worker.fetch(makeRequest('/api/config'), { ...env, DEBUG_MODE: 'true' });
+    expect(await debug.json()).toMatchObject({ routeDebug: true });
   });
 
   it('合法哈希 → 密码模式（优先级高于 GitHub），下发公开预拉伸参数', async () => {

@@ -1,7 +1,9 @@
 /// <reference lib="es2022" />
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../src/types';
+import { LOCAL_AGENT_LEASE_MS } from '../../src/local-protocol';
 import { LocalAgentSession } from '../../src/worker/agent/local-agent-session';
+import { SSHSession } from '../../src/worker/ssh-session';
 import { aiConfig, functionCall, reply, responseObject, sse } from './agent/responses-fixtures';
 import { SSHSessionDO } from '../../src/worker/durable-object';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
@@ -66,9 +68,18 @@ describe('/api/agent/local route security', () => {
       Response.json({
         userId: req.headers.get('x-agent-user-id'),
         routeKey: req.headers.get('x-agent-route-key'),
+        serverId: req.headers.get('x-agent-server-id'),
+        sessionId: req.headers.get('x-agent-session-id'),
+        protocol: req.headers.get('Sec-WebSocket-Protocol'),
       })
     );
     const userDbFetch = vi.fn(async (req: Request) => {
+      if (req.url.endsWith('/internal/route')) {
+        const body = await req.json<{ input: { agentToken: string } }>();
+        return body.input.agentToken === 'a'.repeat(43)
+          ? Response.json({ serverId: 5, sessionId: '3403716b-be55-4573-9444-dd9e3208a025' })
+          : new Response(null, { status: 403 });
+      }
       if (req.url.includes('/internal/session')) {
         return Response.json({ id: 7, github_id: 42, username: 'alice', avatar_url: null });
       }
@@ -110,12 +121,119 @@ describe('/api/agent/local route security', () => {
           Cookie: cookie,
           'x-agent-user-id': '999',
           'x-agent-route-key': 'spoofed',
+          'x-agent-server-id': '99',
+          'x-agent-session-id': 'spoofed',
         },
       }),
       env
     );
     expect(allowed.status).toBe(200);
-    expect(await allowed.json()).toEqual({ userId: '7', routeKey: '42' });
+    expect(await allowed.json()).toEqual({
+      userId: '7', routeKey: '42', serverId: null, sessionId: null, protocol: null,
+    });
+    const direct = (token: string) => worker.fetch(new Request('https://app.example/api/agent/local', {
+      headers: { Upgrade: 'websocket', Origin: 'https://app.example', Cookie: cookie,
+        'Sec-WebSocket-Protocol': `cloudssh-agent-v1, route.${token}` },
+    }), env);
+    expect((await direct('b'.repeat(43))).status).toBe(403);
+    expect(await (await direct('a'.repeat(43))).json()).toMatchObject({
+      serverId: '5', sessionId: '3403716b-be55-4573-9444-dd9e3208a025', protocol: 'cloudssh-agent-v1',
+    });
+  });
+});
+
+describe('LocalAgentSession delegated idle policy', () => {
+  afterEach(() => vi.useRealTimers());
+
+  function localEngine(idleMs = 10_000) {
+    const { ws, getClosedCode } = makeFakeWs();
+    const ssh = new SSHSession(ws, { close: vi.fn() } as never, {
+      host: 'example.test', port: 22, username: 'user', password: '', authMethod: 'password',
+    }, false, undefined, undefined, undefined, undefined, { idleTimeoutMs: idleMs });
+    (ssh as any).state = 'ready';
+    (ssh as any).startIdleWatchdog();
+    return { ssh, getClosedCode };
+  }
+
+  it('renews during quiet cloud work, then lets both idle budgets expire during confirmation', async () => {
+    vi.useFakeTimers();
+    const local = localEngine();
+    const cloud = makeFakeWs();
+    let configure!: (response: Response) => void;
+    const env = makeSessionEnv(() => new Promise(resolve => { configure = resolve; }));
+    env.IDLE_TIMEOUT = '10s';
+    const session = new LocalAgentSession(cloud.ws, env, '7', '42');
+    const send = (type: string, fields = {}) => session.handleMessage(JSON.stringify({ type, ...fields }));
+    const activities: boolean[] = [];
+    vi.mocked(cloud.ws.send).mockImplementation(raw => {
+      const frame = JSON.parse(String(raw));
+      cloud.sent.push(frame);
+      if (frame.type === 'agent_activity') {
+        activities.push(frame.active);
+        local.ssh.setLocalAgentActive(frame.active);
+      }
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => sse([{
+      type: 'response.completed', response: responseObject('r1', '', [
+        functionCall('c1', 'execute_command', { command: 'rm -rf /tmp/demo', timeout_ms: 5000 }),
+      ]),
+    }]));
+    send('agent_start', { message: 'Inspect the system' });
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(activities.length).toBeGreaterThan(1);
+    expect(activities.every(Boolean)).toBe(true);
+    expect(cloud.getClosedCode()).toBeNull();
+    expect(local.getClosedCode()).toBeNull();
+    configure(Response.json(aiConfig));
+    await vi.advanceTimersByTimeAsync(0);
+    const exec = cloud.sent.find(frame => frame.type === 'agent_tool_exec');
+    send('agent_tool_result', { execId: exec.execId, stdout: 'OS: Debian 12', exitCode: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cloud.sent.some(frame => frame.subType === 'confirm_required')).toBe(true);
+    expect(activities.at(-1)).toBe(false);
+    const count = activities.length;
+    const waiting = local.ssh.getLastUserActivityAt();
+    vi.advanceTimersByTime(7500);
+    send('agent_confirm', { confirmationId: 'stale', command: 'rm -rf /tmp/demo', approved: true });
+    send('ping');
+    send('agent_sync', { syncId: 'sync' });
+    await local.ssh.handleWebSocketMessage('{"type":"ping"}');
+    await local.ssh.handleWebSocketMessage('{"type":"terminal_output_ack","id":1,"bytes":32}');
+    local.ssh.setLocalAgentActive(false);
+    expect(local.ssh.getLastUserActivityAt()).toBe(waiting);
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(activities).toHaveLength(count);
+    expect(cloud.getClosedCode()).toBe(1000);
+    expect(local.getClosedCode()).toBe(1000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['agent_reset', 'drop'])('stops cloud renewals on %s even with IDLE_TIMEOUT disabled', async action => {
+    vi.useFakeTimers();
+    const { ws, sent } = makeFakeWs();
+    const session = new LocalAgentSession(ws, makeSessionEnv(() => new Promise<Response>(() => {})), '7', '42');
+    session.handleMessage('{"type":"agent_start","message":"Inspect"}');
+    expect(sent).toContainEqual({ type: 'agent_activity', active: true });
+    if (action === 'drop') session.close();
+    else session.handleMessage('{"type":"agent_reset"}');
+    await vi.advanceTimersByTimeAsync(2 * LOCAL_AGENT_LEASE_MS);
+    expect(sent.filter(m => m.type === 'agent_activity' && m.active)).toHaveLength(1);
+    if (action === 'agent_reset') expect(sent).toContainEqual({ type: 'agent_activity', active: false });
+    expect(vi.getTimerCount()).toBe(0);
+    session.close();
+  });
+
+  it('expires a lost lease without another frame and respects an explicit idle opt-out', () => {
+    vi.useFakeTimers();
+    const local = localEngine();
+    const disabled = localEngine(0);
+    local.ssh.setLocalAgentActive(true);
+    vi.advanceTimersByTime(LOCAL_AGENT_LEASE_MS - 1);
+    expect(local.getClosedCode()).toBeNull();
+    vi.advanceTimersByTime(10_001);
+    expect(local.getClosedCode()).toBe(1000);
+    expect(disabled.getClosedCode()).toBeNull();
+    disabled.ssh.close(true);
   });
 });
 
@@ -203,6 +321,7 @@ describe('LocalAgentSession cloud orchestration + local execution', () => {
     });
     expect(sent.some(m => m.type === 'agent_tool_exec' && m.command === 'rm -rf /tmp/demo')).toBe(false);
     expect(sent.some(m => m.type === 'agent_frame' && m.subType === 'confirm_closed')).toBe(true);
+    expect(sent.filter(m => m.type === 'agent_activity').map(m => m.active)).toEqual([true, false, true, false]);
     expect(JSON.stringify(sent)).not.toContain('sk-server-only-secret');
     session.close();
   });
@@ -222,6 +341,7 @@ describe('LocalAgentSession cloud orchestration + local execution', () => {
     send('agent_tool_result', { execId: envReq.execId, stdout: 'OS: Debian 12', exitCode: 0 });
     const read = await vi.waitUntil(() => sent.find(m => m.type === 'agent_tool_read_terminal'));
     send('agent_stop');
+    expect(sent.at(-1)).toEqual({ type: 'agent_activity', active: false });
     send('agent_tool_terminal', { callId: read.callId, snapshot: 'stale reply' });
     await vi.waitUntil(() => sent.some(m => m.subType === 'run_end'));
     send('agent_start', { message: 'Next question' });

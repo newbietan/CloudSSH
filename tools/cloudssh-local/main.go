@@ -1,5 +1,5 @@
 // CloudSSH Local runs as the current desktop user. Installing the login item
-// requires explicit user action; no site or browser is registered.
+// never grants a site permission to route public SSH.
 package main
 
 import (
@@ -123,6 +123,20 @@ func stopServer(dir string) error {
 	return errors.New("cannot stop CloudSSH Local; close the previous process and retry")
 }
 
+func removeLocalFiles(dir string, uninstall bool) error {
+	// Retire obsolete pairing on upgrade, but preserve explicit local consent.
+	names := []string{"site", "pair", "browser"}
+	if uninstall {
+		names = append(names, "running", "control", "smart-route-v1", "smart-route-v2", siteTrustFile, filepath.Base(executable(dir)))
+	}
+	for _, name := range names {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func run(cmd string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -155,11 +169,8 @@ func run(cmd string) error {
 		if err := copyProgram(dir); err != nil {
 			return err
 		}
-		// An upgrade must not revive obsolete pairing codes or a former site binding.
-		for _, name := range []string{"site", "pair", "browser"} {
-			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
-				return err
-			}
+		if err := removeLocalFiles(dir, false); err != nil {
+			return err
 		}
 		if err := enable(dir); err != nil {
 			_ = disable(dir)
@@ -188,10 +199,8 @@ func run(cmd string) error {
 		if err := stopServer(dir); err != nil {
 			return err
 		}
-		for _, name := range []string{"running", "control", "pair", "browser", "site", filepath.Base(executable(dir))} {
-			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
-				return err
-			}
+		if err := removeLocalFiles(dir, true); err != nil {
+			return err
 		}
 		if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
 			return err
@@ -208,7 +217,10 @@ func run(cmd string) error {
 
 func main() {
 	if len(os.Args) != 2 {
-		fmt.Println("CloudSSH Local | install | status | uninstall")
+		fmt.Fprintln(os.Stderr, "CloudSSH Local | install | status | uninstall")
+		if len(os.Args) > 2 {
+			os.Exit(1)
+		}
 		return
 	}
 	if err := run(os.Args[1]); err != nil {

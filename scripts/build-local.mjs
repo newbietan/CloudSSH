@@ -48,7 +48,12 @@ for (const chunk of ui.output) {
   }
   assets.set(name, chunk.type === 'chunk' ? chunk.code : chunk.source);
 }
-const engine = await build({ ...common, configFile: false, plugins: [offlineVersion], build: {
+const mainJs = [...assets.keys()].find(name => /^assets\/[\w-]+\.js$/.test(name));
+if (!mainJs) throw Error('Expected main JS asset in local build');
+// Headless shell for the hidden /route iframe: loads only the route bridge without form DOM.
+assets.set('route.html', `<!doctype html><html><head><meta charset="utf-8"><script type="module" src="/${mainJs}"></script></head><body></body></html>`);
+const engine = await build({ ...common, configFile: false, plugins: [offlineVersion],
+  define: { __CLOUDSSH_LOCAL_ENGINE__: 'true' }, build: {
   write: false, target: 'es2022', minify: 'esbuild',
   rollupOptions: { input: join(root, 'src/local/engine.ts'), output: { format: 'iife', inlineDynamicImports: true } },
 } });

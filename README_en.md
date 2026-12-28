@@ -93,7 +93,7 @@
 - **Strict Host Verification & TOFU**: Supports Ed25519, ECDSA P-256/P-384/P-521, RSA-SHA2, and OpenSSH host certificates. Verification remains public-key TOFU—embedded CAs are not automatically trusted, certificate renewals keep the same fingerprint, and key changes always require explicit confirmation.
 - **Browser-Local Key Unlocking & MFA**: Unlock OpenSSH bcrypt/AES-CTR and PKCS#8 PBES2 private keys locally in the browser (passphrases are neither saved nor sent to the Worker; unlocked keys still reach the Worker for SSH signing, and anonymous imports stay transient), plus a password second factor after public-key auth and multi-round OTP challenges. See [SSH compatibility notes](docs/ssh-compatibility.md).
 - **Defense in Depth**: IPv4/IPv6 and DNS-rebinding SSRF blocking, bounded Worker rate limiting, same-origin checks, Turnstile bot protection, inactivity idle timeouts, and per-user AES-256-GCM encrypted SQLite storage.
-- **Minimal Credential Exposure**: SSH connections use one-time tickets without returning saved passwords or keys to the browser; Windows Remote Desktop delivers encrypted login envelopes bound to an ephemeral browser key only on an explicit desktop launch, and device lists never return plaintext passwords.
+- **Minimal Credential Exposure**: Worker-relayed SSH uses one-time tickets without returning saved passwords or private keys to the browser. On public smart-routed direct connections, signing keys stay in the cloud, while password authentication is completed by the Worker and handed off to the isolated local SSH engine only after a fresh SSH rekey—neither the browser nor the local companion receives saved plaintext passwords. Windows Remote Desktop delivers encrypted login envelopes bound to an ephemeral browser key only on an explicit desktop launch, and device lists never return plaintext passwords.
 
 <a id="features"></a>
 
@@ -107,7 +107,9 @@
 - **Pure TypeScript SSH-2.0 Stack**: Zero external SSH libraries, built on Web Crypto APIs; handles coalesced `SSH_MSG_NEWKEYS` packets and lightweight servers such as Dropbear.
 - **Flexible Authentication & Credential Library**: Password (including explicit empty passwords), RFC 4252 §5.2 `none`, multi-round RFC 4256 `keyboard-interactive`, Ed25519 / ECDSA P-256/P-384/P-521 / RSA-SHA2 private keys, OpenSSH user certificates, and ephemeral Cloudflare SSH CA certificates under Access login; includes an account-scoped **SSH Credential Library** for reusable passwords/keys with fingerprint verification, in-place rotation, reference counts, and delete protection.
 - **Multi-Hop Jump Chains**: Signed-in users can chain up to 3 saved servers over RFC 4254 `direct-tcpip` without remote `nc`/`socat`, with independent authentication and path-scoped TOFU fingerprints at each hop.
-- **[Local Devices (CloudSSH Local)](docs/local-ssh.md)**: Install once on the computer running your browser (macOS, Windows, or Linux). Multiple CloudSSH sites can use the same local service without pairing. Install or update from within CloudSSH, or get the six platform ZIPs and SHA256SUMS from the [official release](https://github.com/newbietan/CloudSSH/releases/tag/cloudssh-local). No GitHub login is required. Updates are optional unless the installed service lacks a required feature. Sign in to connect to private IPs via **Add Server → Local Devices**. SSH/SFTP traffic stays off Cloudflare. Use a trusted LAN: the first verified host key is pinned automatically before login, and a changed key blocks login pending confirmation. Starts at login; no software needed on the target. Anonymous mode does not offer LAN access. Select **Save device** to save encrypted credentials in the browser and list the connection under **Recent connections**. Once signed in, use **Show local devices** in the User Space filter bar to view LAN devices and saved anonymous connections, and edit their names, tags, and credentials. It defaults to off, and your browser remembers your choice for each site. Other accounts on the same site and browser profile can use saved credentials—save only on personal devices.
+- **[Local Devices & Public SSH Smart Routing (CloudSSH Local)](docs/local-ssh.md)**: Install once on the macOS, Windows, or Linux computer running your browser; it starts at login and serves multiple CloudSSH sites without per-site pairing. Install or update directly from the [official release](https://github.com/newbietan/CloudSSH/releases/tag/cloudssh-local) (six platform ZIPs + `SHA256SUMS`, no GitHub login required).
+  - **LAN Direct SSH/SFTP**: Sign in and connect to private IPs via **Add Server → Local Devices** without routing traffic through Cloudflare. First verified host keys are pinned automatically before login and changed keys block login pending confirmation. Saved anonymous and LAN devices use per-record non-exportable AES-256-GCM keys in browser storage and are toggled together via **Show local devices** in User Space.
+  - **Public SSH Auto-Routing**: After approving a site on the standalone local `/site-trust` page, pinned direct public SSH/SFTP servers automatically compare **local direct vs. Worker relay** latency (70% median + 20% EWMA + 10% P90, prioritizing interactive terminal RTT). Supports automatic re-evaluation on VPN/network changes, fast first-pair direct trials, terminal status labels (`Local direct connection` / `Worker relay` + combined RTT), silent activation when access works, native-first authorization with in-page guidance and in-UI re-enable when blocked, and silent Worker fallback when uninstalled or denied—while keeping unified tabs, SFTP, and cloud AI Agent memory intact.
 - **Cloudflare Tunnel Intranet Access**: Connect directly to private hosts without public IPs or open ports over `cloudflared` WebSocket Carrier, with optional Zero Trust Service Tokens and seamless SSH/SFTP/Agent support.
 - **One-Time SSH Sharing**: Issue single-claim share links without exposing credentials, supporting terminal & SFTP access, ~60s device-bound drop recovery, instant revocation, and terminal-output/SFTP audit logs.
 - **Smart Placement & Network Telemetry**: IPv4/IPv6 dual stack, automatic IPinfo region inference for direct entries (`locationHint`, manually overridable; downstream jump hosts never leak private addresses), split browser-Worker / Worker-SSH latency indicators, and automatic OS icon detection for saved servers.
@@ -155,13 +157,19 @@ flowchart TB
         SFTP["SFTP File Manager"]
         Agent["AI Agent Assistant"]
         Trzsz["trzsz File Transfer"]
+        SmartRoute["Smart Routing<br/>Latency Scoring + Path Tracking"]
+        LocalFrame["Loopback Isolated Frames<br/>Local UI / Minimal /route Frame + Offline SSH Engine"]
         RDP["FreeRDP / WASM (loaded on demand)"]
     end
 
+    subgraph "Optional Desktop Companion"
+        LocalDaemon["CloudSSH Local<br/>127.0.0.1:37629<br/>Site Trust / Local Path Marker / TCP Relay"]
+    end
+
     subgraph "Cloudflare Edge Network"
-        Worker["Worker<br/>Routing + API"]
-        SSH_DO["SSHSessionDO<br/>SSH Session Management"]
-        User_DO["UserDBDO<br/>Users / Snippets / Memory / Devices / Expiry"]
+        Worker["Worker<br/>Routing + API + Edge Marker + Password Rekey"]
+        SSH_DO["SSHSessionDO<br/>SSH Sessions + Local Agent Orchestration"]
+        User_DO["UserDBDO<br/>Users / Credentials / Memory / Route Tickets / Expiry"]
         Share_DO["SSHShareDO<br/>Share Capability + Audit"]
         MCP_DO["MCPExecutionDO<br/>Headless SSH/SFTP"]
         RdpAuth_DO["RdpAuthorityDO<br/>RDP Device Signing Root"]
@@ -169,20 +177,28 @@ flowchart TB
     end
 
     subgraph "Target Server"
-        SSH["SSH Server (OpenSSH / Dropbear)"]
+        SSH["Public SSH Server<br/>(OpenSSH / Dropbear)"]
+        LanSSH["LAN SSH Server<br/>(Private IPv4 / IPv6 ULA)"]
         Windows["Windows Remote Desktop (NLA)"]
     end
 
     UI <-->|"WebSocket<br/>Terminal I/O"| Worker
     SFTP <-->|"WebSocket<br/>SFTP Data"| Worker
-    Agent <-->|"WebSocket<br/>Agent / Memory"| Worker
+    Agent <-->|"WebSocket<br/>Agent / /api/agent/local"| Worker
     Trzsz <-->|"trzsz Protocol"| UI
+    SmartRoute <-->|"Probes / Tickets / Password Rekey Handoff"| Worker
+    SmartRoute <-->|"MessageChannel<br/>Single-Use Permits"| LocalFrame
+    UI <-->|"MessageChannel<br/>Unified Tab Bridge"| LocalFrame
+    LocalFrame <-->|"Loopback WS / Signed Challenge"| LocalDaemon
+    LocalDaemon <-->|"Direct TCP (Auto-Selected)"| SSH
+    LocalDaemon <-->|"Direct LAN TCP (Off Cloudflare)"| LanSSH
+
     Worker <-->|"WebSocket"| SSH_DO
     Worker <-->|"Internal API"| User_DO
     Worker <-->|"Claim / Revoke / Audit"| Share_DO
     Worker <-->|"Device Auth / Verify"| RdpAuth_DO
     SSH_DO -->|"Lifecycle / SFTP / Output"| Share_DO
-    SSH_DO <-->|"TCP / SSH Tunnel"| SSH
+    SSH_DO <-->|"TCP / Jump Chain / Tunnel"| SSH
     Client["External MCP Client"] <-->|"HTTPS /mcp"| Worker
     Worker <--> MCP_DO
     MCP_DO <-->|"SSH"| SSH
@@ -258,7 +274,7 @@ Defaults are defined in [wrangler.toml](wrangler.toml). Pairs show **production 
 | `CF_ACCESS` | Runtime detection | Set `true` to enforce Access mode (requires edge policy; denies login without native identity). |
 | `TURNSTILE_SITEKEY` | — | Public Turnstile site key (pair with secret below). |
 | `TURNSTILE_SECRET` | — | Server-side Turnstile **Secret**. |
-| `DEBUG_MODE` | `false` / `true` | Enables extra troubleshooting diagnostics; keep off in normal production. |
+| `DEBUG_MODE` | `false` / `true` | Enables extra troubleshooting diagnostics (including anonymous `[CloudSSH route]` browser console logs); keep off in normal production. |
 
 Store sensitive credentials under **Settings → Variables and Secrets → Secret** so deployments do not overwrite them. Durable Object bindings and migrations are already configured in `wrangler.toml`.
 

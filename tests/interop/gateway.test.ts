@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { once } from 'node:events';
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
+import { SUPPORTED_ENCRYPTION_ALGORITHMS } from '../../src/ssh/algorithms';
+import { fingerprintHostKey } from '../../src/ssh/host-key';
 import { SSHSession } from '../../src/worker/ssh-session';
 
 const enabled = process.env.CLOUDSSH_GATEWAY_INTEROP === '1';
@@ -30,7 +32,7 @@ async function launch(mode: string): Promise<{ child: ChildProcess; port: number
   } catch (error) { child.kill('SIGTERM'); throw error; }
 }
 
-async function run(mode: string, wrongResponse = false): Promise<void> {
+async function run(mode: string, wrongResponse = false, handoff = false): Promise<void> {
   const { child, port } = await launch(mode);
   const socket = connect(port, '127.0.0.1');
   let session: SSHSession | undefined;
@@ -45,8 +47,8 @@ async function run(mode: string, wrongResponse = false): Promise<void> {
         const message = JSON.parse(value);
         messages.push(message);
         if (message.type === 'auth_challenge') {
-          const answer = wrongResponse ? 'wrong-public-test-response'
-            : mode === 'otp' ? '123456' : 'cloudssh-public-test-password';
+          const expected = mode === 'otp' ? '123456' : 'cloudssh-public-test-password';
+          const answer = wrongResponse ? 'wrong-public-test-response' : expected;
           // Simulate explicit browser acknowledgement and submission, not application auto-fill.
           responses.push(Promise.resolve().then(async () => {
             await session!.handleWebSocketMessage(JSON.stringify({ type: 'auth_challenge_ack', id: message.id }));
@@ -56,15 +58,49 @@ async function run(mode: string, wrongResponse = false): Promise<void> {
       },
       close() { this.readyState = 3; },
     };
-    session = new SSHSession(ws as unknown as WebSocket, {
+    const stream = {
       readable: Readable.toWeb(socket), writable: Writable.toWeb(socket), close: () => socket.destroy(),
-    }, {
-      host: '127.0.0.1', port, username: 'cloudssh-test',
-      authMethod: mode === 'none' ? 'none' : mode === 'publickey-password' ? 'publickey' : 'password',
-      password: mode === 'password' ? 'cloudssh-public-test-password' : '',
-      privateKey: mode === 'publickey-password' ? readFileSync(join(fixtures, 'id_ed25519'), 'utf8') : undefined,
-    });
-    await session.startHandshake();
+    };
+    const config = { host: '127.0.0.1', port, username: 'cloudssh-test' };
+    if (handoff) {
+      const key = readFileSync(join(fixtures, 'id_ed25519.pub'), 'utf8').split(' ')[1];
+      const expectedFingerprint = await fingerprintHostKey(Buffer.from(key, 'base64'));
+      const password = 'cloudssh-public-test-password';
+      let transferred!: Uint8Array;
+      const onRouteHandoff = vi.fn(async (state: Uint8Array) => { transferred = state.slice(); });
+      session = new SSHSession(ws as unknown as WebSocket, stream, {
+        ...config, authMethod: 'password', password, expectedFingerprint,
+      }, false, undefined, undefined, undefined, undefined, { onRouteHandoff });
+      await session.startHandshake();
+      await session.waitUntilAuthenticated();
+      await vi.waitFor(() => expect(stream.readable.locked).toBe(false));
+      expect(onRouteHandoff).toHaveBeenCalledTimes(1);
+      expect(onRouteHandoff.mock.calls[0][0].every(byte => byte === 0)).toBe(true);
+      expect(Buffer.from(transferred).includes(password)).toBe(false);
+      expect(messages.some(m => m.event === 'auth_success' || m.event === 'shell_ready')).toBe(false);
+      expect(session.isOperational()).toBe(false);
+      expect(socket.destroyed).toBe(false);
+      expect(ws.readyState).toBe(1);
+
+      const local = { ...config, expectedFingerprint, password: '' };
+      const wrongPin = new SSHSession({ ...ws } as unknown as WebSocket, { close() {} }, {
+        ...local, expectedFingerprint: `SHA256:${'a'.repeat(43)}`,
+      });
+      await expect(wrongPin.startFromRouteHandoff(transferred.slice())).rejects.toThrow();
+      session = new SSHSession(ws as unknown as WebSocket, stream, local);
+      await session.startFromRouteHandoff(transferred);
+      expect(transferred.every(byte => byte === 0)).toBe(true);
+      expect(messages.filter(m => m.event === 'auth_success')).toHaveLength(1);
+    } else {
+      const singleFactor = mode === 'none' ? 'none' : 'password';
+      session = new SSHSession(ws as unknown as WebSocket, stream, {
+        ...config,
+        authMethod: mode === 'publickey-password' ? 'publickey' : singleFactor,
+        password: mode === 'password' ? 'cloudssh-public-test-password' : '',
+        privateKey: mode === 'publickey-password' ? readFileSync(join(fixtures, 'id_ed25519'), 'utf8') : undefined,
+      });
+      await session.startHandshake();
+    }
     if (wrongResponse) {
       await vi.waitFor(() => expect(ws.readyState).toBe(3), { timeout: 7000 });
       expect(messages.some((message) => message.event === 'auth_success')).toBe(false);
@@ -106,6 +142,20 @@ describe.skipIf(!enabled)('independent Go SSH gateway interoperability', () => {
   afterAll(() => { if (buildDirectory) rmSync(buildDirectory, { recursive: true, force: true }); });
   it.each(['none', 'password', 'otp', 'publickey-password'])('completes %s authentication and session channels', async (mode) => {
     await run(mode);
+  }, 15_000);
+  it.each([
+    ['password', 'aes128-gcm@openssh.com'],
+    ['password', 'aes256-ctr'],
+    ['otp', 'aes128-gcm@openssh.com'],
+  ])('hands off %s after a fresh %s rekey and continues shell and exec', async (mode, cipher) => {
+    // Constrain only the wire proposal, leaving both peers' KEX and crypto implementations intact.
+    const proposal = vi.spyOn(SUPPORTED_ENCRYPTION_ALGORITHMS, 'join').mockReturnValue(cipher);
+    try {
+      await run(mode, false, true);
+      expect(proposal).toHaveBeenCalledTimes(4); // Both directions in the initial and fresh KEX.
+    } finally {
+      proposal.mockRestore();
+    }
   }, 15_000);
   it.each(['otp', 'publickey-password'])('rejects an invalid %s response', async (mode) => {
     await run(mode, true);

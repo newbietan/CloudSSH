@@ -357,9 +357,9 @@ export class AgentPanel {
     }
   }
 
-  // The SSH tab remains online, but a new local Agent socket always gets a fresh DO.
+  // Both LAN and direct cloud SSH tabs outlive their separate Agent socket.
   onLocalAgentDisconnect(unexpected: boolean): void {
-    if (this.disposed || !this.localDevice) return;
+    if (this.disposed) return;
     const interrupted = this.hasActiveTask();
     const history = this.exportReconnectCarryover();
     this.suspendConnection();

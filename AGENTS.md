@@ -13,10 +13,10 @@
 
 CloudSSH is a serverless Web SSH terminal, SFTP file manager, built-in Windows Remote Desktop (RDP), AI Agent assistant, and external MCP server built on Cloudflare Workers and SQLite Durable Objects.
 
-当前版本：`2.17.3`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.18.0`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 专题设计、用户说明与真机验收清单已拆分至独立文档，勿在本文件重复展开：
-- [docs/local-ssh.md](docs/local-ssh.md)：本地 SSH/SFTP、用户级登录项、跨站复用、浏览器统一凭据库与卡片开关展示
+- [docs/local-ssh.md](docs/local-ssh.md)：本地 SSH/SFTP、公网 SSH 智能路由、用户级登录项、跨站复用、浏览器统一凭据库与卡片开关展示
 - [docs/ssh-compatibility.md](docs/ssh-compatibility.md)：SSH 主机密钥/证书 TOFU、MFA、浏览器私钥解锁与互操作边界
 - [docs/rdp.md](docs/rdp.md) / [docs/rdp-peer.md](docs/rdp-peer.md)：内置 Windows RDP、虚拟通道、FreeRDP WASM 与 WebRTC 常驻连接器
 - [docs/agent-context-memory.md](docs/agent-context-memory.md)：Responses Agent 上下文压缩、提示词缓存统计、短线恢复与服务器记忆
@@ -30,6 +30,7 @@ CloudSSH is a serverless Web SSH terminal, SFTP file manager, built-in Windows R
 - **Frontend** (`frontend/`): TypeScript + Vite + xterm.js + CodeMirror 6 + Tailwind CSS（PostCSS 本地构建）
 - **Backend** (`src/`): Cloudflare Workers（生产入口 `src/worker/rdp-entry.ts`，`test` CI 预览入口 `src/worker/rdp-preview-entry.ts`，核心路由 `src/worker/index.ts`）+ 5 个 SQLite Durable Objects
 - **SSH / SFTP Protocol** (`src/ssh/`): 纯 TypeScript SSH-2.0 与 SFTP v3 实现（无外部 SSH 生产库）
+- **Local Component & Smart Routing** (`tools/cloudssh-local/`, `src/local/`, `src/worker/route-*.ts`): 独立构建的 Go 本机回环服务（内嵌离线前端、极简 `/route` 壳与 Web Worker SSH/SFTP 引擎），支撑局域网本地设备与公网 Linux SSH 自动择路直连（服务端密码认证 + SSH 换钥交接）
 - **Windows RDP** (`src/worker/rdp-*.ts`, `src/worker/rdp-client/`, `tools/rdp-peer/`): 随包 FreeRDP 3.33.1 WASM、Worker 中继/信令与独立构建的 Go Windows WebRTC 连接器
 - **Build Process**: `scripts/build-html.js` 构建前端并将单 bundle JS/CSS 与固定 PWA 资产内联至 `src/worker/html.ts`
 
@@ -50,6 +51,7 @@ src/
 │   ├── auth.ts / admin-binding.ts / admin-binding-state.ts / cf-ssh-ca.ts / dns-check.ts / ip-geo.ts
 │   ├── os-detect.ts / server-memory-store.ts / server-tags.ts / share-audit-writer.ts
 │   ├── expiry-store.ts / expiry-notify.ts    # 服务器到期/自动续期存储与 Telegram/飞书 Alarm 提醒
+│   ├── route-{store,auth,measure,login}.ts  # 公网直连票据、认证、测量与换钥交接
 │   ├── pwa.ts / html-cache.ts / version-check.ts
 │   ├── mcp.ts / mcp-auth.ts / mcp-tools.ts / mcp-store.ts / mcp-sftp.ts  # 无状态 MCP 与加密配置存储
 │   ├── rdp-routes.ts / rdp-store.ts / rdp-relay.ts / rdp-direct-dns.ts / rdp-transport.ts
@@ -59,14 +61,15 @@ src/
 │   │   │                     # context / context-limits / checkpoint / memory / memory-provider / local-agent-session /
 │   │   │                     # tools / tool-executor / prompt / safety / ssrf / terminal-context / exec-channel / types
 │   │   └── html.ts           # 自动生成，禁止手工修改
-│   ├── local/                # engine.ts（独立构建进 CloudSSH Local 的离线 SSH/SFTP/Agent-exec Web Worker）
+│   ├── local/                # engine.ts / route-login.ts（独立构建进 CloudSSH Local 的离线 SSH/SFTP/Agent-exec Web Worker）
 │   ├── ssh/                  # transport / packet / kex / kex-curve25519 / kex-ecdh / algorithms / auth / channel /
 │   │                         # crypto / der / exec-error / keys / host-key / pkcs / user-cert / sftp / sftp-reader / sftp-types / utils
 │   └── *.ts                  # 前后端共享 Schema 与策略（types, version, ai-endpoint, ai-model-policy,
                               # agent-{cache-usage,response-diagnostics,session-state}, credential-schema,
                               # known-hosts-schema, local-protocol, mcp-schema, mobile-shortcuts-schema, os-key, rdp-schema,
-                              # server-expiry-schema, server-memory-schema, server-tags, sftp-{download,drop,upload}-policy,
-                              # share-resume-schema, snippet-schema, tcp-port-policy, terminal-output-policy, theme-schema）
+                              # route-{auth,handoff,protocol}, server-expiry-schema, server-memory-schema, server-tags,
+                              # sftp-{download,drop,upload}-policy, share-resume-schema, snippet-schema, tcp-port-policy,
+                              # terminal-output-policy, theme-schema）
 
 frontend/
 ├── public/                   # manifest.webmanifest / sw.js / pwa/*.png
@@ -82,14 +85,15 @@ frontend/
     ├── server-list.ts / credential-manager.ts / expiry-{fields,reminders}.ts / share-{manager,session}.ts / snippet-{manager,store,variables}.ts
     ├── mcp-{manager,client-config,config-draft,permission-editor,activity,activity-view}.ts / mcp-manager.css / server-removal.ts
     ├── anonymous-devices.ts / browser-devices.ts / device-{card,fields}.ts
-    ├── local-{device-form,platform,session,setup,vault}.ts / local-device.css
+    ├── local-{access,device-form,platform,session,setup,vault}.ts / local-device.css
+    ├── smart-routing.ts / route-{access,frame,quality}.ts / site-trust.ts / local-trust-guide.ts
     ├── agent/                # agent-panel / code-actions / local-agent-client / response-errors / session-draft / terminal-selection-context
     ├── ai-config.ts / theme.ts / theme-segmented.ts / drawer-segmented.ts / drawer-swipe.ts / spring.ts
     ├── custom-theme-manager.ts / app-modal.css / modal-ui.ts / assistant-{icons.ts,ui.css} / style.css
     ├── host-display.ts / network-quality.ts / os-icons.ts / port.ts / regions.ts / clipboard.ts
     └── i18n/                 # index.ts + locales/{zh-CN,zh-TW,en-US}.ts
 
-tools/cloudssh-local/         # Go 本机回环服务，内嵌独立构建的前端和 src/local/engine.ts Web Worker
+tools/cloudssh-local/         # Go 本机回环服务（site_trust.go 逐站信任、route_{auth,ssh}.go 公网直连与 network*.go 网卡感知），内嵌离线前端、极简 /route 壳（route.html）与 src/local/engine.ts Web Worker
 tools/rdp-peer/               # Windows 常驻 WebRTC 连接器（Go，独立打包发布，不进 Worker/前端）
 docs/                         # 专题文档 + GitHub Pages（docs/index.html, docs/theme-editor/**）
 scripts/                      # build-html / build-local / component-build-id / font-assets / subset-material-symbols /
@@ -154,7 +158,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 - `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`（Secret）/ `BASE_URL`：GitHub OAuth 与可选固定回调 origin。
 - `GITHUB_ALLOWED_USER_IDS`：可选逗号分隔的 GitHub 数字用户 ID 白名单；省略不限，设为空或格式非法时 fail closed。
 - `TURNSTILE_SITEKEY` / `TURNSTILE_SECRET`（Secret）：可选人机验证（须成对配置）。
-- `DEBUG_MODE`（默认 `false` / `true`）：开启排障诊断（含受限白名单错误码日志），生产日常关闭。
+- `DEBUG_MODE`（默认 `false` / `true`）：开启排障诊断（含受限白名单错误码日志），生产日常关闭。仅显式 `true` 时 `/api/config` 附带 `routeDebug: true`；登录后浏览器控制台 `[CloudSSH route]` 仅输出本页临时序号、线路、固定原因、测量统计与退避秒数，严禁地址、账号、指纹、能力、原始异常与持久标识。
 
 ## API Routes
 
@@ -169,6 +173,8 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 | `/api/auth/admin/github[/start]` | GET/POST/DELETE | Yes | 管理员 GitHub 绑定状态查询、重验密码发起、确认或取消 |
 | `/api/servers` / `/api/servers/:id` | GET/POST / PUT/DELETE | Yes | 保存服务器 CRUD；删除事务级联清理记忆、MCP 授权与近期活动 |
 | `/api/servers/:id/connect` | POST | Yes | 签发一次性 SSH 连接票据（可选显式单次 RSA-SHA2 原指纹验证） |
+| `/api/servers/:id/route` | POST | Yes (HTTPS + Same-Origin) | 网络标记复核（`network`，204）、自动测量、拨号、认证封装及释放会话能力 |
+| `/api/servers/:id/route-login` | WebSocket | Yes (HTTPS + Same-Origin) | 一次性子协议票据，云端密码认证、换钥与交接 |
 | `/api/servers/:id/memory` | GET | Yes | 读取服务器工作历程与知识库 |
 | `/api/servers/:id/work-logs[/:logId]` | POST / DELETE | Yes | 手动新增或删除工作历程 |
 | `/api/servers/:id/knowledge[/:kId\|/batch]` | POST / DELETE | Yes | 新增、更新、删除或批量删除服务器知识/凭据 |
@@ -181,7 +187,7 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 | `/api/servers/:id/shares` | GET/POST | Yes | 列出或签发一次性 SSH 分享 |
 | `/api/shares/:id` / `/api/shares/:id/audit` | DELETE / GET,DELETE | Yes | 撤销分享；读取或终态清空分享审计 |
 | `/api/share/claim` | POST | No | 原子领取分享能力并返回短时连接票据 |
-| `/api/ssh` / `/api/ssh/sftp` / `/api/agent/local` | WebSocket | Conditional / Yes | 同源 SSH 终端、独立 SFTP 附着连接与本地设备云端 AI Agent 编排通道（含限流） |
+| `/api/ssh` / `/api/ssh/sftp` / `/api/agent/local` | WebSocket | Conditional / Yes | 同源 SSH 终端、独立 SFTP 附着连接与局域网/公网直连云端 AI Agent 编排通道（含限流） |
 | `/api/cf-ssh-ca/sign` | POST | Access + Same-Origin | Cloudflare Zero Trust 原生 SSH CA 证书签发代理 |
 | `/mcp` | POST | Personal Bearer (+ Access) | 无状态 Streamable HTTP MCP 端点（GET/DELETE 返回 405） |
 | `/api/mcp/config[/credentials\|/rotate]` | GET/POST/PUT / POST | Yes | 账户唯一 MCP 元数据、权限保存、明确复制解密、按 `expectedId` 原子轮换密钥 |
@@ -216,10 +222,14 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 - **跳板链、Tunnel 与 SSRF**：跳板链最多 3 跳且不可成环/删除被引用节点；公网 SSRF 与 DoH DNS 防重绑定（`dns-check.ts`）作用于最外层直连目标与 AI `base_url`；`DirectTcpipStream` 正常 EOF/CLOSE 须先排空缓冲区。Tunnel `TunnelWebSocketStream` 必须在 **SSH 加密后**限制单条 WS 二进制消息 ≤16KiB，出站握手 `redirect: 'manual'`，且禁用自动 IPinfo 推断（跳板下游同样禁止 IPinfo 查询）。
 - **背压与解析有界性**：SSH 前导 ≤64KiB、单行 ≤255B；GCM/CTR 解密错误立即断开并标 `packet_error`（前端不自动重连）。`TerminalOutputGuard` 限制已连接终端未确认输出 ≤4MiB 且 60s 无 ACK 进展时正常关闭（不自动重连）；保活每会话最多 1 个在途探针、按真实出站序号匹配 `81/82/UNIMPLEMENTED`。
 - **SFTP**：共享前后端策略（`sftp-upload-policy.ts` / `sftp-download-policy.ts` / `sftp-drop-policy.ts`）；流式 SHA-256 校验与断点续传、下载/上传 500MiB 上限、流式 ZIP 打包与有界递归删除（`SFTPDeleteBudget`）、按需软链接 `STAT`（删除链接本身绝不递归）、混合拖放先扫描后父级优先创建、CodeMirror 在线编辑（≤2MB、冲突检测、UTF-8 可存 / GB18030 只读）。
-- **本地设备**：匿名页不提供局域网入口、不检测组件、不接入回环会话。桌面端仅在登录后选择本地设备或用户空间「显示本地设备」已开启（含刷新恢复）时，对固定回环根地址发起无凭据 HEAD 检测；组件不绑定站点、不人工配对；对 HTTPS 或本机开发来源按短时检测记录和精确 CSP 限制嵌入（`/`、`/devices` 及兼容 `/saved`），展示不代表信任。跨帧仅同步白名单语言、内置主题与布局（含列宽、对话框及会话全屏态），禁止云端传入连接参数、搜索词、标签或凭据。仅本机表单或 `/devices` 卡片用户操作可发起连接，授权接口和 WS 严格同源，临时公钥按单次挑战登记。禁止用 URL 或配置切换本地构建模式；本地 UI 无第三方脚本、不走云端 API，按签名目标限制私有 IP、校验 Host/Origin 与 SSH 标识，本地组件须在 KEX 验签后、认证前按目标 IP 与端口自动登记并回读首个指纹（无需人工弹窗），存储失败或指纹损坏时拒绝登录；已有指纹变化仍须拦截并提示人工核对。连接表单与卡片帧要求 `early-pong`、`device-cards`、`device-edit` 及 `unified-tabs` 能力；用户点击建立的单条本地会话在 KEX 与 TOFU 完成后通过 `MessageChannel` 桥接到父页统一 `TabManager`（凭据、凭据库、`/authorize` 签名与已知主机指纹仍严格留在回环源）；登录用户可在本地标签按需启用云端编排 / 本地执行的 AI Agent（`/api/agent/local` 同源鉴权 WS，API Key 留在服务端，命令在本地 `engine.js` `exec` 通道执行，不写入云端服务器记忆）。本地引擎在 SSHSession 建立前也必须回传有界心跳 ID，不延长拨号超时或替代 SSH 保活。网页构建通过 `scripts/build-local.mjs --print-build` 计算组件内容标识（`scripts/component-build-id.js`：生产 Go 源码、模块依赖与未压缩离线资产，排除站点版本与 Artifact ID），仅在既有 HEAD 读取 `X-CloudSSH-Build` 与可选官方顺序 `X-CloudSSH-Build-Order`。缺能力必须升级，标识缺失或不匹配仅提示可选更新，禁止按哈希排序或引导降级。本地组件安装和更新统一直达官方 GitHub Release `cloudssh-local` 的最新 ZIP；回环响应不可控制下载 URL。生产构建校验 `CLOUDSSH_LOCAL_PUBLISHED_BUILD` 与本地计算的组件内容标识一致并清空预览 ID；test CI 另注入本次构建的 GitHub Artifact 数字 ID 供预览，不将本地引擎或各平台程序打入 Worker。
+- **公网 SSH 传输**：桌面 HTTPS 登录后仅对已固定指纹的普通直连目标自动择路；没有本机访问条件或组件时走 Worker。通用 `install` 不接受域名。用户主动进入本地设备表单或安装/更新流程后，首次就绪可在原区域内联引导信任；安装指引刷新仅在本标签短时延续（卡片关闭时须先确认可静默检测，不因此挂载本地设备帧）。已展示或已信任不再提示，保留表单手动入口；默认启动、后台择路和单独恢复卡片偏好不主动展示。浏览器只记提示偏好与短时安装意图，不缓存信任决定或令牌。信任须由用户点击进入不可嵌入的回环 `/site-trust` 顶层页面；一次性请求在 Go 内绑定探测的精确 HTTPS Origin，须在本机显式确认，禁止 URL 指定站点、自动同意、沿用旧版安装绑定或将旧单目标记录扩为整站信任。可单独撤销，升级保留已确认站点，卸载删除。每次测量与拨号都要先检查回环访问条件、通过 HEAD 取得 `smart-route-v3` 和新的一次性 permit，仅交给独立 `/route` 帧；`/route-ssh` 在 DNS 前校验 permit 与签名票据的站点一致，解析后再次检查撤销、过期和公网目标，保留 SSH 标识校验。后台测量只读 SSH 标识，排除跳板、Tunnel、SSH CA、分享和 MCP。点击目标优先，复用同目标在途测量，不跳过限流、不等下一轮。多目标首屏为点击预留 3.2 秒；前端全局 60 秒滑窗最多 10 次（后台至多用到第 8 个名额、后台间隔 ≥6.1 秒、主动间隔 ≥1.1 秒），每台至少间隔 60 秒，保留服务端与组件独立限制。统一自动选路，服务器卡片不提供手动选项，不沿用旧偏好。终端状态栏展示本次线路和两段合计 RTT。仅真实连接或克隆可为首轮、或前一轮本机快速且明显领先的确认轮分阶段限时等待：先等最多 1.2 秒，组件许可有效时可再等 1.5 秒取得本机结果，仅本机快速成功才给慢侧最多 3 秒返回。权限引导与测速排队、预算及结果分离；仅主动点击触发的本机访问确认 HEAD 可等 30 秒，授权过程中不得提前开始中转登录。首次完整配对且本机 ≤150ms、Worker 耗时 ≥本机 3 倍且差值 ≥150ms 时，本次点击即可试用直连（2 分钟内有效，不授予保持期，失败冷却后仍须多轮）；其余明显优势需两轮独立测量，普通优势需三轮。两条线路统一采用 70% 中位数 + 20% 近期指数平均 + 10% P90；高位耗时仍明显低于另一侧中位数时优先，不给抖动重复扣分，不根据 SFTP 吞吐量选路。近 15 分钟两侧各有至少三次有效 SSH RTT 时优先使用实际交互样本，否则只比较成对探测。近似平局保持最近实际线路；保持期内两轮明确反转或真实 SSH 变差可提前退出。仅目标通过校验且实际拨号后耗尽预算的 Worker 超时可作为可靠性证据，禁止把拒绝、缺测或 API 错误算成慢线路。身份或认证失败禁止自动换线。私钥只在云端签名；密码认证由 Worker 完成，必须在新一轮 KEX 双向 NEWKEYS 后才能交接新密钥、序号和未读数据，禁止向浏览器交出密码、认证阶段密钥或可解密密码的认证包。AgentCore、模型、审批与记忆始终在云端，服务器身份只取自已验证的会话能力。
+- **本地设备**：匿名页不提供局域网入口、不检测组件、不接入回环会话。局域网功能仅在桌面端登录后选择本地设备或用户空间「显示本地设备」已开启（含刷新恢复）时，对固定回环根地址发起无凭据 HEAD 检测；局域网功能不绑定站点、不人工配对；对 HTTPS 或本机开发来源按短时检测记录和精确 CSP 限制嵌入（`/`、`/devices` 及兼容 `/saved`），展示不代表信任。跨帧仅同步白名单语言、内置主题与布局（含列宽、对话框及会话全屏态），禁止云端传入连接参数、搜索词、标签或凭据。仅本机表单或 `/devices` 卡片用户操作可发起连接，授权接口和 WS 严格同源，临时公钥按单次挑战登记。禁止用 URL 或配置切换本地构建模式；本地 UI 无第三方脚本、不走云端 API，按签名目标限制私有 IP、校验 Host/Origin 与 SSH 标识，本地组件须在 KEX 验签后、认证前按目标 IP 与端口自动登记并回读首个指纹（无需人工弹窗），存储失败或指纹损坏时拒绝登录；已有指纹变化仍须拦截并提示人工核对。连接表单与卡片帧要求 `early-pong`、`device-cards`、`device-edit` 及 `unified-tabs` 能力；用户点击建立的单条本地会话在 KEX 与 TOFU 完成后通过 `MessageChannel` 桥接到父页统一 `TabManager`（凭据、凭据库、`/authorize` 签名与已知主机指纹仍严格留在回环源）；登录用户可在本地标签按需启用云端编排 / 本地执行的 AI Agent（`/api/agent/local` 同源鉴权 WS，API Key 留在服务端，命令在本地 `engine.js` `exec` 通道执行，不写入云端服务器记忆）。本地引擎在 SSHSession 建立前也必须回传有界心跳 ID，不延长拨号超时或替代 SSH 保活。网页构建通过 `scripts/build-local.mjs --print-build` 计算组件内容标识（`scripts/component-build-id.js`：生产 Go 源码、模块依赖与未压缩离线资产，排除站点版本与 Artifact ID），仅在既有 HEAD 读取 `X-CloudSSH-Build` 与可选官方顺序 `X-CloudSSH-Build-Order`。缺能力必须升级，标识缺失或不匹配仅提示可选更新，禁止按哈希排序或引导降级。本地组件安装和更新统一直达官方 GitHub Release `cloudssh-local` 的最新 ZIP；回环响应不可控制下载 URL。生产构建校验 `CLOUDSSH_LOCAL_PUBLISHED_BUILD` 与本地计算的组件内容标识一致并清空预览 ID；test CI 另注入本次构建的 GitHub Artifact 数字 ID 供预览，不将本地引擎或各平台程序打入 Worker。
 - **浏览器设备卡片与统一凭据库**：`local-vault.ts` / `local-device-form.ts` / `device-fields.ts` / `device-card.ts` 统一承载局域网（回环源 `cloudssh-local-vault`）与匿名模式（站点源 `cloudssh-anonymous-vault`）的「保存设备」生命周期与服务器卡片展示（右上角标 `本地设备`，无云端管理 ID，不混入云端服务器表）。局域网表单支持名称与标签；匿名页「保存设备」仅展示紧凑「最近连接」列表（填入、直连、编辑、删除），不显示名称与标签输入框，匿名标签页及用户空间未命名匿名卡片使用 `用户名@主机`，匿名编辑和重存凭据保留已有名称与标签。使用每条记录独立的不可导出 AES-256-GCM CryptoKey，绑定站点、目标、用户名、认证方式和 `savedAt`，仅在首次 `shell_ready` 后同事务提交；支持纯元数据版本校验编辑（不解密重写密文）与确认删除，旧版 `localStorage` 仅迁移含 `encryptedCred` 的记录且不导入普通历史，旧版 v1 仅保留重存或删除路径。用户空间本地编辑使用与云端共用的 `server-modal-*` 布局，只含名称标签、主机端口、用户、认证方式及凭据，不显示网络连接方式、凭据库、连接区域、跳板或到期设置；仅匿名连接页可改匿名区域偏好。用户空间移除独立「此浏览器」分组，改为在筛选栏（保留搜索、标签与全套时间/名称排序）提供「显示本地设备」开关（默认关闭，仅 `localStorage.cloudssh_show_local_devices` 为 `true` 时恢复开启，移动端仍禁止回环探测）：站点源匿名卡片参与排序/搜索/标签并可直连，局域网卡片仍在回环 `/devices` 隔离帧内渲染与交互，严禁跨帧传递清单或凭据。禁止存储私钥口令、解锁后的私钥或向表单回填明文。
 - **一次性分享**：必须先完成目标及全部跳板指纹验证；禁用 Agent/OS 检测/换信/交互认证/完整重连；仅允许绑定非可导出 P-256 设备公钥的接收端在 60s 宽限期内挑战签名恢复；撤销/到期须同时终止 `detachedSessions`；审计上限 5MiB/5000 条，写满或写失败即停会话，支持终态手动或按保留期自动清理并记录墓碑。
 
+- **回环访问**（`frontend/src/local-access.ts`）：本地设备与公网择路共用固定回环无凭据 HEAD（`targetAddressSpace: 'loopback'`）。按支持顺序查询 `loopback-network`、`local-network-access`、`local-network`，不凭旧版合并权限或局域网许可代替回环实测。权限已允许（`granted`），或权限仍为待询问（`prompt`）/ 引擎不支持查询但本页已通过真实回环 HEAD 收到合法 `embed-v1` `204`（`observed`，例如本地设备已就绪或代理/非阻断环境直通）时，静默启用智能路由；权限明确拒绝（`denied`）或无本地组件线索时，直接静默走 Worker，不发回环请求、不弹站内指引、不记永久停用。跨刷新仅保存非敏感的本地组件线索 `cloudssh_local_present`（仅在实测收到支持路由的 `embed-v1` `204` 时写入，探测失败、超时、明确拒绝或停用立即清除，绝不充当权限或信任凭据）。当权限仍待询问且存在本页近期检测或 `cloudssh_local_present` 线索时，仅真实点击合格目标的连接或克隆（校验 `isTrusted` 与瞬时激活）可同步发起一次回环 HEAD（最多等 30 秒，后台、自动重连与合成点击禁止触发）：收到 `204` 与有效 permit 即刻继续原目标测速/直连（即使 Permissions API 仍报告 `prompt`），无 permit 时因未受站点信任走 Worker；若探测失败后权限变为 `denied`（用户拒绝）或 `granted`（组件未运行）或 30 秒超时，静默走 Worker 不弹窗；仅当探测失败且权限仍为待询问（浏览器未弹出或拦截原生询问）时，打开站内 `dialog.app-modal`（`route-access.ts`）引导开启 Edge/Chrome「设备上的应用」或 Firefox「访问此设备」并手动刷新，或点「暂不授权，继续连接」停用。权限变化、失败和退出清理本页实测记录；每次测速与拨号仍独立复核修订、限流、全新 permit 与站点信任。
+- **智能路由停用偏好**：仅点击「暂不授权，继续连接」在本站浏览器 `localStorage.cloudssh_smart_routing_disabled` 写入 `true`，同源跨账号、标签页及刷新生效；同时保留 `cloudssh-route-cooldown:<digest>` 轻量同源测速冷却表与服务端 429 `Retry-After` 退避，避免测速中途刷新、切网络或多标签页撞上限流。停用期间跳过智能路由询问、后台测量、采样和新直连；不关闭已连接会话、不改本地设备入口或站点信任。已在「添加服务器 → 本地设备」状态栏（HTTPS 且组件就绪时）提供「重新启用智能路由」恢复入口。关闭对话框、拒绝浏览器权限或探测失败不写入该偏好。
+- **网络变化**：仅已信任来源的无凭据 HEAD（有新 permit）可取得本机网卡/路由的站点隔离进程级 HMAC；Worker 以独立账户密钥对站点、身份、边缘出口及接入点计算 HMAC。两者均通过各自的 `X-CloudSSH-Network` 只供本页比对，不互传、不得当作授权或写入诊断。空闲复核只用 HEAD 和 `network`，不拨号、不查目标 DNS；测量/拨号复用既有请求。路径变化清除旧样本、保持和冷却，拒收旧网络的迟到结果与被动采样，不清除测量限流、不迁移或关闭现有会话。
 - **本地设备系统图标**：仅已保存的回环设备在 `shell_ready` 后按需从同一 SSH 会话独立执行固定 OS 检测命令。仅白名单 `src/os-key.ts` 中的标识可按站点、设备 ID 与 `savedAt` 回写本地元数据；不携带原始输出、不跨父帧、不使用云端服务器 ID。更换主机或端口清除图标，未知时保留默认图标。
 
 ### 4. AI Agent 与外部 MCP
@@ -242,6 +252,15 @@ pnpm run deploy:test             # 构建前端并部署 test (cloudssh-test)
 - `pnpm run typecheck` 分三阶段执行：`tsc --noEmit`（`src`）、`tests/tsconfig.worker.json`（workers-types）与 `tests/tsconfig.frontend.json`（DOM），避免 `@cloudflare/workers-types` 与 DOM lib 合并冲突。
 - 所有 `tests/e2e/*.spec.ts` 必须从 `./fixtures` 导入 `test` / `expect`（`tests/e2e-fixtures.test.ts` 守护）；未声明 API 请求会被守卫拦截并使测试失败。Playwright 独立启动 `--mode e2e --strictPort` Vite，不复用开发服务。
 - `tests/ssh/fixtures/` 中的公开测试私钥绝不可用于真实服务器。
+
+### 测试编写与维护规范
+
+**禁止重复造轮子。先查找并复用现有测试集和数据集，再合并同类场景、补齐缺口，最后才考虑新建测试文件或工具。** 具体规则与迭代清单见 [tests/README.md](tests/README.md#测试编写与维护规范)。
+
+- **全**：按行为和风险覆盖正常、边界、失败及必要的恢复路径。新功能随实现补测试；修复缺陷优先在原测试集中用最小反例复现，确认修复前失败、修复后通过。
+- **精**：每个用例都应能说明它防止哪种回归。断言可观察结果及关键副作用，不能 Mock 掉被测逻辑、放宽断言、盲改预期或跳过失败用例来换取通过。
+- **简**：相同逻辑仅输入或预期不同，优先扩充已有参数表；复用夹具、构造器与 Mock。不得用用例数量或覆盖率数字代替质量，也不得为减少数量而丢失独立风险覆盖。
+- **每次版本迭代必须维护一次现有测试集和数据集**（含补丁版本）：合并重复项，移除失效用例、无用数据及孤立夹具，更新过期样本，补全边界和回归数据。删改前核实独有覆盖，完成后验证并在发布 PR 记录结果。确无变更须说明核查范围和理由，不做凑数改动。
 
 ## Git 工作流规范
 
@@ -310,13 +329,13 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
    - `README.md` 中的 `更新日志` 链接与 `README_en.md` 中的 `Changelog` 跳转超链接必须保持正常。
    - 贡献者名单仅记录通过 PR 贡献的用户，须核对 PR 与实际贡献，中英文同步；不要仅凭 Issue、评论、建议或 Git 作者名新增贡献者。对于 Issue 报告、建议、讨论与测试反馈，应在名单之外统一致谢，不逐个列名或单独点名感谢仅 Issue 反馈者；中英文 README 与发布 PR 保持一致。历史 PR 即使以 Closed 结束，仍可在有实际贡献记录时保留对应作者并引用 PR；Issue 编号可作为变更关联保留，不将其报告者计入名单。
 3. **发布流程（从版本指定到上线，按顺序执行）**：
-   1. 用户明确指定发布版本号（如 v1.10.1）后，AI 按第 1 条更新版本文件与 CHANGELOG，并提交推送：
+   1. 用户明确指定发布版本号（如 v1.10.1）后，先按[测试编写与维护规范](#测试编写与维护规范)完成本次迭代的测试集与数据集维护、验证（如有改动，单独提交到 `test`），再按第 1 条更新版本文件与 CHANGELOG，并提交推送：
       - 提交信息遵循 `release: 发布 vX.Y.Z <主题>版本` 格式（主题概括本次版本的核心改动，如 `release: 发布 v1.10.2 工作流和文档更新版本`），正文注明本次版本更新要点与验证结果（typecheck / test / verify）。
       - 提交前确认工作区干净或只暂存版本与 CHANGELOG 相关文件，避免混入无关改动（如格式化漂移）。
       - 推送 `test` 分支：`git push origin test`（触发测试环境自动部署）。
    2. 创建 PR 合并 `test` 到 `main`：
       - 标题遵循 `release: 发布 vX.Y.Z <主题>版本` 格式（与提交信息主题一致）。
-      - 正文必须说明本次版本的更新内容：包含提交列表、关联 Issue/PR、验证结果。
+      - 正文必须说明本次版本的更新内容：包含提交列表、关联 Issue/PR、测试集与数据集维护摘要、验证结果及未验证项。
       - **Issue 默认保持 open**：发布 PR 正文不得使用 `Closes #xxx` / `Fixes #xxx` 等自动关闭关键字，除非用户明确要求关闭；关联 Issue 仅以「关联 Issue：#xxx」形式列出，由用户后续手动关闭（用户可能仍有反馈需要跟进）。
    3. **PR 的审核与合并由用户手动完成**：AI 创建 PR 后应等待用户审核并合并，不得自行合并或使用管理员旁路合并。
    4. 用户合并后，生产部署与远端 `test` 对齐由上述 CI 分开完成；不要再从本地强推。需要更新本地时先 `git fetch origin`。仅在远端已对齐、当前分支是 `test`、工作区干净且本地 HEAD 仍是该发布 PR 原头时，可用 `git reset --keep origin/test` 对齐本地；已对齐则不操作。任何未发布提交或未提交修改都要保留。同步跳过或失败时看该 job 的 Summary/日志，不覆盖新工作，不放宽保护规则，也不因此重新部署生产。

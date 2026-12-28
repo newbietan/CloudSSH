@@ -156,7 +156,9 @@ export class SFTPPanel {
     }
   };
 
-  constructor(getWebSocketUrl: GetSFTPWebSocketUrlFn) {
+  constructor(
+    getWebSocketUrl: GetSFTPWebSocketUrlFn
+  ) {
     this.getWebSocketUrl = getWebSocketUrl;
     this.container = this.createPanel();
     document.body.appendChild(this.container);

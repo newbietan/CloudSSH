@@ -47,7 +47,7 @@ func validSite(site string) bool {
 
 // The credentialless HEAD is the only cross-origin API. Remember the requesting
 // origin briefly so a blind iframe cannot load an interactive document. A probe
-// never authorizes a socket or makes a site a trusted identity.
+// never grants trust; only a previously trusted site receives a route permit.
 func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 	site := r.Header.Get("Origin")
 	if len(r.Header.Values("Origin")) != 1 || !validSite(site) || r.URL.Path != "/" ||
@@ -79,7 +79,7 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		}
 		b.frames[site] = now.Add(15 * time.Second)
 		b.mu.Unlock()
-		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features, X-CloudSSH-Build, X-CloudSSH-Build-Order")
+		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features, X-CloudSSH-Build, X-CloudSSH-Build-Order, X-CloudSSH-Site-Request, X-CloudSSH-Route-Permit")
 		if buildID != "" {
 			h.Set("X-CloudSSH-Build", buildID)
 			if buildOrder != "" {
@@ -90,13 +90,34 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		h.Set("X-CloudSSH-Session", "single-use")
 		h.Set("X-CloudSSH-Vault", "v1")
 		h.Set("X-CloudSSH-Credentials", "browser-key")
-		h.Set("X-CloudSSH-Features", "early-pong device-cards device-edit unified-tabs")
+		features := "early-pong device-cards device-edit unified-tabs"
+		request, permit := b.trust.probe(site)
+		if request != "" {
+			features += " site-trust-v1"
+			h.Set("X-CloudSSH-Site-Request", request)
+		}
+		if permit != "" {
+			features += " smart-route-v3"
+			h.Set("X-CloudSSH-Route-Permit", permit)
+			if len(r.Header.Values("Cookie")) == 0 && len(r.Header.Values("Authorization")) == 0 &&
+				len(r.Header.Values("Proxy-Authorization")) == 0 {
+				if token := b.networkToken(site); token != "" && b.trust.networkPermitLive(site, permit) {
+					h.Set("X-CloudSSH-Network", token)
+					h.Set("Access-Control-Expose-Headers", h.Get("Access-Control-Expose-Headers")+", X-CloudSSH-Network")
+				}
+			}
+		}
+		h.Set("X-CloudSSH-Features", features)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func frameOnly(path string) bool {
+	return path == "/saved" || path == "/devices" || path == "/route"
+}
+
 func (b *bridge) frameHeaders(h http.Header, r *http.Request) {
-	if (r.URL.Path != "/" && r.URL.Path != "/saved" && r.URL.Path != "/devices") || r.Header.Get("Sec-Fetch-Dest") != "iframe" {
+	if (r.URL.Path != "/" && !frameOnly(r.URL.Path)) || r.Header.Get("Sec-Fetch-Dest") != "iframe" {
 		return
 	}
 	site, ok := strings.CutSuffix(r.Referer(), "/")
@@ -106,7 +127,7 @@ func (b *bridge) frameHeaders(h http.Header, r *http.Request) {
 	b.mu.Lock()
 	until := b.frames[site]
 	b.mu.Unlock()
-	if !time.Now().Before(until) {
+	if !time.Now().Before(until) || (r.URL.Path == "/route" && !b.trust.trusted(site)) {
 		return
 	}
 	// Restrict the complete ancestor chain to this exact origin, never '*'.

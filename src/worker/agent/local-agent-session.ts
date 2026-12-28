@@ -1,13 +1,15 @@
-// Cloud-orchestrated, locally-executed AI Agent session for Local LAN devices.
+// Cloud-orchestrated AI Agent for LAN devices and direct cloud SSH sessions.
 // Runs inside SSHSessionDO with NO outbound TCP/SSH: AI config stays server-side,
 // while approved SSH exec commands run on the user's browser-hosted local engine.
 
 import { normalizeResponseDiagnostics } from '../../agent-response-diagnostics';
 import { emptyAgentSessionState, MAX_AGENT_RESUME_CLIENT_BYTES } from '../../agent-session-state';
+import { LOCAL_AGENT_LEASE_MS } from '../../local-protocol';
 import type { Env } from '../../types';
 import { parseIdleTimeout } from '../idle-timeout';
 import { terminalPong } from '../ssh-session';
 import { AgentCore } from './core';
+import { createAgentMemoryProvider } from './memory-provider';
 import { TerminalContext } from './terminal-context';
 import type { AIConfig, ExecResult } from './types';
 
@@ -41,6 +43,7 @@ export class LocalAgentSession {
   private pendingExec: PendingExec | null = null;
   private pendingReadTerminal: PendingReadTerminal | null = null;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
+  private activityTimer: ReturnType<typeof setInterval> | null = null;
   private lastActivity = Date.now();
   private closed = false;
 
@@ -49,17 +52,13 @@ export class LocalAgentSession {
     private readonly env: Env,
     private readonly userId: string,
     private readonly routeKey: string,
-    private readonly waitUntil?: (promise: Promise<unknown>) => void
+    private readonly waitUntil?: (promise: Promise<unknown>) => void,
+    private readonly serverId?: number
   ) {
     const idleMs = parseIdleTimeout(this.env.IDLE_TIMEOUT);
     if (idleMs > 0) {
       this.idleTimer = setInterval(() => {
-        if (this.closed) return;
-        const active = this.agentCore?.getStatus() === 'running' && !this.pendingConfirmation;
-        if (active) {
-          this.lastActivity = Date.now();
-          return;
-        }
+        if (this.closed || this.activityTimer !== null) return;
         if (Date.now() - this.lastActivity >= idleMs) {
           this.close();
           try { this.ws.close(1000, 'Idle timeout'); } catch { /* closing */ }
@@ -77,7 +76,24 @@ export class LocalAgentSession {
     }
   }
 
+  // The browser must not infer delegated work from output, tool replies or an open socket.
+  private syncAgentActivity(): void {
+    const active = !this.closed && this.agentCore?.getStatus() === 'running' && !this.pendingConfirmation;
+    if (active) {
+      this.activityTimer ??= setInterval(() => this.syncAgentActivity(), LOCAL_AGENT_LEASE_MS / 3);
+    } else {
+      if (this.activityTimer === null) return;
+      clearInterval(this.activityTimer);
+      this.activityTimer = null;
+      this.lastActivity = Date.now();
+    }
+    this.sendJson({ type: 'agent_activity', active });
+  }
+
   private sendAgentFrame(frame: Record<string, unknown>): void {
+    if (frame.subType === 'run_start' || frame.subType === 'run_end' || frame.subType === 'confirm_required') {
+      this.syncAgentActivity();
+    }
     if (frame.diagnostics) {
       const { purpose } = normalizeResponseDiagnostics(frame.diagnostics);
       frame = { ...frame, diagnostics: purpose ? { purpose } : undefined };
@@ -235,7 +251,6 @@ export class LocalAgentSession {
       if (!pending || typeof msg.execId !== 'string' || msg.execId !== pending.execId) return;
       this.pendingExec = null;
       pending.cleanup();
-      this.lastActivity = Date.now();
       if (typeof msg.error === 'string' && msg.error) {
         pending.reject(new Error(msg.error));
         return;
@@ -269,6 +284,7 @@ export class LocalAgentSession {
           typeof msg.approved === 'boolean') {
         this.lastActivity = Date.now();
         this.finishConfirmation(msg.approved);
+        this.syncAgentActivity();
       }
       return;
     }
@@ -278,6 +294,7 @@ export class LocalAgentSession {
       this.cancelPendingExec('user_stopped');
       this.cancelPendingReadTerminal();
       this.agentCore?.agentAbort('user_stopped');
+      this.syncAgentActivity();
       return;
     }
     if (msg.type === 'agent_reset') {
@@ -287,11 +304,11 @@ export class LocalAgentSession {
       this.cancelPendingReadTerminal();
       this.terminalContext.clear();
       this.agentCore?.resetSession();
+      this.syncAgentActivity();
       this.sendAgentFrame({ subType: 'reset_done' });
       return;
     }
     if (msg.type === 'agent_start') {
-      this.lastActivity = Date.now();
       const message = typeof msg.message === 'string' ? msg.message : '';
       if (!message.trim()) return;
       if (typeof msg.terminalSnapshot === 'string') {
@@ -303,6 +320,7 @@ export class LocalAgentSession {
           this.finishConfirmation(false);
           this.cancelPendingExec('superseded');
           this.agentCore.agentAbort('superseded');
+          this.syncAgentActivity();
         } else {
           this.sendAgentFrame({
             subType: 'error',
@@ -312,8 +330,11 @@ export class LocalAgentSession {
           return;
         }
       }
+      this.lastActivity = Date.now();
       if (!this.agentCore) {
-        // Local devices intentionally omit server memoryProvider so private LAN outputs are not persisted in cloud DB.
+        // Never derive memory access from browser frames; LAN sessions have no cloud server ID.
+        const memoryProvider = this.serverId === undefined ? undefined :
+          createAgentMemoryProvider(this.env, this.routeKey, this.userId, this.serverId);
         this.agentCore = new AgentCore(
           this.terminalContext,
           frame => this.sendAgentFrame(frame),
@@ -321,7 +342,7 @@ export class LocalAgentSession {
           (command, timeout, signal) => this.executeLocalCommand(command, timeout, signal),
           (command, reason, signal) => this.askConfirmation(command, reason, signal),
           undefined,
-          undefined,
+          memoryProvider,
           this.waitUntil,
           (lastLines, signal) => this.readLocalTerminal(lastLines, signal)
         );
@@ -353,5 +374,6 @@ export class LocalAgentSession {
     this.cancelPendingReadTerminal();
     this.closed = true;
     this.agentCore?.agentAbort('connection_closed');
+    this.syncAgentActivity();
   }
 }

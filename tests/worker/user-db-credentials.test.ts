@@ -2,15 +2,31 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  makeRouteRecipient,
+  openRoutePacket,
+  type RouteBox,
+  routeEncode,
+} from '../../src/route-auth';
+import { deviceChallenge, type LoginProof, type RouteTicket } from '../../src/route-protocol';
+import { SSHAuth } from '../../src/ssh/auth';
+import { fingerprintHostKey } from '../../src/ssh/host-key';
 import type { Env, SSHConnectionConfig } from '../../src/types';
+import { openRouteLogin } from '../../src/worker/route-login';
 import { UserDBDO } from '../../src/worker/user-db';
 import app from '../../src/worker/index';
+import { createSigningKey } from '../ssh/host-certificate-fixture';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
 import { githubSessionCookie } from './github-session-fixture';
 import { provisionFixtureUser } from './fixtures/provision-user-db';
 
 vi.mock('../../src/worker/ip-geo', () => ({
   inferLocationHint: vi.fn().mockResolvedValue({ hint: 'apac', debug: [] }),
+}));
+
+// Stop at the SSH transport boundary; exercise the real one-use upgrade and handoff guard.
+vi.mock('../../src/worker/route-login', () => ({
+  openRouteLogin: vi.fn(() => new Response(null, { status: 204 })),
 }));
 
 const worker = withUnboundAdmin(app);
@@ -56,10 +72,12 @@ function openDatabase(env: Partial<Env> = {}) {
   const waitUntil = (work: Promise<unknown>) => {
     background.push(work);
   };
-  const object = new UserDBDO(
+  const construct = () => new UserDBDO(
     { storage, waitUntil } as unknown as DurableObjectState,
     { DEBUG_MODE: 'false', ...env } as Env
   );
+  let object = construct();
+  const reopen = () => { object = construct(); };
   const req = (path: string, method = 'GET', body?: unknown) =>
     object.fetch(
       new Request(`http://internal${path}`, {
@@ -69,7 +87,7 @@ function openDatabase(env: Partial<Env> = {}) {
       })
     );
 
-  return { database, object, req, background };
+  return { database, get object() { return object; }, reopen, req, background };
 }
 
 async function createFixture(env: Partial<Env> = {}) {
@@ -433,6 +451,315 @@ describe('UserDBDO SSH Credential Library', () => {
     expect(rotRes.status).toBe(200);
 
     expect((await connect()).password).toBe('rotated-password');
+  });
+
+  async function routeDevice() {
+    const pair = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']
+    ) as CryptoKeyPair;
+    const publicKey = await crypto.subtle.exportKey('raw', pair.publicKey) as ArrayBuffer;
+    const device = routeEncode(new Uint8Array(publicKey));
+    const attest = async (ticket: RouteTicket, proof: LoginProof) => {
+      const signature = await crypto.subtle.sign(
+        { name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, deviceChallenge(ticket, proof)
+      );
+      return {
+        action: 'authenticate', ticketId: ticket.signature, device, proof,
+        attestation: routeEncode(new Uint8Array(signature)),
+      };
+    };
+    return { device, attest };
+  }
+
+  interface PendingLogin {
+    loginToken: string;
+    agentToken: string;
+    sessionId: string;
+  }
+
+  async function routeFixture() {
+    vi.mocked(openRouteLogin).mockClear();
+    const fixture = await createFixture();
+    const { req, database, reopen } = fixture;
+    const password = 'shared-route-password';
+    const credential = await req('/internal/credentials', 'POST', {
+      user_id: 7, name: 'route-password', kind: 'password', credential: password,
+    });
+    expect(credential.ok).toBe(true);
+    const { id: credentialId } = await credential.json<{ id: number }>();
+    const target = { user_id: 7, host: 'ssh.example.com', port: 22 };
+    const server = await req('/internal/servers', 'POST', {
+      ...target, name: 'route', username: 'deploy',
+      auth_method: 'password', credential_id: credentialId,
+    });
+    expect(server.ok).toBe(true);
+    const { id: serverId } = await server.json<{ id: number }>();
+    const site = 'https://cloud.example.com';
+    const route = (input: Record<string, unknown>, owner = 'session-a', ingress?: { ip: string; colo: string }) =>
+      req('/internal/route', 'POST', {
+        site, userId: 7, owner, input, ingress, serverId: input.action === 'agent' ? undefined : serverId,
+      });
+    const upgrade = (token: string, owner = 'session-a') =>
+      fixture.object.fetch(new Request('http://internal/internal/route-login', {
+        headers: {
+          Upgrade: 'websocket', 'x-route-site': site, 'x-route-user': '7',
+          'x-route-owner': owner, 'x-route-server': String(serverId), 'x-route-login': token,
+        },
+      }));
+    const { device, attest } = await routeDevice();
+    const nonce = () => routeEncode(crypto.getRandomValues(new Uint8Array(32)));
+    const measure = () => route({ action: 'measure', nonce: nonce() });
+    const dial = () => route({ action: 'dial', nonce: nonce(), device });
+    expect((await measure()).status).toBe(409);
+    expect((await dial()).status).toBe(409);
+    expect((await route({ action: 'network' })).status).toBe(409);
+    const host = await createSigningKey();
+    const pinBody = { ...target, fingerprint: await fingerprintHostKey(host.blob), keyType: host.algorithm };
+    expect((await req('/internal/known-hosts', 'POST', pinBody)).status).toBe(200);
+
+    const ticket = async () => {
+      const response = await dial();
+      expect(response.status).toBe(200);
+      return (await response.json<{ ticket: RouteTicket }>()).ticket;
+    };
+    const keys = await makeRouteRecipient();
+    const proof = { recipient: keys.recipient };
+    const hostProof = async () => {
+      const hash = crypto.getRandomValues(new Uint8Array(32));
+      return {
+        ...proof, hostKey: routeEncode(host.blob), signature: routeEncode(await host.sign(hash)),
+        hash: routeEncode(hash), algorithms: ['ssh-ed25519'],
+      };
+    };
+    const pending = async () => {
+      const response = await route(await attest(await ticket(), proof));
+      expect(response.status).toBe(200);
+      return response.json<PendingLogin>();
+    };
+    return {
+      database, req, reopen, credentialId, serverId, password, pinBody, route, upgrade,
+      measure, dial, ticket, attest, keys, proof, hostProof, pending,
+    };
+  }
+
+  it('rejects host proofs and recipient substitution for password login', async () => {
+    const { req, pinBody, route, ticket, attest, proof, hostProof } = await routeFixture();
+    const servers = await req('/internal/servers?user_id=7', 'GET');
+    expect(await servers.json()).toMatchObject([{ route_fingerprint: pinBody.fingerprint }]);
+    expect((await route({ action: 'dial', nonce: 'a'.repeat(43) })).status).toBe(403);
+    // Even an authentic SSH exchange for the pinned host must not yield a sealed password.
+    const exchange = await route(await attest(await ticket(), await hostProof()));
+    expect(exchange.status).toBe(403);
+    expect(await exchange.json()).toEqual({ error: 'route_unavailable' });
+    const tampered = await attest(await ticket(), proof);
+    const recipient = (await makeRouteRecipient()).recipient;
+    expect((await route({ ...tampered, proof: { recipient } })).status).toBe(403);
+    expect((await route(tampered)).status).toBe(403);
+  });
+
+  it('binds a one-use password upgrade to the device and session, enabling Agent only on handoff', async () => {
+    const { route, ticket, attest, proof, reopen, upgrade, serverId, password, req, pinBody } =
+      await routeFixture();
+    const connection = await ticket();
+    const authenticate = await attest(connection, proof);
+    const other = await routeDevice();
+    reopen();
+    expect((await route(await other.attest(connection, proof))).status).toBe(403);
+    expect((await route(authenticate, 'session-b')).status).toBe(403);
+    const results = await Promise.all([route(authenticate), route(authenticate)]);
+    expect(results.map(r => r.status).sort()).toEqual([200, 403]);
+    const result = await results.find(r => r.ok)!.json<PendingLogin>();
+    const { loginToken, agentToken, sessionId } = result;
+    expect(result).toEqual({
+      loginToken: expect.stringMatching(/^[\w-]{43}$/),
+      agentToken: expect.stringMatching(/^[\w-]{43}$/), sessionId: expect.any(String),
+    });
+    expect(JSON.stringify(result)).not.toContain(password);
+    const agent = { action: 'agent', agentToken };
+    reopen();
+    expect((await route(authenticate)).status).toBe(403);
+    expect((await route(agent)).status).toBe(403);
+    expect((await upgrade(loginToken, 'session-b')).status).toBe(403);
+    const upgrades = await Promise.all([upgrade(loginToken), upgrade(loginToken)]);
+    expect(upgrades.map(r => r.status).sort()).toEqual([204, 403]);
+    expect(openRouteLogin).toHaveBeenCalledTimes(1);
+    const [config, recipient, binding, handoff] = vi.mocked(openRouteLogin).mock.lastCall!;
+    expect(config).toMatchObject({ serverId, password });
+    expect(recipient).toBe(proof.recipient);
+    expect(binding).toBe(connection.signature);
+    expect((await route(agent)).status).toBe(403);
+    expect(handoff()).toBe(true);
+    expect(handoff()).toBe(false);
+    reopen();
+    expect((await upgrade(loginToken)).status).toBe(403);
+    expect((await route(agent, 'session-b')).status).toBe(403);
+    await expect((await route(agent)).json()).resolves.toEqual({ serverId, sessionId });
+    expect((await req('/internal/known-hosts', 'DELETE', pinBody)).status).toBe(200);
+    expect((await req('/internal/known-hosts', 'POST', pinBody)).status).toBe(200);
+    expect((await route(agent)).status).toBe(403);
+  });
+
+  it('opens a genuine none packet and scopes Agent access to its session until release or expiry', async () => {
+    const { route, ticket, attest, keys, hostProof, req, serverId, reopen } = await routeFixture();
+    const update = await req(`/internal/servers/${serverId}`, 'PUT', { user_id: 7, auth_method: 'none' });
+    expect(update.status).toBe(200);
+    const connection = await ticket();
+    const authenticate = await attest(connection, await hostProof());
+    const auth = await route(authenticate);
+    expect(auth.status).toBe(200);
+    const { box, agentToken, sessionId } = await auth.json<{
+      box: RouteBox; agentToken: string; sessionId: string;
+    }>();
+    expect(await openRoutePacket(box, keys, connection.signature)).toEqual(
+      SSHAuth.buildNoneAuthRequest('deploy')
+    );
+    reopen();
+    expect((await route(authenticate)).status).toBe(403);
+    const agent = { action: 'agent', agentToken };
+    const release = { action: 'release', agentToken };
+    expect((await route(agent, 'session-b')).status).toBe(403);
+    expect((await route(release, 'session-b')).status).toBe(200);
+    await expect((await route(agent)).json()).resolves.toEqual({ serverId, sessionId });
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 86_400_000);
+    try {
+      expect((await route(agent)).status).toBe(403);
+    } finally {
+      now.mockRestore();
+    }
+    expect((await route(release)).status).toBe(200);
+    expect((await route(agent)).status).toBe(403);
+  });
+
+  it('preserves a pending login across metadata edits but release cancels upgrade and handoff', async () => {
+    const { req, serverId, credentialId, pinBody, pending, upgrade, route, reopen } = await routeFixture();
+    const login = await pending();
+    const update = await req(`/internal/servers/${serverId}`, 'PUT', {
+      user_id: 7, name: 'renamed', username: 'deploy', region: 'weur', tags: ['prod'],
+      credential_id: credentialId, transport_type: 'direct',
+    });
+    expect(update.status).toBe(200);
+    expect((await req(`/internal/credentials/${credentialId}`, 'PUT', { user_id: 7, name: 'renamed' })).status).toBe(200);
+    expect((await req('/internal/known-hosts', 'POST', pinBody)).status).toBe(200);
+    reopen();
+    expect((await upgrade(login.loginToken)).status).toBe(204);
+    const handoff = vi.mocked(openRouteLogin).mock.lastCall![3];
+    for (const { agentToken, loginToken } of [login, await pending()]) {
+      expect((await route({ action: 'release', agentToken })).status).toBe(200);
+      expect((await upgrade(loginToken)).status).toBe(403);
+      expect((await route({ action: 'agent', agentToken })).status).toBe(403);
+    }
+    expect(handoff()).toBe(false);
+  });
+
+  it.each(['username', 'shared secret', 'inline secret', 'changed pin', 'removed pin'])(
+    'invalidates in-flight proofs, upgrades and handoffs even after restoring a %s', async change => {
+      const { req, serverId, credentialId, password, pinBody, route, pending, upgrade, ticket, attest, proof, reopen } =
+        await routeFixture();
+      const server = `/internal/servers/${serverId}`;
+      const update = (body: Record<string, unknown>) => req(server, 'PUT', { user_id: 7, ...body });
+      if (change === 'inline secret') {
+        expect((await update({ credential_id: null, credential: password })).status).toBe(200);
+      }
+      const login = await pending();
+      const active = await pending();
+      expect((await upgrade(active.loginToken)).status).toBe(204);
+      const handoff = vi.mocked(openRouteLogin).mock.lastCall![3];
+      const authenticate = await attest(await ticket(), proof);
+      const verify = crypto.subtle.verify.bind(crypto.subtle);
+      const changes: number[] = [];
+      const verification = vi.spyOn(crypto.subtle, 'verify').mockImplementationOnce(async (...args) => {
+        if (change === 'username') {
+          for (const username of ['other', 'deploy']) changes.push((await update({ username })).status);
+        } else if (change === 'inline secret' || change === 'shared secret') {
+          const path = change === 'inline secret' ? server : `/internal/credentials/${credentialId}`;
+          for (const credential of ['rotated', password]) {
+            changes.push((await req(path, 'PUT', { user_id: 7, credential })).status);
+          }
+        } else {
+          const path = '/internal/known-hosts';
+          const result = change === 'removed pin'
+            ? await req(path, 'DELETE', pinBody)
+            : await req(path, 'PUT', {
+                ...pinBody, previousFingerprint: pinBody.fingerprint,
+                fingerprint: await fingerprintHostKey((await createSigningKey()).blob),
+              });
+          changes.push(result.status, (await req(path, 'POST', pinBody)).status);
+        }
+        return verify(...args);
+      });
+      try {
+        expect((await route(authenticate)).status).toBe(403);
+        expect(changes).toEqual([200, 200]);
+      } finally {
+        verification.mockRestore();
+      }
+      reopen();
+      await ticket(); // The restored endpoint can dial again, but old capabilities stay invalid.
+      expect((await upgrade(login.loginToken)).status).toBe(403);
+      expect(handoff()).toBe(false);
+      expect((await route({ action: 'agent', agentToken: active.agentToken })).status).toBe(403);
+    }
+  );
+
+  it('bounds concurrent tickets and expires measurement, dial and login capabilities across restart', async () => {
+    const { database, reopen, route, measure, dial, ticket, attest, proof, pending, upgrade } = await routeFixture();
+    const path = { ip: '203.0.113.17', colo: 'HKG' };
+    const network = async (ingress = path, owner = 'session-a') => {
+      const check = await route({ action: 'network' }, owner, ingress);
+      expect(check.status).toBe(204);
+      expect(await check.text()).toBe('');
+      return check.headers.get('X-CloudSSH-Network');
+    };
+    const tag = await network();
+    expect(tag).toMatch(/^[\w-]{43}$/);
+    expect(await network({ ...path, ip: '203.0.113.18' })).not.toBe(tag);
+    expect(await network({ ...path, colo: 'SIN' })).not.toBe(tag);
+    expect(await network(path, 'session-b')).not.toBe(tag);
+    expect(await network({ ...path, ip: 'invalid' })).toBeNull();
+    expect(database.prepare('SELECT * FROM ssh_route_attempts').all()).toHaveLength(0);
+    expect(database.prepare('SELECT * FROM ssh_route_grants').all()).toHaveLength(0);
+    const result = await route({ action: 'measure', nonce: 'n'.repeat(43) }, 'session-a', path);
+    expect(result.headers.get('X-CloudSSH-Network')).toBe(tag);
+    const { ticket: sample } = await result.json<{ ticket: RouteTicket }>();
+    const pair = { action: 'measurePair', ticketId: sample.signature };
+    reopen();
+    expect(await network()).toBe(tag);
+    expect((await route(pair, 'session-b')).status).toBe(403);
+    const paired = await route(pair, 'session-a', path);
+    expect(paired.status).toBe(200);
+    expect(paired.headers.get('X-CloudSSH-Network')).toBe(tag);
+    expect((await route(pair)).status).toBe(403);
+    const limited = await measure();
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get('Retry-After'))).toBeGreaterThanOrEqual(1);
+    expect(Number(limited.headers.get('Retry-After'))).toBeLessThanOrEqual(60);
+
+    const inFlight = await pending();
+    expect((await upgrade(inFlight.loginToken)).status).toBe(204);
+    const handoff = vi.mocked(openRouteLogin).mock.lastCall![3];
+    const { loginToken } = await pending();
+    const authenticate = await attest(await ticket(), proof);
+    const attempts = await Promise.all(Array.from({ length: 255 }, dial));
+    expect(attempts.filter(r => r.status === 200)).toHaveLength(254);
+    expect(attempts.filter(r => r.status === 429)).toHaveLength(1);
+    reopen();
+    expect((await dial()).status).toBe(429);
+    const start = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(start + 30_000);
+    try {
+      expect((await upgrade(loginToken)).status).toBe(403);
+      now.mockReturnValue(start + 60_000);
+      expect((await route(authenticate)).status).toBe(403);
+      const fresh = await measure();
+      expect(fresh.status).toBe(200);
+      expect(database.prepare('SELECT purpose FROM ssh_route_attempts').all()).toEqual([{ purpose: 'measure' }]);
+      const { ticket: expired } = await fresh.json<{ ticket: RouteTicket }>();
+      now.mockReturnValue(start + 240_000);
+      expect((await route({ action: 'measurePair', ticketId: expired.signature })).status).toBe(403);
+      expect(handoff()).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('cleans up credentials table when retiring standalone administrator shard', async () => {

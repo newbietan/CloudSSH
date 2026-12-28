@@ -14,8 +14,19 @@ export class SSHPacketParser {
   private chunkIndex: number = 0;
   private readOffset: number = 0;
   private bufferedLength: number = 0;
-  private seqNum: number = 0;
   private partialPacketLength: number | null = null;
+
+  constructor(private seqNum = 0) {
+    if (seqNum !== (seqNum >>> 0)) throw new Error('Invalid SSH receive sequence');
+  }
+
+  /** Only at a packet boundary, before inspecting any bytes under the next RX keys. */
+  takeBufferedTail(maxBytes: number): Uint8Array {
+    if (this.partialPacketLength !== null || this.bufferedLength > maxBytes) {
+      throw new Error('Invalid SSH route packet boundary');
+    }
+    return this.readBytes(this.bufferedLength)!;
+  }
 
   feed(data: Uint8Array): void {
     if (data.length === 0) {

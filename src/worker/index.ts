@@ -38,6 +38,8 @@ import { bindingAllows, bindingDigest, currentAdminBinding, loadAdminBinding } f
 import { ADMIN_BINDING_ROUTE, canBindAdminGitHub, handleAdminBinding, handleAdminBindingCallback, isAdminBindingCallback } from './admin-binding';
 import { createHtmlResponse } from './html-cache';
 import { servePwaAsset } from './pwa';
+import { parseIdleTimeout } from './idle-timeout';
+import { measureWorkerRoute } from './route-measure';
 import { handleVersionCheck } from './version-check';
 import { handleCloudflareSshCaSign } from './cf-ssh-ca';
 import { handleRdp, isRdpRoute, type RdpAssets } from './rdp-routes';
@@ -464,6 +466,7 @@ export default {
           // 保留现有 /api/config 字段名以兼容已加载的前端。
           githubAuthRequired: isAuthRequired(env) || authMode === 'cf_access',
           sshSharingEnabled: true,
+          ...(env.DEBUG_MODE === 'true' ? { routeDebug: true } : {}),
           ...(rdpAssets && url.protocol === 'https:' ? { rdpEnabled: true } : {}),
           ...(rdpAssets?.peer && url.protocol === 'https:' && authMode !== 'anonymous' && env.RDP_AUTHORITY
             ? { rdpConnectorEnabled: true, ...(rdpAssets.connectorPreview ? { rdpConnectorPreview: true } : {}) } : {}),
@@ -496,6 +499,7 @@ export default {
 // ==================== Server management routes ====================
 
 async function handleServersRoute(request: Request, url: URL, env: Env): Promise<Response> {
+  const receivedAt = Date.now();
   // 认证检查
   const user = await getAuthenticatedUser(request, env);
   if (!user) {
@@ -503,6 +507,65 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
   }
 
   const stub = getUserDBStub(env, await userDbRouteKey(user));
+
+  const login = /^\/api\/servers\/([1-9]\d*)\/route-login$/.exec(url.pathname);
+  if (login && request.method === 'GET') {
+    const token = /^cloudssh-login-v2,\s*route\.([\w-]{43})$/.exec(
+      request.headers.get('Sec-WebSocket-Protocol') ?? ''
+    )?.[1];
+    if (!token || url.search || url.protocol !== 'https:' || !hasSameWebSocketOrigin(request, url) ||
+        request.headers.get('Upgrade') !== 'websocket') return new Response(null, { status: 403 });
+    if (getRateLimitRetryAfter(request.headers.get('CF-Connecting-IP')) !== null) {
+      return new Response(null, { status: 429 });
+    }
+    // No browser-supplied identity headers, cookies, URLs or bearer subprotocol in the upgrade.
+    return stub.fetch(new Request('https://internal/internal/route-login', { headers: {
+      Upgrade: 'websocket', 'Sec-WebSocket-Protocol': 'cloudssh-login-v2',
+      'x-route-user': String(user.id), 'x-route-site': url.origin, 'x-route-server': login[1],
+      'x-route-owner': await routeOwner(request, user, env), 'x-route-login': token,
+    } }));
+  }
+  const route = /^\/api\/servers\/([1-9]\d*)\/route$/.exec(url.pathname);
+  if (route && request.method === 'POST') {
+    if (url.protocol !== 'https:' || request.headers.get('Origin') !== url.origin ||
+        request.headers.get('Content-Type') !== 'application/json') return new Response(null, { status: 403 });
+    const input = await readRouteBody(request);
+    if (!input || !['dial', 'authenticate', 'measure', 'measurePair', 'network', 'release'].includes(input.action)) {
+      return new Response(null, { status: 400 });
+    }
+    const client = request.headers.get('CF-Connecting-IP');
+    const ipRetry = client ? getRateLimitRetryAfter(`route:${input.action}:${client}`) : null;
+    if (ipRetry !== null) {
+      return new Response(null, { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(ipRetry) } });
+    }
+    const owner = await routeOwner(request, user, env);
+    // The browser cannot supply the edge observation. Do not forward arbitrary
+    // headers, any client-supplied path identifier or IPs to the local bridge.
+    const observe = ['network', 'measure', 'measurePair', 'dial'].includes(input.action);
+    const ingress = observe && client && /^[a-fA-F0-9:.]{2,45}$/.test(client)
+      ? { ip: client, colo: request.cf?.colo } : undefined;
+    const result = await stub.fetch(new Request('https://internal/internal/route', {
+      method: 'POST', body: JSON.stringify({ site: url.origin, owner, userId: user.id, serverId: Number(route[1]), input, ingress }),
+    }));
+    const headers = new Headers({ 'Cache-Control': 'no-store' });
+    if (!result.ok) {
+      const retryAfter = result.status === 429 ? result.headers.get('Retry-After') : null;
+      if (retryAfter && /^[1-9]\d{0,2}$/.test(retryAfter)) headers.set('Retry-After', retryAfter);
+      return new Response(null, { status: result.status, headers });
+    }
+    const tag = result.headers.get('X-CloudSSH-Network');
+    if (observe && tag && /^[\w-]{43}$/.test(tag)) headers.set('X-CloudSSH-Network', tag);
+    if (input.action === 'network') return new Response(null, { status: 204, headers });
+    if (input.action === 'measurePair') {
+      const target = await result.json<{host:string;port:number;locationHint?:string}>();
+      const measured = await measureWorkerRoute(env, target);
+      const timing = measured === 'timeout' ? { sample: null, timedOut: true } : { sample: measured };
+      return Response.json({ ...timing, processingMs: Date.now() - receivedAt }, { headers });
+    }
+    const value = await result.json<Record<string, unknown>>();
+    if (input.action === 'dial') value.idleMs = parseIdleTimeout(env.IDLE_TIMEOUT);
+    return Response.json(value, { headers });
+  }
 
   // GET /api/servers
   if (url.pathname === '/api/servers' && request.method === 'GET') {
@@ -1800,6 +1863,31 @@ const sessionUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12
 const sessionUuidPattern = new RegExp(`^${sessionUuid}$`);
 const sshSessionNamePattern = new RegExp(`^(?:session:\\d{1,16}:|share-session:)${sessionUuid}$`);
 
+async function readRouteBody(request: Request) {
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const decoder = new TextDecoder();
+  let text = '';
+  let remaining = 128 * 1024;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      remaining -= value.length;
+      if (remaining < 0) { void reader.cancel(); return null; }
+      text += decoder.decode(value, { stream: true });
+    }
+    const body = JSON.parse(text + decoder.decode());
+    return typeof body?.action === 'string' ? body as { action: string } : null;
+  } catch { return null; }
+}
+
+async function routeOwner(request: Request, user: UserInfo, env: Env) {
+  const mode = resolveAuthMode(env, request);
+  const session = mode === 'cf_access' ? '' : parseCookies(request).session;
+  return bindingDigest(JSON.stringify([mode, await userDbRouteKey(user), session]));
+}
+
 async function handleLocalAgentConnection(request: Request, env: Env): Promise<Response> {
   const upgradeHeader = request.headers.get('Upgrade');
   if (upgradeHeader !== 'websocket') {
@@ -1828,6 +1916,23 @@ async function handleLocalAgentConnection(request: Request, env: Env): Promise<R
   const headers = new Headers(request.headers);
   headers.delete('x-ssh-config');
   headers.delete('x-share-device-key');
+  headers.delete('x-agent-server-id');
+  headers.delete('x-agent-session-id');
+  const protocols = headers.get('Sec-WebSocket-Protocol');
+  if (url.search) return new Response(null, { status: 400 });
+  if (protocols !== null) {
+    const agentToken = /^cloudssh-agent-v1,\s*route\.([\w-]{43})$/.exec(protocols)?.[1];
+    if (url.protocol !== 'https:' || !agentToken) return new Response(null, { status: 403 });
+    const result = await getUserDBStub(env, routeKey).fetch(new Request('https://internal/internal/route', {
+      method: 'POST', body: JSON.stringify({ site: url.origin, owner: await routeOwner(request, user, env),
+        userId: user.id, input: { action: 'agent', agentToken } }),
+    }));
+    if (!result.ok) return new Response(null, { status: 403 });
+    const {serverId, sessionId} = await result.json<{serverId:number;sessionId:string}>();
+    headers.set('x-agent-server-id', String(serverId));
+    headers.set('x-agent-session-id', sessionId);
+    headers.set('Sec-WebSocket-Protocol', 'cloudssh-agent-v1');
+  }
   headers.set('x-agent-user-id', String(user.id));
   headers.set('x-agent-route-key', routeKey);
   return doStub.fetch(new Request(url.toString(), { headers }));

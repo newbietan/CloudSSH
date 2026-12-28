@@ -31,6 +31,9 @@ import { requestCloudflareSshCertificate } from './cf-ssh-ca';
 import { populateRegionSelect, regionLabel } from './regions';
 import { ShareManager } from './share-manager';
 import type { SSHHostInfo } from './terminal';
+import type { SessionSocket } from './local-session';
+import { SmartRouting } from './smart-routing';
+import { requestRouteAccess } from './route-access';
 import { confirmAction, notify } from './ui-feedback';
 import {
   formatCompactTimestamp,
@@ -55,6 +58,7 @@ export interface ServerConfig {
   port: number;
   username: string;
   auth_method: 'password' | 'publickey' | 'none';
+  route_fingerprint?: string | null;
   credential_id?: number | null;
   credential_name?: string | null;
   region?: string | null;
@@ -243,7 +247,10 @@ export class ServerList {
   private checkingOwner = false;
   private retryOwnerCheck = false;
   private onLogout: () => void;
-  private onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void;
+  private routing?: SmartRouting;
+  private readonly routingScope: string;
+  private readonly routeDebug: boolean;
+  private onConnect: (connection: string | SessionSocket, serverName: string, hostInfo?: SSHHostInfo) => void;
   private editingServerId: number | null = null;
   private editingOriginalAuthMethod: ServerConfig['auth_method'] | null = null;
   private editingOriginalCredentialId: number | null = null;
@@ -275,12 +282,23 @@ export class ServerList {
   constructor(
     user: UserInfo,
     onLogout: () => void,
-    onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void,
+    onConnect: (connection: string | SessionSocket, serverName: string, hostInfo?: SSHHostInfo) => void,
     config: AppConfig,
     onBrowserConnect: (row: SavedDevice, signal: AbortSignal) => Promise<void>,
     private readonly openRdp?: (id: string) => void,
   ) {
     this.user = user;
+    this.routingScope = `${config.authMode}:${serverOwnerKey(user)}:${user.id}`;
+    this.routeDebug = config.routeDebug === true;
+    this.initSmartRouting();
+    window.addEventListener('cloudssh:smart-routing-enabled', () => this.initSmartRouting(), {
+      signal: this.modalEvents.signal,
+    });
+    window.addEventListener('storage', (event) => {
+      if (event.key === 'cloudssh_smart_routing_disabled' && event.newValue !== 'true') {
+        this.initSmartRouting();
+      }
+    }, { signal: this.modalEvents.signal });
     this.browserDevices = new BrowserDevices(this.modalEvents.signal, () => {
       this.currentPage = 1;
       this.renderServerGrid();
@@ -748,6 +766,7 @@ export class ServerList {
       if (userInfo) userInfo.replaceChildren();
     }
     this.servers = [];
+    void this.routing?.refresh();
     this.rdpProfiles = [];
     for (const kind of ['ssh', 'rdp'] as const) {
       this.listState[kind].loaded = false;
@@ -787,6 +806,7 @@ export class ServerList {
           return;
         }
         this.servers = rows.map(server => ({ ...server, tags: Array.isArray(server.tags) ? server.tags : [] }));
+        void this.routing?.refresh();
       } else {
         const rows = await this.rdp!.list(signal);
         if (!current()) return;
@@ -944,9 +964,11 @@ export class ServerList {
         continue;
       }
       const server = entry.row;
-      document
-        .getElementById(`connect-${server.id}`)
-        ?.addEventListener('click', () => this.connectServer(server.id));
+      const connect = document.getElementById(`connect-${server.id}`);
+      connect?.addEventListener('click', event => this.connectServer(server.id, event));
+      const hint = () => this.routing?.prioritize(server.id);
+      connect?.addEventListener('pointerenter', hint);
+      connect?.addEventListener('focus', hint);
       document
         .getElementById(`clone-${server.id}`)
         ?.addEventListener('click', () => this.showModal('clone', server));
@@ -1308,7 +1330,31 @@ export class ServerList {
 
   // ==================== 服务器操作 ====================
 
-  private async connectServer(serverId: number): Promise<void> {
+  private initSmartRouting(): void {
+    if (this.disposed || this.routing?.isActive()) return;
+    this.routing = SmartRouting.create(
+      this.routingScope,
+      () => this.servers,
+      this.modalEvents.signal,
+      this.routeDebug
+    );
+    if (this.routing) {
+      this.routing.onAccessNeeded = requestRouteAccess;
+      if (this.servers.length) void this.routing.refresh();
+    }
+  }
+
+  workerObserver(serverId: number) {
+    return this.routing?.routeObserver(serverId, false);
+  }
+
+  async duplicateRoute(serverId: number, click: MouseEvent) {
+    const server = this.servers.find(row => row.id === serverId);
+    const socket = server && !this.disposed ? await this.routing?.connect(server, click) : null;
+    return { socket, routeObserver: this.routing?.routeObserver(serverId, !!socket) };
+  }
+
+  private async connectServer(serverId: number, click: MouseEvent): Promise<void> {
     const server = this.servers.find((s) => s.id === serverId);
     if (!server) return;
 
@@ -1334,14 +1380,19 @@ export class ServerList {
         ephemeralCredential = `${creds.privateKey}\n${creds.certificate}`;
       }
 
-      const res = await fetch(`/api/servers/${serverId}/connect`, {
-        method: 'POST',
-        redirect: 'manual',
-        headers: ephemeralCredential ? { 'Content-Type': 'application/json' } : undefined,
-        body: ephemeralCredential ? JSON.stringify({ ephemeralCredential }) : undefined,
-      });
-
-      const { wsUrl } = await readApiJson<{ wsUrl: string }>(res, 'api.requestFailed');
+      const direct = await this.routing?.connect(server, click);
+      if (this.disposed) { direct?.close(); return; }
+      let connection: string | SessionSocket;
+      if (direct) connection = direct;
+      else {
+        const res = await fetch(`/api/servers/${serverId}/connect`, {
+          method: 'POST', redirect: 'manual', signal: this.modalEvents.signal,
+          headers: ephemeralCredential ? { 'Content-Type': 'application/json' } : undefined,
+          body: ephemeralCredential ? JSON.stringify({ ephemeralCredential }) : undefined,
+        });
+        connection = (await readApiJson<{ wsUrl: string }>(res, 'api.requestFailed')).wsUrl;
+      }
+      if (this.disposed) return;
 
       // 连接凭证获取成功：记录最新连接时间并在最近连接排序下就地重置至首屏
       server.last_connected_at = Date.now();
@@ -1350,7 +1401,8 @@ export class ServerList {
       }
 
       // 在当前页面内创建新标签并连接
-      this.onConnect(wsUrl, server.name, {
+      this.onConnect(connection, server.name, {
+        routeObserver: this.routing?.routeObserver(serverId, !!direct),
         host: server.host,
         port: server.port,
         username: server.username,
@@ -1406,6 +1458,7 @@ export class ServerList {
       // 等待动画完成后移除
       await new Promise((r) => setTimeout(r, 300));
       this.servers = this.servers.filter((s) => s.id !== serverId);
+      void this.routing?.refresh();
       this.renderServerGrid();
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), {

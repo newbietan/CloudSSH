@@ -4,7 +4,7 @@ import { editDevice } from './device-fields';
 import { t } from './i18n';
 import { removeDevice } from './local-device-form';
 import { supportsLocalDevice } from './local-platform';
-import { type LocalDeviceMount, mountLocalDevice } from './local-setup';
+import { type LocalDeviceMount, mountLocalDevice, resumeLocalSetup } from './local-setup';
 import { onDevicesChange, type SavedDevice, savedDevices } from './local-vault';
 import { notify } from './ui-feedback';
 
@@ -38,6 +38,7 @@ export class BrowserDevices {
     onDevicesChange(() => { if (this.enabled) void this.refresh(); }, signal);
     signal.addEventListener('abort', () => this.stop(true), { once: true });
     if (this.enabled) this.show();
+    else resumeLocalSetup(signal);
   }
 
   private show(promptInstall = false): void {

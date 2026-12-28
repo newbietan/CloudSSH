@@ -643,7 +643,7 @@ test('only an explicit Local Devices selection probes loopback; setup has all si
   if (!process.env.CLOUDSSH_LOCAL_ARTIFACTS || process.env.CLOUDSSH_LOCAL_PUBLISHED_BUILD) {
     await expect(setup.locator('a[href*="/actions/"]')).toHaveCount(0);
   }
-  await expect(setup.locator('p, h3, .local-device-open')).toHaveCount(0);
+  await expect(setup.locator('p, h3, .local-device-open, .local-site-trust')).toHaveCount(0);
   await page.click('#modal-transport-tab-direct');
   await expect(page.locator('#server-host')).toHaveValue('example.com');
   await expect(page.locator('#server-password')).toHaveValue('not-a-real-secret');
@@ -661,7 +661,7 @@ test('a legacy component offers the unbound upgrade, never an old pairing form',
   await page.click('#modal-transport-tab-local');
   await expect(page.locator('#server-local-content [data-i18n="local.update"]')).toBeVisible();
   await expect(page.locator('.local-install')).toBeVisible();
-  await expect(page.locator('#server-local-content p, .local-device-open')).toHaveCount(0);
+  await expect(page.locator('#server-local-content p, .local-device-open, .local-site-trust')).toHaveCount(0);
   await expect(page.locator('#server-local-content iframe')).toHaveCount(0);
   await page.click('#modal-close-btn');
   await page.click('#add-server-btn');

@@ -535,7 +535,7 @@ export class ConnectionForm {
           <div id="auth-password-section">
             <div class="flex items-center">
               <span class="material-symbols-outlined text-muted mr-2" style="font-size: 16px;">key</span>
-              <input id="password" class="terminal-input text-[13px]" placeholder="••••••••" type="password" data-i18n-aria-label="common.password" aria-label="密码">
+              <input id="password" class="terminal-input text-[13px]" placeholder="••••••••" type="password" autocomplete="current-password" data-i18n-aria-label="common.password" aria-label="密码">
             </div>
           </div>
           <div id="auth-key-section" style="display:none;">

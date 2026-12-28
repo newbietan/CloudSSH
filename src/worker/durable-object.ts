@@ -12,6 +12,7 @@ import {
 import { isRestrictedTcpPort } from '../tcp-port-policy';
 import { LocalAgentSession } from './agent/local-agent-session';
 import { checkHostResolved } from './dns-check';
+import { handleRouteMeasure, ROUTE_MEASURE_PATH } from './route-measure';
 import { SSHSession, terminalPong } from './ssh-session';
 import { isValidTunnelHostname, TunnelWebSocketStream } from './tunnel-stream';
 
@@ -130,6 +131,9 @@ export class SSHSessionDO {
     } catch {
       return new Response('Invalid request', { status: 400 });
     }
+    if (url.pathname === ROUTE_MEASURE_PATH && request.method === 'POST') {
+      return handleRouteMeasure(request);
+    }
     if (url.pathname === '/internal/mcp-context' && request.method === 'POST') {
       const input = await request.json<{ userId: number; routeKey: string; serverId: number; enabled?: boolean; inspect?: boolean; lastLines?: number }>();
       for (const session of this.sessions.values()) {
@@ -177,18 +181,32 @@ export class SSHSessionDO {
       if (!userId || !routeKey) {
         return new Response('Unauthorized', { status: 401 });
       }
+      // The Worker supplies both headers only after verifying a direct cloud session.
+      const serverHeader = request.headers.get('x-agent-server-id');
+      const sessionId = request.headers.get('x-agent-session-id');
+      let serverId: number | undefined;
+      if (serverHeader !== null || sessionId !== null) {
+        serverId = Number(serverHeader);
+        if (!Number.isSafeInteger(serverId) || serverId <= 0 || String(serverId) !== serverHeader ||
+          !sessionId || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(sessionId)) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+      }
       const pair = new WebSocketPair();
       const [client, server] = [pair[0], pair[1]];
       // Agent context and pending confirmations are memory-only, even with IDLE_TIMEOUT=0.
       // Keep this socket out of the hibernating SSH/SFTP dispatcher altogether.
       server.accept();
-      const agent = new LocalAgentSession(server, this.env, userId, routeKey, p =>
-        this.state.waitUntil(p)
+      const agent = new LocalAgentSession(
+        server, this.env, userId, routeKey, p => this.state.waitUntil(p), serverId
       );
       server.addEventListener('message', ({ data }) => agent.handleMessage(data));
       server.addEventListener('close', () => agent.close());
       server.addEventListener('error', () => agent.close());
-      return new Response(null, { status: 101, webSocket: client } as any);
+      return new Response(null, {
+        status: 101, webSocket: client,
+        headers: serverId ? { 'Sec-WebSocket-Protocol': 'cloudssh-agent-v1' } : undefined,
+      } as ResponseInit);
     }
 
     // 处理会话断线秒级重连 (Re-attach)
