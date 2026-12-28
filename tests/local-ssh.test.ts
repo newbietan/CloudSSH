@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localAddress, LOCAL_ORIGIN } from '../src/local-protocol';
-import { canCheckLocalSilently, localDeviceReady, resetLocalAccess } from '../frontend/src/local-access';
+import { canCheckLocalSilently, localDeviceReady, probeLocal, resetLocalAccess } from '../frontend/src/local-access';
 import { localUpdateState, supportsLocalDevice } from '../frontend/src/local-platform';
 import { checkRouteAccess } from '../frontend/src/route-access';
 import { latencyStats, RouteQuality } from '../frontend/src/route-quality';
@@ -122,6 +122,21 @@ describe('Local Agent and direct route bridges', () => {
     candidates: Map<number, { key: string }>;
   };
 
+  // A prior legitimate Local UI check can establish that Local exists, but
+  // never grants the current browser permission or a fresh route permit.
+  async function detectedLocal() {
+    const previous = globalThis.fetch;
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 204, headers: {
+      'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Features': 'site-trust-v1 smart-route-v3',
+      'X-CloudSSH-Site-Request': 's'.repeat(43), 'X-CloudSSH-Route-Permit': 'p'.repeat(43),
+    } }));
+    try {
+      await probeLocal(new AbortController().signal);
+    } finally {
+      vi.stubGlobal('fetch', previous);
+    }
+  }
+
   it('checks only pinned public targets by default, without prompting or requiring local cards', async () => {
     const query = vi.fn();
     const probe = vi.fn(async () => new Response(null, { status: 204, headers: {
@@ -134,21 +149,26 @@ describe('Local Agent and direct route bridges', () => {
     vi.stubGlobal('fetch', probe);
     const row = { id: 1, host: 'ssh.example.com', port: 22, username: 'ops', auth_method: 'password',
       route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
-    for (const state of ['prompt', 'denied', 'granted']) {
-      query.mockResolvedValue({ state });
+    for (const state of ['prompt', 'denied', 'granted', 'missing']) {
+      query.mockResolvedValue({ state: state === 'missing' ? 'granted' : state });
+      if (state === 'missing') probe.mockRejectedValueOnce(new TypeError('Local not running'));
+      probe.mockClear();
       const lifetime = new AbortController();
       const rows: ServerConfig[] = [{ ...row, route_fingerprint: null }, { ...row, jump_server_id: 2 },
         { ...row, host: '192.168.1.1' }, { ...row, transport_type: 'cf_tunnel' as const }];
       const routing = SmartRouting.create('test', () => rows, lifetime.signal)!;
+      const guide = vi.fn(async () => 'continue' as const);
+      routing.onAccessNeeded = guide;
       try {
         await routing.refresh();
         expect(query).not.toHaveBeenCalled();
         rows.push(row);
         await routing.refresh();
         expect(query).toHaveBeenCalledOnce();
-        if (state === 'granted') await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+        if (state === 'granted' || state === 'missing') await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
         else expect(probe).not.toHaveBeenCalled();
-        expect(await routing.connect(row)).toBeNull(); // old component never asks for authorization
+        expect(await routing.connect(row, { type: 'click', isTrusted: true } as MouseEvent)).toBeNull();
+        expect(guide).not.toHaveBeenCalled(); // old or missing components never ask
       } finally {
         lifetime.abort();
         query.mockClear();
@@ -238,6 +258,49 @@ describe('Local Agent and direct route bridges', () => {
     }
   });
 
+  it.each(['missing', 'unsupported', 'denied', 'stale', 'expired', 'uninstalled'] as const)(
+    'uses Worker without prompting when Local is not known to be present (%s)', async state => {
+      vi.useFakeTimers();
+      const lifetime = new AbortController();
+      const row = { id: 27, host: 'ssh.example.com', username: 'user', port: 22, auth_method: 'password',
+        route_fingerprint: `SHA256:${'A'.repeat(43)}` } as ServerConfig;
+      const query = async () => {
+        if (state === 'unsupported') throw new TypeError('unsupported');
+        return { state: state === 'denied' ? 'denied' : 'prompt' };
+      };
+      vi.stubGlobal('location', { protocol: 'https:' });
+      vi.stubGlobal('window', new EventTarget());
+      vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
+      vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true, permissions: { query } });
+      vi.stubGlobal('sessionStorage', { getItem: () => state === 'stale' ? 'true' : null, removeItem() {} });
+      const fetch = vi.fn().mockRejectedValue(new TypeError('Local unavailable'));
+      vi.stubGlobal('fetch', fetch);
+      if (state === 'expired' || state === 'uninstalled') {
+        await detectedLocal();
+        if (state === 'expired') await vi.advanceTimersByTimeAsync(300001);
+        else {
+          await expect(probeLocal(lifetime.signal)).rejects.toThrow();
+          fetch.mockClear();
+        }
+      }
+      const routing = SmartRouting.create('test', () => [row], lifetime.signal)!;
+      const guide = vi.fn(async () => 'continue' as const);
+      routing.onAccessNeeded = guide;
+      try {
+        await routing.refresh();
+        const click = { type: 'click', isTrusted: true } as MouseEvent;
+        expect(await routing.connect(row, click)).toBeNull();
+        await vi.advanceTimersByTimeAsync(64000);
+        expect(await routing.connect(row, click)).toBeNull();
+        expect(guide).not.toHaveBeenCalled();
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        lifetime.abort();
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it.each(['fresh', 'cooldown', 'inconclusive', 'busy', 'budget'] as const)(
     'shows an in-page prompt before any loopback request, independent of probe scheduling (%s)', async state => {
       vi.useFakeTimers();
@@ -255,7 +318,8 @@ describe('Local Agent and direct route bridges', () => {
       vi.stubGlobal('fetch', probe);
       const routing = SmartRouting.create('test', () => [row], lifetime.signal)!;
       const io = routing as unknown as RouteIO;
-      const guide = vi.fn(async () => false);
+      await detectedLocal();
+      const guide = vi.fn(async () => 'continue' as const);
       routing.onAccessNeeded = guide;
       try {
         await routing.refresh();
@@ -275,7 +339,7 @@ describe('Local Agent and direct route bridges', () => {
         expect(guide).not.toHaveBeenCalled();
         expect(await routing.connect(row, click)).toBeNull();
         expect(await routing.connect(row, click)).toBeNull();
-        expect(guide).toHaveBeenCalledExactlyOnceWith('prompt', lifetime.signal);
+        expect(guide).toHaveBeenCalledExactlyOnceWith('prompt', expect.any(AbortSignal));
         expect(probe).not.toHaveBeenCalled();
       } finally {
         lifetime.abort();
@@ -320,8 +384,9 @@ describe('Local Agent and direct route bridges', () => {
         });
         vi.stubGlobal('fetch', probe);
         const routing = SmartRouting.create('test', () => [row], lifetime.signal, true)!;
+        await detectedLocal();
         routing.onAccessNeeded = async (issue, signal) =>
-          issue === 'prompt' && await checkRouteAccess(signal, click) === 'ready';
+          issue === 'prompt' && await checkRouteAccess(signal, click) === 'ready' ? 'ready' : 'continue';
         const io = routing as unknown as RouteIO;
         Object.assign(io.frame, { frame: { isConnected: true, remove() {} } });
         const pairs = vi.spyOn(io, 'measurePair').mockResolvedValue({
@@ -376,6 +441,42 @@ describe('Local Agent and direct route bridges', () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(['split', 'legacy', 'unsupported'] as const)(
+    'requests only the loopback permission from an active gesture (%s)', async mode => {
+      const lifetime = new AbortController();
+      const click = { type: 'click', isTrusted: true } as MouseEvent;
+      const permission = Object.assign(new EventTarget(), { state: 'prompt' });
+      const query = async ({ name }: { name: string }) => {
+        if (mode === 'unsupported' || (mode === 'legacy' && name !== 'local-network-access'))
+          throw new TypeError('unsupported');
+        if (mode === 'split' && name !== 'loopback-network') return { state: 'denied' };
+        return permission;
+      };
+      vi.stubGlobal('navigator', { onLine: true, userActivation: { isActive: true }, permissions: { query } });
+      vi.stubGlobal('document', { hidden: false });
+      vi.stubGlobal('location', { protocol: 'https:' });
+      const head = vi.fn(async () => {
+        permission.state = 'granted';
+        return new Response(null, { status: 204, headers: {
+          'X-CloudSSH-Local': 'embed-v1', 'X-CloudSSH-Features': 'smart-route-v3',
+          'X-CloudSSH-Route-Permit': 'a'.repeat(43),
+        } });
+      });
+      vi.stubGlobal('fetch', head);
+      try {
+        expect(await canCheckLocalSilently()).toBe(false);
+        const result = checkRouteAccess(lifetime.signal, click);
+        if (mode !== 'unsupported') expect(head).toHaveBeenCalledOnce(); // same click, no intervening await
+        expect(await result).toBe('ready');
+        expect(head).toHaveBeenCalledExactlyOnceWith(`${LOCAL_ORIGIN}/`, expect.objectContaining({
+          method: 'HEAD', credentials: 'omit', redirect: 'error', targetAddressSpace: 'loopback',
+        }));
+      } finally {
+        lifetime.abort();
+      }
+    }
+  );
 
   it('never treats an unanswered prompt or stale user activation as silent permission', async () => {
     const lifetime = new AbortController();
@@ -433,8 +534,9 @@ describe('Local Agent and direct route bridges', () => {
     });
     vi.stubGlobal('fetch', head);
     const routing = SmartRouting.create('test', () => [row], lifetime.signal)!;
+    await detectedLocal();
     routing.onAccessNeeded = async (issue, signal) =>
-      issue === 'prompt' && await checkRouteAccess(signal, click) === 'ready';
+      issue === 'prompt' && await checkRouteAccess(signal, click) === 'ready' ? 'ready' : 'continue';
     const io = routing as unknown as RouteIO;
     Object.assign(io.frame, { frame: { isConnected: true, remove() {} } });
     const probes = vi.spyOn(io, 'measurePair').mockResolvedValue({ local: 125, worker: 1082, timedOut: false });
@@ -466,7 +568,7 @@ describe('Local Agent and direct route bridges', () => {
     }
   });
 
-  it('does not repeat a dismissed access guide or send a HEAD for denied browser access', async () => {
+  it.each(['dismiss', 'disable', 'other-tab'] as const)('distinguishes a dismissed guide from a browser opt-out (%s)', async action => {
     vi.useFakeTimers();
     const lifetime = new AbortController();
     const row = { id: 12, host: 'server.example.org', port: 22, username: 'ops', auth_method: 'password',
@@ -475,12 +577,19 @@ describe('Local Agent and direct route bridges', () => {
     vi.stubGlobal('location', { protocol: 'https:' });
     vi.stubGlobal('window', new EventTarget());
     vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, getElementById: () => null }));
-    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true,
-      permissions: { query: async () => ({ state: 'denied' }) } });
+    const permission = Object.assign(new EventTarget(), { state: 'denied' });
+    const query = vi.fn(async () => permission);
+    vi.stubGlobal('navigator', { platform: 'MacIntel', userAgent: '', onLine: true, permissions: { query } });
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    });
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
     const routing = SmartRouting.create('test', () => [row], lifetime.signal)!;
-    const guide = vi.fn(async () => false);
+    await detectedLocal();
+    const guide = vi.fn(async () => action === 'disable' ? 'disabled' as const : 'continue' as const);
     routing.onAccessNeeded = guide;
     try {
       await routing.refresh();
@@ -489,8 +598,31 @@ describe('Local Agent and direct route bridges', () => {
       expect(await routing.connect(row, click)).toBeNull();
       await vi.advanceTimersByTimeAsync(64000);
       expect(await routing.connect(row, click)).toBeNull();
-      expect(guide).toHaveBeenCalledExactlyOnceWith('browser', lifetime.signal);
+      expect(guide).toHaveBeenCalledExactlyOnceWith('browser', expect.any(AbortSignal));
       expect(fetch).not.toHaveBeenCalled();
+      const key = 'cloudssh_smart_routing_disabled';
+      if (action === 'dismiss') {
+        expect(storage.has(key)).toBe(false);
+        expect(SmartRouting.create('another-user', () => [row], lifetime.signal)).toBeDefined();
+        return;
+      }
+      if (action === 'other-tab') {
+        storage.set(key, 'true');
+        window.dispatchEvent(Object.assign(new Event('storage'), { key, newValue: 'true' }));
+      }
+      expect(storage.get(key)).toBe('true');
+      query.mockClear();
+      permission.state = 'granted';
+      permission.dispatchEvent(new Event('change'));
+      window.dispatchEvent(new Event('focus'));
+      await routing.refresh();
+      await vi.advanceTimersByTimeAsync(64000);
+      expect(await routing.connect(row, click)).toBeNull();
+      expect(routing.routeObserver(row.id, false)).toBeUndefined();
+      expect(SmartRouting.create('another-user', () => [row], lifetime.signal)).toBeUndefined();
+      expect(query).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(guide).toHaveBeenCalledOnce();
     } finally {
       lifetime.abort();
       resetLocalAccess();
@@ -533,7 +665,8 @@ describe('Local Agent and direct route bridges', () => {
         } as unknown as MessageEvent));
         return port;
       });
-      const guide = vi.fn(async () => { allowed = true; return true; });
+      await detectedLocal();
+      const guide = vi.fn(async () => { allowed = true; return 'ready' as const; });
       routing.onAccessNeeded = guide;
       try {
         await routing.refresh();
@@ -541,11 +674,19 @@ describe('Local Agent and direct route bridges', () => {
         await routing.connect(row, { type: 'click', isTrusted: false } as MouseEvent);
         expect(guide).not.toHaveBeenCalled();
         expect(requests).toEqual(issue === 'trust' ? ['before'] : []);
+        if (issue === 'trust') {
+          // The browser has granted access. Do not prompt for site trust at login.
+          expect(await routing.connect(row, click)).toBeNull();
+          expect(guide).not.toHaveBeenCalled();
+          expect(pairs).not.toHaveBeenCalled();
+          expect(dial).not.toHaveBeenCalled();
+          return;
+        }
         // Consent must be rechecked, and a subsequent identity failure is final.
         await expect(routing.connect(row, click)).rejects.toThrow();
-        expect(guide).toHaveBeenCalledExactlyOnceWith(issue === 'denied' ? 'browser' : issue, lifetime.signal);
+        expect(guide).toHaveBeenCalledExactlyOnceWith(issue === 'denied' ? 'browser' : issue, expect.any(AbortSignal));
         expect(pairs).toHaveBeenCalledOnce();
-        expect(requests).toEqual(issue === 'trust' ? ['before', 'after', 'after'] : ['after', 'after']);
+        expect(requests).toEqual(['after', 'after']);
         expect(dial).toHaveBeenCalledExactlyOnceWith('dial', 'a'.repeat(43));
       } finally {
         lifetime.abort();
@@ -761,7 +902,7 @@ describe('Local Agent and direct route bridges', () => {
       vi.stubGlobal('localStorage', { getItem, removeItem });
       const { routing, probes } = await setup();
       expect(removeItem).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^cloudssh-route-preference:[\w-]{43}$/));
-      expect(getItem).not.toHaveBeenCalled();
+      expect(getItem).toHaveBeenCalledExactlyOnceWith('cloudssh_smart_routing_disabled');
       await routing.connect(rows[0], click);
       expect(probes).toHaveBeenCalledOnce();
       await setup('other');

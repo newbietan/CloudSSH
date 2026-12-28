@@ -1,53 +1,58 @@
-import { LOCAL_ORIGIN } from '../../src/local-protocol';
-import { getLocale, localizedElement, t } from './i18n';
+import { localizedElement, t } from './i18n';
 import {
   activeLocalClick,
   canCheckLocalSilently,
   localAccessBlock,
   localDeviceReady,
   mayRequestLocalAccess,
+  pendingLocalPermission,
   probeLocal,
   readRoutePermit,
 } from './local-access';
 import { readLocalSite } from './local-trust-guide';
 import { createModalHeader } from './modal-ui';
 
-export type RouteAccessIssue = 'prompt' | 'browser' | 'trust';
+export type RouteAccessIssue = 'prompt' | 'browser';
+export type RouteAccessDecision = 'ready' | 'continue' | 'disabled';
 
-// Only the first explicit permission button can ask the browser. All other
-// checks, including the return from the trust page, must be silent.
+// Only the first explicit permission button can ask the browser. Retrying
+// after a manual settings change must be silent.
 export async function checkRouteAccess(signal: AbortSignal, request?: MouseEvent) {
-  const blocked = await localAccessBlock(activeLocalClick(request));
+  const active = activeLocalClick(request);
+  const pending = active ? pendingLocalPermission() : undefined;
+  const blocked = pending ?? (await localAccessBlock(active));
   if (blocked && (!mayRequestLocalAccess(blocked) || !activeLocalClick(request))) return 'browser';
-  if (signal.aborted || document.hidden || !navigator.onLine) return 'unavailable';
+  if (signal.aborted || document.hidden || !navigator.onLine) return 'continue';
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(blocked ? 30000 : 5000)]);
   let head: Response;
   try {
     head = await probeLocal(deadline);
   } catch {
-    return blocked && !signal.aborted && !(await canCheckLocalSilently())
-      ? 'browser'
-      : 'unavailable';
+    // A browser can grant access even if Local is not running. Don't ask
+    // for the same grant again, and never treat a failure as a permit.
+    if (signal.aborted) return 'continue';
+    return blocked && (await canCheckLocalSilently()) ? 'continue' : 'browser';
   }
   if (
     deadline.aborted ||
     head.status !== 204 ||
     head.headers.get('X-CloudSSH-Local') !== 'embed-v1'
   )
-    return 'unavailable';
-  const site = readLocalSite(head.headers);
-  const trusted = !!readRoutePermit(head);
-  if (!trusted && (!site || site.trusted)) return 'unavailable';
-  // A valid Local response proves reachability only. Do not retain the
-  // permit or start a measurement while access is still ambiguous.
-  localDeviceReady('connect');
-  if (!(await canCheckLocalSilently())) return 'browser';
-  return trusted ? 'ready' : site;
+    return 'continue';
+  const permitted = !!readRoutePermit(head);
+  if (permitted || readLocalSite(head.headers)) localDeviceReady('connect');
+  // Local trust is separate. Without a permit, continue through Worker
+  // rather than opening another guide or granting trust on the user's behalf.
+  if (!permitted) return 'continue';
+  return (await canCheckLocalSilently()) ? 'ready' : 'browser';
 }
 
 /** Only reached from a real Connect/Duplicate, never from a background measurement. */
-export function requestRouteAccess(issue: RouteAccessIssue, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted || document.hidden) return Promise.resolve(false);
+export function requestRouteAccess(
+  issue: RouteAccessIssue,
+  signal: AbortSignal
+): Promise<RouteAccessDecision> {
+  if (signal.aborted || document.hidden) return Promise.resolve('continue');
   return new Promise((resolve) => {
     const dialog = document.createElement('dialog');
     dialog.className = 'app-modal';
@@ -59,22 +64,19 @@ export function requestRouteAccess(issue: RouteAccessIssue, signal: AbortSignal)
     const { header } = createModalHeader('route-access-title', 'routing.accessTitle', () =>
       dialog.close()
     );
-    const hint = document.createElement('p');
+    let canAsk = issue === 'prompt';
+    const hint = localizedElement('p', canAsk ? 'routing.promptHelp' : 'routing.browserHelp');
     hint.id = 'route-access-help';
-    hint.className = 'text-sm text-muted mt-3 leading-relaxed';
+    hint.className = 'text-sm text-muted mt-3 leading-relaxed whitespace-pre-line';
     hint.setAttribute('role', 'status');
-    const trust = localizedElement('a', 'local.trustSite');
-    trust.className = 'text-primary text-sm underline';
-    trust.target = '_blank';
-    trust.rel = 'noopener noreferrer';
-    trust.hidden = true;
     const actions = document.createElement('div');
     actions.className = 'flex flex-wrap gap-3 justify-end mt-5';
     const later = localizedElement('button', 'routing.accessLater');
     later.type = 'button';
     later.className = 'text-xs text-muted';
-    later.onclick = () => dialog.close();
-    let canAsk = issue === 'prompt';
+    later.onclick = (event) => {
+      if (activeLocalClick(event)) dialog.close('disabled');
+    };
     const recheck = localizedElement(
       'button',
       canAsk ? 'routing.accessRequest' : 'routing.accessCheck'
@@ -82,7 +84,7 @@ export function requestRouteAccess(issue: RouteAccessIssue, signal: AbortSignal)
     recheck.type = 'button';
     recheck.className = 'cyber-button text-primary text-xs px-3 py-2';
     actions.append(later, recheck);
-    panel.append(header, hint, trust, actions);
+    panel.append(header, hint, actions);
     dialog.append(panel);
 
     const lifetime = new AbortController();
@@ -94,44 +96,41 @@ export function requestRouteAccess(issue: RouteAccessIssue, signal: AbortSignal)
         lifetime.abort();
         signal.removeEventListener('abort', cancel);
         dialog.remove();
-        resolve(!signal.aborted && dialog.returnValue === 'ready');
+        const decision = dialog.returnValue;
+        if (!signal.aborted && (decision === 'disabled' || decision === 'ready')) resolve(decision);
+        else resolve('continue');
       },
       { once: true }
     );
 
-    async function check(request?: MouseEvent) {
-      if (recheck.disabled || !dialog.open || document.hidden || signal.aborted) return;
+    recheck.onclick = async (event) => {
+      if (
+        !activeLocalClick(event) ||
+        recheck.disabled ||
+        !dialog.open ||
+        document.hidden ||
+        signal.aborted
+      )
+        return;
       recheck.disabled = true;
-      trust.hidden = true;
-      trust.removeAttribute('href');
+      const request = canAsk ? event : undefined;
       canAsk = false;
-      hint.textContent = t(request ? 'routing.requesting' : 'local.checking');
-      try {
-        const result = await checkRouteAccess(AbortSignal.any([signal, lifetime.signal]), request);
-        if (!dialog.open || signal.aborted) return;
-        if (result === 'ready') {
-          dialog.close('ready');
-        } else if (result === 'browser') {
-          hint.textContent = t('routing.browserHelp');
-        } else if (!result || result === 'unavailable') {
-          hint.textContent = t('routing.unavailableHelp');
-        } else {
-          hint.textContent = t('routing.trustHelp');
-          trust.href = `${LOCAL_ORIGIN}/site-trust#${result.id}.${getLocale()}`;
-          trust.hidden = false;
-        }
-      } finally {
-        recheck.dataset.i18n = 'routing.accessCheck';
-        recheck.textContent = t('routing.accessCheck');
-        recheck.disabled = false;
+      const pending = request ? 'routing.requesting' : 'local.checking';
+      hint.dataset.i18n = pending;
+      hint.textContent = t(pending);
+      const result = await checkRouteAccess(AbortSignal.any([signal, lifetime.signal]), request);
+      if (!dialog.open || signal.aborted) return;
+      if (result !== 'browser') {
+        dialog.close(result);
+        return;
       }
-    }
-    recheck.onclick = (event) => {
-      if (activeLocalClick(event)) void check(canAsk ? event : undefined);
+      hint.dataset.i18n = 'routing.browserHelp';
+      hint.textContent = t('routing.browserHelp');
+      recheck.dataset.i18n = 'routing.accessCheck';
+      recheck.textContent = t('routing.accessCheck');
+      recheck.disabled = false;
     };
     document.body.append(dialog);
     dialog.showModal();
-    if (issue === 'trust') void check();
-    else hint.textContent = t(canAsk ? 'routing.promptHelp' : 'routing.browserHelp');
   });
 }

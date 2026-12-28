@@ -12,13 +12,24 @@ import {
   mayRequestLocalAccess,
   probeLocal,
   readRoutePermit,
+  recentlyDetectedLocal,
 } from './local-access';
 import { supportsLocalDevice } from './local-platform';
 import { BridgedLocalSocket } from './local-setup';
 import { readLocalSite } from './local-trust-guide';
-import type { RouteAccessIssue } from './route-access';
+import type { RouteAccessDecision, RouteAccessIssue } from './route-access';
 import { FIRST_GAIN_MS, quickLocal, RouteQuality } from './route-quality';
 import type { ServerConfig } from './server-list';
+
+const optOutKey = 'cloudssh_smart_routing_disabled';
+
+function optedOut() {
+  try {
+    return localStorage.getItem(optOutKey) === 'true';
+  } catch {
+    return false;
+  }
+}
 
 interface Candidate {
   id: number;
@@ -162,8 +173,12 @@ function latency(sample?: RouteSample | null) {
 class RouteFrame {
   private frame?: HTMLIFrameElement;
   private opening?: Promise<HTMLIFrameElement>;
-  constructor(private signal: AbortSignal) {
-    signal.addEventListener('abort', () => this.frame?.remove(), { once: true });
+  constructor(
+    lifetime: AbortSignal,
+    private signal: AbortSignal
+  ) {
+    // Existing sockets still need the frame after opting out in another tab.
+    lifetime.addEventListener('abort', () => this.frame?.remove(), { once: true });
   }
   // The iframe may outlive trust. Obtain a fresh, origin-bound permit on *each*
   // operation, even for warm quality data. Never send this permit to the Worker.
@@ -283,15 +298,19 @@ export class SmartRouting {
   private suspended = 0;
   private retry = 0;
   private accessBlock?: RouteAccessIssue;
-  private readonly guided = new Set<'browser' | 'trust'>();
+  private guided = false;
   private authorizing = false;
-  onAccessNeeded?: (issue: RouteAccessIssue, signal: AbortSignal) => Promise<boolean>;
+  // Stop new route work independently of the lifetime of open SSH sessions.
+  private readonly disabled = new AbortController();
+  private readonly routing: AbortSignal;
+  onAccessNeeded?: (issue: RouteAccessIssue, signal: AbortSignal) => Promise<RouteAccessDecision>;
   private openingDials = 0;
   private sessions = new Set<BridgedLocalSocket>();
   private next = new Map<number, number>();
 
   static create(scope: string, rows: () => ServerConfig[], signal: AbortSignal, debug = false) {
-    if (location.protocol !== 'https:' || !supportsLocalDevice() || !crypto.subtle) return;
+    if (location.protocol !== 'https:' || !supportsLocalDevice() || !crypto.subtle || optedOut())
+      return;
     return new SmartRouting(scope, rows, signal, debug);
   }
 
@@ -301,9 +320,18 @@ export class SmartRouting {
     private signal: AbortSignal,
     private readonly debug: boolean
   ) {
-    this.frame = new RouteFrame(signal);
+    const routing = AbortSignal.any([signal, this.disabled.signal]);
+    this.routing = routing;
+    this.frame = new RouteFrame(signal, routing);
+    window.addEventListener(
+      'storage',
+      (event) => {
+        if (event.key === optOutKey && event.newValue === 'true') this.disable();
+      },
+      { signal: routing }
+    );
     this.loaded = hash(scope).then(async (digest) => {
-      if (signal.aborted) return;
+      if (routing.aborted) return;
       // Retire per-server preferences without applying them.
       try {
         localStorage.removeItem(`cloudssh-route-preference:${digest}`);
@@ -336,16 +364,16 @@ export class SmartRouting {
         networkKind = kind;
         reset();
       },
-      { signal }
+      { signal: routing }
     );
-    window.addEventListener('online', reset, { signal });
-    window.addEventListener('offline', resume, { signal });
-    window.addEventListener('focus', resume, { signal });
-    window.addEventListener('pageshow', resume, { signal });
+    window.addEventListener('online', reset, { signal: routing });
+    window.addEventListener('offline', resume, { signal: routing });
+    window.addEventListener('focus', resume, { signal: routing });
+    window.addEventListener('pageshow', resume, { signal: routing });
     const resumeLocal = async () => {
       // A silent check might still be about to set the component cooldown.
       await this.measuring?.done;
-      if (!this.retry || signal.aborted) return;
+      if (!this.retry || routing.aborted) return;
       this.retry = 0;
       this.accessBlock = undefined;
       this.lastCheck = -Infinity;
@@ -367,27 +395,37 @@ export class SmartRouting {
       this.changed(trust ? 'trust-changed' : 'permission-changed');
       void this.collectDue();
     };
-    window.addEventListener('cloudssh:site-trust-changed', recheck, { signal });
-    window.addEventListener('cloudssh:local-permission-changed', recheck, { signal });
-    window.addEventListener('cloudssh:local-device-ready', resumeLocal, { signal });
-    document.addEventListener('visibilitychange', resume, { signal });
+    window.addEventListener('cloudssh:site-trust-changed', recheck, { signal: routing });
+    window.addEventListener('cloudssh:local-permission-changed', recheck, { signal: routing });
+    window.addEventListener('cloudssh:local-device-ready', resumeLocal, { signal: routing });
+    document.addEventListener('visibilitychange', resume, { signal: routing });
     const timer = setInterval(() => void this.collectDue(), 8000);
-    signal.addEventListener(
+    routing.addEventListener(
       'abort',
       () => {
         clearInterval(timer);
         this.quality?.dispose();
+      },
+      { once: true }
+    );
+    signal.addEventListener(
+      'abort',
+      () => {
         for (const session of this.sessions) session.close();
       },
       { once: true }
     );
   }
 
+  private disable() {
+    this.disabled.abort();
+    this.network++;
+  }
+
   private deferAccess(reason: string) {
     this.accessBlock = undefined;
     if (mayRequestLocalAccess(reason)) this.accessBlock = 'prompt';
     else if (reason.endsWith('-denied')) this.accessBlock = 'browser';
-    else if (reason === 'no-permit') this.accessBlock = 'trust';
     this.retry = Date.now() + 60000;
   }
 
@@ -413,6 +451,7 @@ export class SmartRouting {
   }
 
   async refresh() {
+    if (this.routing.aborted) return;
     const generation = ++this.generation;
     this.listed = false;
     if (!this.rows().length) {
@@ -461,7 +500,7 @@ export class SmartRouting {
       if (entries.length > 1) {
         this.reserveUntil = Date.now() + 3200;
         const idle = setTimeout(() => void this.collectDue(), 3200);
-        this.signal.addEventListener('abort', () => clearTimeout(idle), { once: true });
+        this.routing.addEventListener('abort', () => clearTimeout(idle), { once: true });
       }
     }
     void this.collectDue();
@@ -525,9 +564,9 @@ export class SmartRouting {
     if (
       !quality ||
       this.authorizing ||
+      this.routing.aborted ||
       !this.listed ||
       !this.candidates.size ||
-      this.signal.aborted ||
       document.hidden ||
       !navigator.onLine ||
       this.retry > now
@@ -758,6 +797,7 @@ export class SmartRouting {
     click: MouseEvent | undefined,
     checked: boolean
   ): Promise<BridgedLocalSocket | null> {
+    if (this.disabled.signal.aborted) return null;
     const entry = this.candidates.get(row.id);
     const quality = this.quality;
     if (!entry || !this.listed || !quality || !eligible(row)) {
@@ -784,34 +824,52 @@ export class SmartRouting {
         this.trace('connect', entry, reason, false);
         return null;
       };
-      if (!interactive || !this.onAccessNeeded || document.hidden || !navigator.onLine)
-        return fallback();
       const issue = requested ?? (this.retry > Date.now() ? this.accessBlock : undefined);
-      if (!issue) return fallback();
-      const kind = issue === 'trust' ? 'trust' : 'browser';
-      if (this.authorizing || this.guided.has(kind)) return fallback();
-      this.guided.add(kind);
-      const reasons = {
-        trust: 'site-confirmation',
-        prompt: 'request-access',
-        browser: 'browser-permission',
-      };
-      this.trace('access', entry, reasons[issue], false);
+      if (
+        !interactive ||
+        !issue ||
+        !this.onAccessNeeded ||
+        !recentlyDetectedLocal() ||
+        this.guided ||
+        this.disabled.signal.aborted ||
+        document.hidden ||
+        !navigator.onLine
+      )
+        return fallback();
+      this.guided = true;
+      this.trace(
+        'access',
+        entry,
+        issue === 'prompt' ? 'request-access' : 'browser-permission',
+        false
+      );
       this.authorizing = true;
-      let ready: boolean;
+      let decision: RouteAccessDecision;
       try {
-        ready = await this.onAccessNeeded(issue, this.signal);
+        decision = await this.onAccessNeeded(issue, this.routing);
       } finally {
         this.authorizing = false;
       }
+      if (decision === 'disabled') {
+        try {
+          localStorage.setItem(optOutKey, 'true');
+        } catch {
+          // Storage may be unavailable. Honor the choice for this instance.
+        }
+        this.disable();
+      }
       if (key !== (await revision(row)) || withdrawn()) throw new RouteDenied(t('routing.denied'));
-      if (!ready || document.hidden || !navigator.onLine) return fallback();
+      if (
+        decision !== 'ready' ||
+        this.disabled.signal.aborted ||
+        document.hidden ||
+        !navigator.onLine
+      )
+        return fallback();
       this.retry = 0;
       this.accessBlock = undefined;
       this.lastCheck = -Infinity;
       this.reserveUntil = 0;
-      // The user explicitly chose to check and connect. Join this target's
-      // result, but without an activation or permission to prompt again.
       return this.attempt(row, undefined, true);
     };
     entry.requestedUntil = Date.now() + 4 * 60000;
@@ -822,7 +880,7 @@ export class SmartRouting {
       if (withdrawn()) throw new RouteDenied(t('routing.denied'));
       if (blocked)
         return fallbackToWorker(blocked, mayRequestLocalAccess(blocked) ? 'prompt' : 'browser');
-      if (this.accessBlock === 'prompt' || this.accessBlock === 'browser') {
+      if (this.accessBlock) {
         this.accessBlock = undefined;
         this.retry = 0;
         this.lastCheck = -Infinity;
@@ -985,6 +1043,7 @@ export class SmartRouting {
   }
 
   routeObserver(id: number, direct: boolean) {
+    if (this.disabled.signal.aborted) return;
     const key = this.candidates.get(id)?.key;
     if (!key) return;
     const route = direct ? 'local' : 'worker';

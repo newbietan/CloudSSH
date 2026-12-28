@@ -1,9 +1,18 @@
 import { LOCAL_ORIGIN } from '../../src/local-protocol';
+import { readLocalSite } from './local-trust-guide';
 
 // Both Local UI and explicit SSH connections use the same loopback HEAD.
 // Its success is never a site grant, a cached permit, or authority to dial.
 const seenKey = 'cloudssh_local_seen';
 let observed = false;
+// UI evidence only. Neither a previous tab nor a permission setting proves
+// that CloudSSH Local is installed here. Never probe just to show a prompt.
+let detectedAt: number | undefined;
+export function recentlyDetectedLocal() {
+  if (detectedAt === undefined) return false;
+  const age = Date.now() - detectedAt;
+  return age >= 0 && age < 5 * 60_000;
+}
 const watched = new Map<string, PermissionStatus>();
 
 function forgetObservation() {
@@ -16,6 +25,7 @@ function forgetObservation() {
 }
 
 export function localDeviceReady(source: 'device' | 'connect' = 'device') {
+  detectedAt = Date.now();
   if (observed) return;
   observed = true;
   try {
@@ -37,6 +47,7 @@ function permissionChanged(event: Event) {
 export function resetLocalAccess() {
   for (const status of watched.values()) status.removeEventListener('change', permissionChanged);
   watched.clear();
+  detectedAt = undefined;
   forgetObservation();
 }
 
@@ -50,7 +61,7 @@ async function permission(name: NetworkPermission): Promise<PermissionState | un
   } catch {
     return undefined; // Not all engines recognize these names.
   }
-  // Keep one listener per supported name, but re-query before every operation.
+  // Keep a live PermissionStatus (not a saved grant) per supported name.
   if (!watched.has(name) && typeof status.addEventListener === 'function') {
     watched.set(name, status);
     status.addEventListener('change', permissionChanged);
@@ -61,19 +72,23 @@ async function permission(name: NetworkPermission): Promise<PermissionState | un
 }
 
 // Only fixed diagnostics leave this module; never expose a PermissionStatus or an error.
-export async function localAccessBlock(interactive = false): Promise<LocalAccessBlock | null> {
+export async function localAccessBlock(
+  interactive = false,
+  allowTabHint = false
+): Promise<LocalAccessBlock | null> {
   const loopback = await permission('loopback-network');
   if (loopback === 'granted') return null;
   if (loopback === 'denied') return 'loopback-network-denied';
   if (loopback === 'prompt') {
-    // Some browsers expose the split permission before they enforce it. A
-    // broader grant alone is NOT enough: split-permission browsers can have
-    // the very same states while actually blocking 127.0.0.1. Never use a
-    // previous page's hint here, or let LAN permission override a denial.
-    if (!observed && !interactive) return 'loopback-network-prompt';
+    // LAN and loopback are distinct. A LAN denial (or a combined alias)
+    // cannot veto a user's request for 127.0.0.1 when loopback itself asks.
+    // Silent probes still need current-page evidence AND an older grant.
+    if (!observed) return 'loopback-network-prompt';
     const legacy = await permission('local-network-access');
-    if (legacy === 'denied') return 'local-network-access-denied';
-    if ((await permission('local-network')) === 'denied') return 'local-network-denied';
+    if (legacy === 'denied')
+      return interactive ? 'loopback-network-prompt' : 'local-network-access-denied';
+    if ((await permission('local-network')) === 'denied')
+      return interactive ? 'loopback-network-prompt' : 'local-network-denied';
     return observed && legacy === 'granted' ? null : 'loopback-network-prompt';
   }
   for (const name of ['local-network-access', 'local-network'] as const) {
@@ -84,11 +99,21 @@ export async function localAccessBlock(interactive = false): Promise<LocalAccess
   // earlier in this tab. This cannot turn a queryable prompt into a grant.
   if (observed) return null;
   try {
-    if (sessionStorage.getItem(seenKey) === 'true') return null;
+    if (allowTabHint && sessionStorage.getItem(seenKey) === 'true') return null;
   } catch {
     // Storage is optional.
   }
   return 'local-permission';
+}
+
+// The preflight before showing the dialog installed the live listener. A
+// still-pending native request can start in the button's own click handler.
+// Never use this for silent checks or to infer a grant.
+export function pendingLocalPermission(): LocalAccessBlock | undefined {
+  for (const name of ['loopback-network', 'local-network-access', 'local-network'] as const) {
+    const status = watched.get(name);
+    if (status) return status.state === 'prompt' ? `${name}-prompt` : undefined;
+  }
 }
 
 export function activeLocalClick(event?: MouseEvent): boolean {
@@ -100,7 +125,7 @@ export function mayRequestLocalAccess(reason: string) {
 }
 
 export async function canCheckLocalSilently() {
-  return (await localAccessBlock()) === null;
+  return (await localAccessBlock(false, true)) === null;
 }
 
 /** The guide may verify availability, but every route operation needs its own HEAD. */
@@ -118,20 +143,32 @@ export function readRoutePermit(head: Response) {
 /** Fixed, credentialless HEAD for both ordinary setup and silent rechecks. */
 export async function probeLocal(signal: AbortSignal) {
   try {
-    const response = await fetch(`${LOCAL_ORIGIN}/`, {
+    // Browsers that implement Local Network Access can classify this
+    // request up front. Older Fetch implementations ignore the hint.
+    const options = {
       method: 'HEAD',
+      targetAddressSpace: 'loopback',
       credentials: 'omit',
       cache: 'no-store',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
       signal,
-    });
+    } as const;
+    const response = await fetch(`${LOCAL_ORIGIN}/`, options);
+    if (signal.aborted) return response;
     if (response.status !== 204 || response.headers.get('X-CloudSSH-Local') !== 'embed-v1') {
+      detectedAt = undefined;
       forgetObservation();
+    } else {
+      detectedAt =
+        readRoutePermit(response) || readLocalSite(response.headers) ? Date.now() : undefined;
     }
     return response;
   } catch (error) {
-    if (!signal.aborted || signal.reason?.name === 'TimeoutError') forgetObservation();
+    if (!signal.aborted || signal.reason?.name === 'TimeoutError') {
+      detectedAt = undefined;
+      forgetObservation();
+    }
     throw error;
   }
 }

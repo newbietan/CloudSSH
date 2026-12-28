@@ -65,7 +65,7 @@ test('服务器自动选路，不显示手动选择器，刷新后复用同一�
   expect(await page.evaluate(() => (window as any).measuredTargets)).toEqual([]);
 });
 
-test('拦截新窗口时，真实连接先显示站内授权；浏览器未弹出询问时保留指引并可复核', async ({ page }) => {
+for (const action of ['未检测到组件', '手动重试', '停用'] as const) test(`智能路由：${action}后继续原目标`, async ({ page }) => {
   const load = await mockRoutingList(page);
   let worker = 0;
   await page.route('**/api/servers/1/connect', route => {
@@ -102,19 +102,45 @@ test('拦截新窗口时，真实连接先显示站内授权；浏览器未弹�
     };
   });
   const seen = () => page.evaluate(() => (window as any).seen);
-  const dialog = page.getByRole('dialog', { name: '允许本地直连？' });
+  const dialog = page.getByRole('dialog', { name: '是否授权启用智能路由？' });
   await expect(dialog).toHaveCount(0);
+  if (action !== '未检测到组件') {
+    await page.evaluate(async () => {
+      const { localDeviceReady } = await (window as any).eval("import('/src/local-access.ts')");
+      localDeviceReady('connect');
+    });
+  }
   await page.locator('#connect-1').click();
+  if (action === '未检测到组件') {
+    await expect.poll(() => worker).toBe(1);
+    await expect(dialog).toHaveCount(0);
+    expect(await seen()).toMatchObject({ heads: 0, pairs: 0, windows: 0 });
+    expect(await page.evaluate(() => localStorage.getItem('cloudssh_smart_routing_disabled'))).toBeNull();
+    return;
+  }
   await expect(dialog).toBeVisible();
   expect(await dialog.evaluate(node => node.matches('dialog.app-modal:modal'))).toBe(true);
+  if (action === '停用') {
+    await dialog.getByRole('button', { name: '暂不授权，继续连接' }).click();
+    await expect.poll(() => worker).toBe(1);
+    expect(await page.evaluate(() => localStorage.getItem('cloudssh_smart_routing_disabled'))).toBe('true');
+    await expect(page.locator('#connect-1')).toBeEnabled();
+    await page.locator('#connect-1').click();
+    await expect.poll(() => worker).toBe(2);
+    await expect(dialog).toHaveCount(0);
+    expect(await seen()).toMatchObject({ heads: 0, pairs: 0, windows: 0 });
+    return;
+  }
   const ask = dialog.getByRole('button', { name: '请求授权' });
   await ask.evaluate(node => (node as HTMLButtonElement).click());
   expect(await seen()).toMatchObject({ heads: 0, pairs: 0, windows: 0 });
   await ask.click();
-  await expect(dialog).toContainText('站点设置');
-  const check = dialog.getByRole('button', { name: '检查授权并连接' });
+  await expect(dialog).toContainText('浏览器阻止弹窗，请确保一下：');
+  await expect(dialog).toContainText('本地组件正常运行中');
+  const check = dialog.getByRole('button', { name: '重试' });
   await check.click();
-  await expect(dialog).toContainText('回环网络访问');
+  await expect(dialog).toContainText('浏览器站点权限中允许访问本地网络/回环网络');
+  await expect(dialog).toContainText('上述任务完成后请重试～');
   expect(await seen()).toMatchObject({ heads: 1, pairs: 0, windows: 0 });
   expect(worker).toBe(0);
   await page.evaluate(() => { (window as any).seen.state = 'granted'; });
@@ -138,18 +164,18 @@ test('浏览器未授权时提示站点设置，拒绝时复核不访问回环�
     });
     (window as any).routeAccessResult = requestRouteAccess('browser', new AbortController().signal);
   });
-  const dialog = page.getByRole('dialog', { name: '允许本地直连？' });
-  await expect(dialog).toContainText('站点设置');
-  await dialog.getByRole('button', { name: '检查授权并连接' }).click();
-  await expect(dialog).toContainText('回环网络访问');
+  const dialog = page.getByRole('dialog', { name: '是否授权启用智能路由？' });
+  await expect(dialog).toContainText('浏览器站点权限');
+  await dialog.getByRole('button', { name: '重试' }).click();
+  await expect(dialog).toContainText('本地网络/回环网络');
   await expect(dialog.getByRole('link')).toHaveCount(0);
-  await dialog.getByRole('button', { name: '暂不授权，继续连接' }).click();
+  await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
-  expect(await page.evaluate(() => (window as any).routeAccessResult)).toBe(false);
+  expect(await page.evaluate(() => (window as any).routeAccessResult)).toBe('continue');
   expect(requests).toEqual([]);
 });
 
-for (const issue of ['prompt', 'trust'] as const) test(`授权流程保留站内提示，站点确认链接只指向固定本机页面，授权后重新 HEAD 确认 (${issue})`, async ({ page, request, baseURL }) => {
+for (const trusted of [true, false]) test(`允许回环后不再弹引导，本站信任仍独立校验 (trusted=${trusted})`, async ({ page, request, baseURL }) => {
   // An isolated, synthetic HTTPS origin loads only Vite source modules. No
   // access to a real bridge or the network outside the fixture is needed.
   await page.route('https://routing.example.test/**', async route => {
@@ -160,44 +186,38 @@ for (const issue of ['prompt', 'trust'] as const) test(`授权流程保留站内
     await route.fulfill({ response });
   });
   await page.goto('https://routing.example.test/?lang=zh-CN');
-  await page.evaluate(async mode => {
+  await page.evaluate(async hasTrust => {
     const { requestRouteAccess } = await (window as any).eval("import('/src/route-access.ts')");
-    let state = mode === 'prompt' ? 'prompt' : 'granted';
+    let state = 'prompt';
     Object.defineProperty(navigator, 'permissions', {
-      configurable: true, value: { query: async () => ({ state }) },
+      configurable: true,
+      value: { query: async ({ name }: { name: string }) => ({ state: name === 'loopback-network' ? state : 'denied' }) },
     });
     const attempts: string[] = [];
     (window as any).routeAccessAttempts = attempts;
     window.fetch = async (url, init) => {
-      attempts.push(`${init?.method} ${url} ${init?.credentials}`);
-      if (state === 'prompt') {
-        if (!navigator.userActivation.isActive) throw new Error('No user gesture');
-        state = 'granted';
-      }
+      const probe = new Request(url, init);
+      attempts.push(`${probe.method} ${probe.url} ${probe.credentials}`);
+      if (!navigator.userActivation.isActive) throw new Error('No user gesture');
+      if ('targetAddressSpace' in probe && probe.targetAddressSpace !== 'loopback')
+        throw new Error('Missing loopback hint');
+      state = 'granted';
       return new Response(null, { status: 204, headers: {
         'X-CloudSSH-Local': 'embed-v1',
-        'X-CloudSSH-Features': attempts.length === 1 ? 'site-trust-v1' : 'site-trust-v1 smart-route-v3',
+        'X-CloudSSH-Features': hasTrust ? 'site-trust-v1 smart-route-v3' : 'site-trust-v1',
         'X-CloudSSH-Site-Request': 'r'.repeat(43),
-        'X-CloudSSH-Route-Permit': attempts.length === 1 ? '' : 'p'.repeat(43),
+        'X-CloudSSH-Route-Permit': hasTrust ? 'p'.repeat(43) : '',
       } });
     };
-    (window as any).routeAccessResult = requestRouteAccess(mode, new AbortController().signal);
-  }, issue);
+    (window as any).routeAccessResult = requestRouteAccess('prompt', new AbortController().signal);
+  }, trusted);
   const dialog = page.getByRole('dialog');
-  if (issue === 'prompt') {
-    expect(await page.evaluate(() => (window as any).routeAccessAttempts)).toEqual([]);
-    await dialog.getByRole('button', { name: '请求授权' }).click();
-  }
-  await expect(dialog).toContainText('核对网址');
-  const link = dialog.getByRole('link');
-  await expect(link).toHaveAttribute('href', `http://127.0.0.1:37629/site-trust#${'r'.repeat(43)}.zh-CN`);
-  await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
-  await expect(link).toHaveAttribute('target', '_blank');
-  await dialog.getByRole('button', { name: '检查授权并连接' }).click();
+  expect(await page.evaluate(() => (window as any).routeAccessAttempts)).toEqual([]);
+  await dialog.getByRole('button', { name: '请求授权' }).click();
   await expect(dialog).toHaveCount(0);
-  expect(await page.evaluate(() => (window as any).routeAccessResult)).toBe(true);
+  expect(await page.evaluate(() => (window as any).routeAccessResult)).toBe(trusted ? 'ready' : 'continue');
   expect(await page.evaluate(() => (window as any).routeAccessAttempts)).toEqual(
-    Array(2).fill('HEAD http://127.0.0.1:37629/ omit')
+    ['HEAD http://127.0.0.1:37629/ omit']
   );
 });
 
