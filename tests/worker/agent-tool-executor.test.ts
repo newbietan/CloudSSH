@@ -388,6 +388,11 @@ describe('fetch_web_content — 安全只读网页读取与清洗', () => {
     expect(parsed.content.length).toBeLessThan(17_000);
   });
 
+  it('合并网页空白行，保留单行缩进，不把普通空格当换行', () => {
+    expect(extractReadableText('a\n  b\n \t\n\n\nc', 'text/plain')).toBe('a\n b\n\nc');
+    expect(extractReadableText('a\n' + '\n '.repeat(80_000) + '\nb', 'text/plain')).toBe('a\n\nb');
+  });
+
   it.each(['ScRiPt', 'STYLE', 'sVg', 'noScript'])(
     'extractReadableText 不让 Unicode 大小写转换改变 %s 边界',
     tag => {

@@ -13,7 +13,7 @@ import {
   normalizeSecurityPath,
 } from '../../src/worker/agent/safety';
 import { TerminalContext } from '../../src/worker/agent/terminal-context';
-import { extractReadableText, ToolExecutor } from '../../src/worker/agent/tool-executor';
+import { ToolExecutor } from '../../src/worker/agent/tool-executor';
 import { parseToolArguments } from '../../src/worker/agent/tools';
 
 function makeExecutor(execHandler?: (command: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>) {
@@ -45,11 +45,6 @@ function makeShellExecutor(setup = '', shell = '/bin/sh') {
   });
   return { cwd, ...fixture };
 }
-
-it('合并网页空白行，保留单行缩进，不把普通空格当换行', () => {
-  expect(extractReadableText('a\n  b\n \t\n\n\nc', 'text/plain')).toBe('a\n b\n\nc');
-  expect(extractReadableText('a\n' + '\n '.repeat(80_000) + '\nb', 'text/plain')).toBe('a\n\nb');
-});
 
 describe('File Security Rules (safety.ts)', () => {
   describe('normalizeSecurityPath', () => {
@@ -207,15 +202,30 @@ describe('Agent file path identity', () => {
     expect(execCommand).not.toHaveBeenCalled();
   });
 
+  it.each(['read_file', 'write_file'])('rejects empty or blank paths before %s', async tool => {
+    const { executor, askConfirmation, execCommand } = makeExecutor();
+    for (const path of ['', ' \t ']) {
+      const args = tool === 'write_file' ? { path, content: 'new' } : { path };
+      expect(JSON.parse(await executor.execute(tool, args)).error).toBe('路径不能为空');
+    }
+    expect(askConfirmation).not.toHaveBeenCalled();
+    expect(execCommand).not.toHaveBeenCalled();
+  });
+
   it.each([
-    ['read_file', 'key🔑.pem '],
-    ['write_file', '/etc/app.conf '],
-  ])('keeps the exact path in %s approval and respects rejection', async (tool, path) => {
+    ['read_file', '/etc/shadow', '读取系统密码哈希敏感文件'],
+    ['read_file', 'key🔑.pem ', '读取私钥凭据文件'],
+    ['write_file', '/etc/nginx/nginx.conf', '修改系统核心配置文件'],
+    ['write_file', '/etc/app.conf ', '修改系统核心配置文件'],
+  ])('keeps the exact path in %s approval and respects rejection: %j', async (tool, path, reason) => {
     const { executor, askConfirmation, execCommand } = makeExecutor();
     askConfirmation.mockResolvedValueOnce(false);
-    const result = JSON.parse(await executor.execute(tool, { path, content: 'new' }));
+    const args = tool === 'write_file' ? { path, content: 'new config' } : { path };
+    const result = JSON.parse(await executor.execute(tool, args));
     expect(result.user_rejected).toBe(true);
-    expect(askConfirmation).toHaveBeenCalledWith(path, expect.stringContaining(path), undefined);
+    expect(askConfirmation).toHaveBeenCalledExactlyOnceWith(
+      path, expect.stringContaining(`${reason} (${path})`), undefined
+    );
     expect(execCommand).not.toHaveBeenCalled();
   });
 });
@@ -227,22 +237,6 @@ describe('ToolExecutor: read_file', () => {
       stdout: `1\n---CLOUDSSH_FILE_DIV---\n${content}`, stderr: '', exitCode: 0,
     }));
     expect(JSON.parse(await executor.execute('read_file', { path: 'example.txt' })).content).toBe(content);
-  });
-
-  it('rejects empty path', async () => {
-    const { executor } = makeExecutor();
-    const res = JSON.parse(await executor.execute('read_file', { path: '' }));
-    expect(res.error).toBe('路径不能为空');
-  });
-
-  it('requires confirmation on sensitive file and respects user rejection', async () => {
-    const { executor, askConfirmation, execCommand } = makeExecutor();
-    askConfirmation.mockResolvedValueOnce(false);
-
-    const res = JSON.parse(await executor.execute('read_file', { path: '/etc/shadow' }));
-    expect(askConfirmation).toHaveBeenCalledWith('/etc/shadow', expect.stringContaining('密码哈希'), undefined);
-    expect(res.user_rejected).toBe(true);
-    expect(execCommand).not.toHaveBeenCalled();
   });
 
   it('reads normal file successfully and returns parsed lines', async () => {
@@ -338,22 +332,6 @@ describe('ToolExecutor: write_file', () => {
     );
     expect(res.blocked).toBe(true);
     expect(askConfirmation).not.toHaveBeenCalled();
-    expect(execCommand).not.toHaveBeenCalled();
-  });
-
-  it('asks user confirmation when writing to /etc/ and aborts if rejected', async () => {
-    const { executor, askConfirmation, execCommand } = makeExecutor();
-    askConfirmation.mockResolvedValueOnce(false);
-
-    const res = JSON.parse(
-      await executor.execute('write_file', { path: '/etc/nginx/nginx.conf', content: 'new config' })
-    );
-    expect(askConfirmation).toHaveBeenCalledWith(
-      '/etc/nginx/nginx.conf',
-      expect.stringContaining('修改系统核心配置文件'),
-      undefined
-    );
-    expect(res.user_rejected).toBe(true);
     expect(execCommand).not.toHaveBeenCalled();
   });
 
@@ -530,7 +508,9 @@ describe('ToolExecutor: write_file', () => {
       ['aaa', 'aa', 2],
       ['left\n\n\nright', '\n\n', 2],
       ['ababa aba', 'aba', 3],
-    ] as const)('rejects ambiguous matches in %j, including overlaps', async (original, search, count) => {
+      ['🙂🙂🙂', '🙂🙂', 2],
+      ['a'.repeat(65_536), 'a'.repeat(32_768), 32_769],
+    ] as const)('rejects ambiguous matches, including overlaps (%#)', async (original, search, count) => {
       const { executor, execCommand } = makeExecutor(async () => ({
         stdout: Buffer.from(original).toString('base64'), stderr: '', exitCode: 0,
       }));
