@@ -353,7 +353,16 @@ describe('Theme V3 背景层、效果与版式', () => {
     expect(unsafe?.background).toBeUndefined();
   });
 
-  it('效果强度钩制在 0-1 且零值不导出，版式缩放钩制到安全区间', () => {
+  it.each([
+    ['cyberpunk', { scanline: 0, flicker: 0 }],
+    ['liquid-glass', { glow: 0 }],
+  ] as const)('关闭 %s 继承的特效后重新导入仍保持关闭', (baseTheme, effects) => {
+    const normalized = normalizeImportedTheme({ baseTheme, effects: { ...effects, noise: 0 } });
+    expect(normalized?.effects).toEqual(effects);
+    expect(normalizeImportedTheme(normalized)?.effects).toEqual(effects);
+  });
+
+  it('效果强度钩制在 0-1 且无作用的零值不导出，版式缩放钩制到安全区间', () => {
     const normalized = normalizeImportedTheme({
       effects: { scanline: 5, flicker: -1, glow: 0.4, noise: 0 },
       typography: { fontScale: 99, radiusScale: 0.01 },

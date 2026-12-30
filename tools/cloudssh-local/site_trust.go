@@ -94,13 +94,16 @@ func (tokens siteTokens) take(id string) siteToken {
 type siteTrust struct {
 	dir           string
 	mu            sync.Mutex
+	frames        map[string]time.Time
+	trustedFrames map[string]time.Time
 	requests      siteTokens
 	confirmations siteTokens
 	permits       siteTokens
 }
 
 func newSiteTrust(dir string) *siteTrust {
-	return &siteTrust{dir: dir, requests: make(siteTokens), confirmations: make(siteTokens), permits: make(siteTokens)}
+	return &siteTrust{dir: dir, frames: make(map[string]time.Time), trustedFrames: make(map[string]time.Time),
+		requests: make(siteTokens), confirmations: make(siteTokens), permits: make(siteTokens)}
 }
 
 func (s *siteTrust) trusted(site string) bool {
@@ -109,13 +112,19 @@ func (s *siteTrust) trusted(site string) bool {
 	return slices.Contains(readSites(s.dir), site)
 }
 
-func (s *siteTrust) probe(site string) (request, permit string) {
-	if !validRouteSite(site) {
-		return "", ""
-	}
+func (s *siteTrust) probe(site string) (request, permit string, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	routable := validRouteSite(site)
+	var sites []string
+	if routable {
+		sites = readSites(s.dir)
+	}
 	now := time.Now()
+	trusted, ok := s.rememberFrame(site, sites, now)
+	if !ok || !routable {
+		return "", "", ok
+	}
 	// A background HEAD must not invalidate an open consent link or extend its lifetime.
 	for id, token := range s.requests {
 		if token.site == site && token.until.Sub(now) >= 30*time.Second {
@@ -126,10 +135,10 @@ func (s *siteTrust) probe(site string) (request, permit string) {
 	if request == "" {
 		request = s.requests.issue(siteToken{site: site, until: now.Add(10 * time.Minute)})
 	}
-	if slices.Contains(readSites(s.dir), site) {
+	if trusted {
 		permit = s.permits.issue(siteToken{site: site, until: now.Add(30 * time.Second)})
 	}
-	return request, permit
+	return request, permit, true
 }
 
 func (s *siteTrust) validPermit(p siteToken, t *routeTicket) bool {
@@ -157,6 +166,12 @@ func (s *siteTrust) finish(id string, t *routeTicket) bool {
 	defer s.mu.Unlock()
 	p := s.permits.take(id)
 	return p.claimed && s.validPermit(p, t)
+}
+
+func (s *siteTrust) discard(id string) {
+	s.mu.Lock()
+	delete(s.permits, id)
+	s.mu.Unlock()
 }
 
 func (s *siteTrust) change(sites []string, site string, trust bool) bool {

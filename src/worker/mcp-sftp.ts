@@ -124,7 +124,11 @@ export async function mcpRead(
   }
   // Don't split a UTF-8 sequence at the requested byte boundary. Offset must be a character boundary.
   let end = Math.min(size, length);
-  if (size > length) while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  if (size > length) {
+    while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+    // A non-final page must advance. The minimum MCP page fits any UTF-8 character.
+    if (end === 0) throw new Error('utf8_required');
+  }
   const selected = bytes.subarray(0, end);
   if (selected.includes(0)) throw new Error('text_files_only');
   let content: string;

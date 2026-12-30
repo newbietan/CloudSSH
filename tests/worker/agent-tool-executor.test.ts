@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TerminalContext } from '../../src/worker/agent/terminal-context';
-import { ToolExecutor } from '../../src/worker/agent/tool-executor';
+import { extractReadableText, ToolExecutor } from '../../src/worker/agent/tool-executor';
+import { parseToolArguments } from '../../src/worker/agent/tools';
 
 // =====================================================================
 // tool-executor.test.ts
@@ -127,14 +128,81 @@ describe('docker_manage(logs) — 日志查看必须是有界的', () => {
     }
   });
 
-  it('含 shell 元字符的 options 会被净化后照常强制 --tail', async () => {
-    const { executor, execCommand } = makeExecutor({ stdout: '', stderr: '', exitCode: 0 });
-    await executor.execute(
-      'docker_manage',
-      { action: 'logs', target: 'blog-backend', options: '--tail 5; rm -rf /' },
-      undefined
-    );
-    expect(execCommand.mock.calls[0][0]).toBe('docker logs --tail 200 blog-backend');
+  it.each([
+    '-fn 50', '-ftn100', '--follow=1', '--follow=TRUE', '--follow=t', '--follow=false',
+    '--tail 5; rm -rf /', '--tail all', '--tail 0', '--tail -1', '--tail 1001', '--tail 1.5',
+    '--tail 10 -n 10', '--tail', '--tail=5=6', '--since --tail 2', '--since 2h\n',
+    '-t\r--tail 2', '--until -f', '--host=tcp://other', 'other', '--',
+  ])('拒绝非法 options，不执行净化后的替代命令：%j', async (options) => {
+    const args = { action: 'logs', target: 'web', options };
+    expect(() => parseToolArguments('docker_manage', JSON.stringify(args))).toThrow();
+    const { executor, execCommand, askConfirmation } = makeExecutor({ stdout: '', stderr: '', exitCode: 0 });
+    expect(JSON.parse(await executor.execute('docker_manage', args)).blocked).toBe(true);
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(askConfirmation).not.toHaveBeenCalled();
+  });
+});
+
+describe('service_manage / docker_manage 严格校验与授权', () => {
+  it.each([
+    ['service_manage', { action: 'reload', service: 'nginx' }],
+    ['service_manage', { action: 'start', service: '--help' }],
+    ['service_manage', { action: 'stop', service: 'app\n' }],
+    ['service_manage', { action: 'status', service: '' }],
+    ['docker_manage', { action: 'exec', target: 'web' }],
+    ['docker_manage', { action: 'ps', target: 'web' }],
+    ['docker_manage', { action: 'images', options: '--tail 1' }],
+    ['docker_manage', { action: 'ps', options: '\n' }],
+    ['docker_manage', { action: 'inspect', target: '--help' }],
+    ['docker_manage', { action: 'stop', target: 'web app' }],
+    ['docker_manage', { action: 'rm', target: 'web', options: '--force' }],
+    ['docker_manage', { action: 'rmi', target: '-f' }],
+    ['docker_manage', { action: 'restart', target: 'web\nid' }],
+    ['docker_manage', { action: 'logs', target: '-f' }],
+    ['docker_manage', { action: 'logs', target: 'web --follow' }],
+    ['docker_manage', { action: 'logs', target: null }],
+    ['docker_manage', { action: 'logs', target: ['web'] }],
+  ] as const)('拒绝 %s %j，不提交审批', async (tool, args) => {
+    const { executor, execCommand, askConfirmation } = makeExecutor({ stdout: '', stderr: '', exitCode: 0 });
+    expect(() => parseToolArguments(tool, JSON.stringify(args))).toThrow();
+    expect(JSON.parse(await executor.execute(tool, args))).toMatchObject({ executed: false, exit_code: -1 });
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(askConfirmation).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ action: 'ps' }, 'docker ps -a'],
+    [{ action: 'ps', options: '-aq --filter status=running' }, 'docker ps -aq --filter status=running'],
+    [{ action: 'images', options: '--digests --no-trunc' }, 'docker images --digests --no-trunc'],
+    [{ action: 'inspect', target: 'app:1' }, 'docker inspect app:1'],
+    [{ action: 'logs', target: 'web', options: '--tail=1000 -t' }, 'docker logs --tail=1000 -t web'],
+    [{ action: 'logs', target: 'web', options: '-n 1 --since=1h' }, 'docker logs -n 1 --since=1h web'],
+    [{ action: 'status', service: 'worker@2.service' }, 'systemctl status worker@2.service'],
+  ] as const)('支持常用安全参数：%j', async (args, expected) => {
+    const { executor, execCommand, askConfirmation } = makeExecutor({ stdout: '', stderr: '', exitCode: 0 });
+    const tool = 'service' in args ? 'service_manage' : 'docker_manage';
+    await executor.execute(tool, parseToolArguments(tool, JSON.stringify(args)));
+    expect(execCommand.mock.calls[0][0]).toBe(expected);
+    expect(askConfirmation).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['docker_manage', { action: 'rm', target: 'web' }, 'docker rm web'],
+    ['docker_manage', { action: 'stop', target: 'web' }, 'docker stop web'],
+    ['docker_manage', { action: 'restart', target: 'web' }, 'docker restart web'],
+    ['docker_manage', { action: 'rmi', target: 'reg:5000/org/app:v1' }, 'docker rmi reg:5000/org/app:v1'],
+    ['service_manage', { action: 'stop', service: 'app' }, 'systemctl stop app'],
+    ['service_manage', { action: 'disable', service: 'app' }, 'systemctl disable app'],
+  ] as const)('危险操作按实际命令确认一次：%s %j', async (tool, args, command) => {
+    const { executor, execCommand, askConfirmation } = makeExecutor({ stdout: '', stderr: '', exitCode: 0 });
+    askConfirmation.mockResolvedValueOnce(false);
+    expect(JSON.parse(await executor.execute(tool, args)).user_rejected).toBe(true);
+    expect(execCommand).not.toHaveBeenCalled();
+    await executor.execute(tool, args);
+    expect(askConfirmation).toHaveBeenCalledTimes(2);
+    expect(askConfirmation).toHaveBeenCalledWith(command, expect.any(String), undefined);
+    expect(execCommand).toHaveBeenCalledOnce();
+    expect(execCommand.mock.calls[0][0]).toBe(command);
   });
 });
 
@@ -319,29 +387,35 @@ describe('fetch_web_content — 安全只读网页读取与清洗', () => {
     expect(parsed.content).toContain('内容过长已截断');
     expect(parsed.content.length).toBeLessThan(17_000);
   });
-});
 
-describe('docker_manage(logs) 参数安全护栏', () => {
-  it('拦截组合/简写 -f 与 --follow=1/TRUE/t，放行 --follow=false 与 --tail', async () => {
-    const { executor, execCommand } = makeExecutor({ stdout: 'ok', stderr: '', exitCode: 0 });
-    for (const options of ['-fn 50', '-ftn100', '--follow=1', '--follow=TRUE', '--follow=t']) {
-      const parsed = JSON.parse(await executor.execute('docker_manage', {
-        action: 'logs',
-        target: 'web',
-        options,
-      }));
-      expect(parsed.blocked, options).toBe(true);
-    }
-    expect(execCommand).not.toHaveBeenCalled();
+  it('合并网页空白行，保留单行缩进，不把普通空格当换行', () => {
+    expect(extractReadableText('a\n  b\n \t\n\n\nc', 'text/plain')).toBe('a\n b\n\nc');
+    expect(extractReadableText('a\n' + '\n '.repeat(80_000) + '\nb', 'text/plain')).toBe('a\n\nb');
+  });
 
-    for (const options of ['--follow=false', '--tail 50']) {
-      const parsed = JSON.parse(await executor.execute('docker_manage', {
-        action: 'logs',
-        target: 'web',
-        options,
-      }));
-      expect(parsed.blocked, options).not.toBe(true);
+  it.each(['ScRiPt', 'STYLE', 'sVg', 'noScript'])(
+    'extractReadableText 不让 Unicode 大小写转换改变 %s 边界',
+    tag => {
+      const block = `<${tag} title="İ">İ hidden</${tag.toLowerCase()} >`;
+      for (const prefix of ['İstanbul ', '中文 ']) {
+        const html = `${prefix}${block}尾部🙂<BR/>下一行`;
+        expect(extractReadableText(html, 'text/html')).toBe(`${prefix}尾部🙂\n下一行`);
+      }
     }
-    expect(execCommand).toHaveBeenCalledTimes(2);
+  );
+
+  it('extractReadableText 线性剥离未闭合注释/脚本/标签并规范化 CRLF', () => {
+    expect(
+      extractReadableText(
+        '<div><!-- > -->Hello<script>if (a < b) alert(1)</script><p>World</p><br/>a\r\n\r\nb</div>',
+        'text/html'
+      )
+    ).toBe('Hello World\n\na\n\nb');
+
+    const start = performance.now();
+    for (const input of ['<!--'.repeat(30_000), '<script>'.repeat(30_000), '<'.repeat(30_000)]) {
+      extractReadableText(input, 'text/html');
+    }
+    expect(performance.now() - start).toBeLessThan(500);
   });
 });

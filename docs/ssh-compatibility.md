@@ -50,6 +50,8 @@ JavaScript 字符串无法保证内存零化；临时字节缓冲会尽量清理
 | OpenSSH `OPENSSH PRIVATE KEY` | bcrypt PBKDF + AES-128/192/256-CTR |
 | PKCS#8 `ENCRYPTED PRIVATE KEY` | PBES2 + PBKDF2（HMAC-SHA1/256/384/512）+ AES-128/192/256-CBC |
 
+ECDSA 私钥导入时按 P-256/384/521 的长度补齐私有标量，在 PKCS#8 外层声明命名曲线，保留已有公钥。内外曲线冲突时拒绝导入；这也适用于 WebKit。
+
 不支持传统 `Proc-Type: 4,ENCRYPTED` PEM、OpenSSH CBC/AEAD、scrypt PKCS#8 或 PuTTY PPK。
 不支持的封装不会静默降低加密强度。浏览器预算：解码前最多 128KiB 文本、解码后最多 64KiB，
 口令最多 1024 个 UTF-8 字节、bcrypt 1–64 轮、PBKDF2 1–1,000,000 次，盐为 8–64 字节，

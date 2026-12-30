@@ -137,23 +137,22 @@ export function isAccessUserRouteKey(value: string): boolean {
   return ACCESS_USER_ROUTE_KEY_RE.test(value);
 }
 
-/**
- * 一次性连接令牌是 `routeKey:secret`。Access 路由键是 `cf-` 加 32 位十六进制，
- * 不含冒号，因此只取第一段。旧的 `cf:<prefix>-<fnv>` 键已废弃。
- */
+export const sessionUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
+const connectSecretPattern = new RegExp(`^(?:ag1\\.[a-f0-9]{64}\\.)?${sessionUuid}$`);
+
+/** UserDBDO 签发 routeKey:UUID；已绑定管理员的 UUID 前另有会话摘要。 */
 export function connectTokenRouteKey(token: string): string | null {
-  if (token.startsWith('cf:')) return null;
-  const parts = token.split(':');
-  if (parts.length !== 2 || !parts[1]) return null;
-  const routeKey = parts[0];
-  return isAccessUserRouteKey(routeKey) || routeKey === '-1' || /^[1-9]\d*$/.test(routeKey)
-    ? routeKey : null;
+  const colon = token.indexOf(':');
+  if (colon < 1 || !connectSecretPattern.test(token.slice(colon + 1))) return null;
+  const routeKey = token.slice(0, colon);
+  return isAccessUserRouteKey(routeKey) || routeKey === LOCAL_ADMIN_ROUTE_KEY ||
+    (/^[1-9]\d{0,15}$/.test(routeKey) && validGitHubId(Number(routeKey))) ? routeKey : null;
 }
 
 export function isConnectTokenRouteAllowed(mode: AuthMode, routeKey: string): boolean {
   if (mode === 'password') return routeKey === LOCAL_ADMIN_ROUTE_KEY;
   if (mode === 'cf_access') return isAccessUserRouteKey(routeKey);
-  return /^[1-9]\d*$/.test(routeKey);
+  return mode === 'github' && /^[1-9]\d*$/.test(routeKey);
 }
 
 /**
@@ -656,6 +655,30 @@ export async function handleGetMe(request: Request, env: Env): Promise<Response>
   return Response.json(user);
 }
 
+/** 公开认证/领取请求只含短令牌；智能路由的认证封装显式使用更大的预算。 */
+export async function readRouteBody(
+  request: Request, remaining = 8 * 1024
+): Promise<Record<string, unknown> | Response | null> {
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      remaining -= value.length;
+      if (remaining < 0) {
+        void reader.cancel().catch(() => {});
+        return Response.json({ error: 'Request body too large' }, { status: 413 });
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    const body = JSON.parse(text + decoder.decode());
+    return body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+  } catch { return null; }
+}
+
 // ==================== 单管理员密码登录 ====================
 
 /**
@@ -689,12 +712,9 @@ export async function verifyAdminPassword(request: Request, env: Env): Promise<R
     return Response.json({ error: 'Forbidden origin' }, { status: 403 });
   }
 
-  let body: { key?: unknown; turnstileToken?: unknown };
-  try {
-    body = await request.json();
-  } catch {
-    return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
-  }
+  const body = await readRouteBody(request);
+  if (body instanceof Response) return body;
+  if (!body) return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
   // 32 字节 base64url = 43 字符；容忍少量余量防填充差异
   const key = typeof body.key === 'string' ? body.key : '';
   if (!/^[A-Za-z0-9_-]{43,64}$/.test(key)) {

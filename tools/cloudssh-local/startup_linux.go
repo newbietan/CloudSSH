@@ -35,7 +35,7 @@ func enable(dir string) error {
 Description=CloudSSH Local (user loopback only)
 
 [Service]
-ExecStart=%h/.cloudssh-local/cloudssh-local serve
+ExecStart="%h/.cloudssh-local/cloudssh-local" serve
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

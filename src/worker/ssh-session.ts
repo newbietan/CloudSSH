@@ -2,6 +2,8 @@ import { emptyAgentSessionState, MAX_AGENT_RESUME_CLIENT_BYTES } from '../agent-
 import { isHostKeyFingerprint } from '../known-hosts-schema';
 import { LOCAL_AGENT_LEASE_MS } from '../local-protocol';
 import { MCP_CONTEXT_TTL_MS } from '../mcp-schema';
+import { isDetectedOS } from '../os-key';
+import { MAX_SFTP_ARCHIVE_PATH_BYTES, utf8ByteLength } from '../sftp-download-policy';
 import { decodeRouteHandoff, encodeRouteHandoff, MAX_ROUTE_TAIL_BYTES } from '../route-handoff';
 import {
   type CipherSpec,
@@ -120,6 +122,33 @@ const IDLE_WATCHDOG_CHECK_MS = 10_000;
 const IDLE_WATCHDOG_GRACE_MS = 60_000;
 // 浏览器→服务器终端输入队列上限：浏览器卡死时防止 channelDataQueue 无界堆积。
 const MAX_INPUT_QUEUE_BYTES = 4 * 1024 * 1024;
+const MAX_SFTP_CONTROL_CHARS = 4 * 1024 * 1024; // Includes multi-selection archive requests.
+const MAX_CANCELLED_OPENS = 64;
+
+function validSftpPath(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !value.includes('\0') &&
+    value.length <= MAX_SFTP_ARCHIVE_PATH_BYTES && utf8ByteLength(value) <= MAX_SFTP_ARCHIVE_PATH_BYTES;
+}
+
+function validSftpPaths(msg: Record<string, unknown>): boolean {
+  switch (msg.type) {
+    case 'sftp_list':
+      return msg.path === undefined || msg.path === '' || validSftpPath(msg.path);
+    case 'sftp_rename':
+      return validSftpPath(msg.oldPath) && validSftpPath(msg.newPath);
+    case 'sftp_stat':
+    case 'sftp_download':
+    case 'sftp_edit_read':
+    case 'sftp_upload_start':
+    case 'sftp_delete':
+    case 'sftp_mkdir':
+    case 'sftp_rmdir':
+      return validSftpPath(msg.path);
+    default:
+      // Archive entries have their own stricter absolute-path and aggregate budgets.
+      return true;
+  }
+}
 const MAX_SSH_VERSION_PREAMBLE_BYTES = 64 * 1024;
 const MAX_SSH_IDENTIFICATION_BYTES = 255; // RFC 4253 §4.2, including CRLF.
 
@@ -211,7 +240,19 @@ export class SSHSession {
   private shellChannel: SSHChannel;
   private nextChannelID: number = 1; // Start from 1, shellChannel uses 0
   private sftpHandler: SFTPHandler | null = null;
-  private sftpTaskQueue: Promise<void> = Promise.resolve();
+  // 按 SFTP 连接独立维护控制队列与计数，避免换连时被旧连接的慢校验/审计阻塞或错扣配额。
+  private sftpQueue: { tail: Promise<void>; tasks: number; chars: number } = {
+    tail: Promise.resolve(),
+    tasks: 0,
+    chars: 0,
+  };
+  private get sftpTaskQueue(): Promise<void> {
+    return (this.sftpQueue ??= { tail: Promise.resolve(), tasks: 0, chars: 0 }).tail;
+  }
+  private set sftpTaskQueue(tail: Promise<void>) {
+    (this.sftpQueue ??= { tail: Promise.resolve(), tasks: 0, chars: 0 }).tail = tail;
+  }
+  private readonly cancelledOpens = new Set<number>();
   private encryptCipher: SSHAESGCMCipher | SSHAESCTRCipher | null = null;
   private decryptCipher: SSHAESGCMCipher | SSHAESCTRCipher | null = null;
   private encryptMac: SSHHMAC | null = null;
@@ -225,7 +266,7 @@ export class SSHSession {
   private socketWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private sendMutex: Promise<void> = Promise.resolve();
   private sendMutexPendingCount: number = 0;
-  private channelDataQueue: Uint8Array[] = [];
+  private channelDataQueue: (Uint8Array | undefined)[] = [];
   private channelDataQueueHead: number = 0;
   private channelDataQueueOffset: number = 0;
   private channelDataQueueBytes: number = 0;
@@ -579,7 +620,7 @@ export class SSHSession {
       const timeout = setTimeout(() => {
         this.pendingDirectTcpip.delete(channelID);
         this.directTcpipStreams.delete(channelID);
-        this.channels.delete(channelID);
+        void this.closeDirectTcpipChannel(channelID, channel);
         stream.remoteClose(new Error('direct-tcpip channel open timed out'));
         reject(new Error('跳板服务器建立目标转发通道超时'));
       }, 15_000);
@@ -605,6 +646,11 @@ export class SSHSession {
   }
 
   attachSFTPWebSocket(ws: SSHSessionClient): void {
+    // A replacement may arrive before the old socket's close event.
+    if (this.sftpWs !== ws) {
+      this.closeSFTPChannel();
+      this.resetSFTPQueue();
+    }
     if (this.sftpWs && this.sftpWs !== ws) {
       try {
         this.sftpWs.close(1000, 'Replaced by new SFTP WebSocket');
@@ -623,10 +669,19 @@ export class SSHSession {
   detachSFTPWebSocket(ws: SSHSessionClient, closeChannel: boolean = true): void {
     if (this.sftpWs === ws) {
       this.sftpWs = null;
+      this.resetSFTPQueue();
       if (closeChannel) {
         this.closeSFTPChannel();
       }
     }
+  }
+
+  setDetectedOS(os: string): void {
+    if (isDetectedOS(os)) this.config.os = os;
+  }
+
+  private resetSFTPQueue(): void {
+    this.sftpQueue = { tail: Promise.resolve(), tasks: 0, chars: 0 };
   }
 
   private async startReading(): Promise<void> {
@@ -2094,6 +2149,13 @@ export class SSHSession {
         const channelID = this.getChannelIDFromPayload(payload);
         const channel = this.getChannelByID(channelID);
         if (!channel) {
+          if (this.cancelledOpens.delete(channelID)) {
+            // A local close raced the peer's OPEN_CONFIRMATION. Only now do we know the recipient.
+            const late = new SSHChannel();
+            late.handleOpenConfirmation(payload);
+            await this.sendPacketReply(late.buildClose());
+            return;
+          }
           this.sendDebug(`CHANNEL_OPEN_CONFIRMATION for unknown channel ${channelID}`);
           return;
         }
@@ -2133,6 +2195,7 @@ export class SSHSession {
 
       case SSH_MSG_CHANNEL_OPEN_FAILURE: {
         const channelID = this.getChannelIDFromPayload(payload);
+        if (this.cancelledOpens.delete(channelID)) return;
         const description = this.textDecoder.decode(packetString(payload, 9));
         const reasonCode = readUint32(payload, 5);
 
@@ -2162,7 +2225,7 @@ export class SSHSession {
           // Exec channel open failed - reject just this command, keep SSH session alive.
           this.activeExecChannels.get(channelID)?.onChannelOpenFailure();
           this.sendDebug(`Exec channel open failed: channelID=${channelID}, reason=${reasonCode}`);
-        } else {
+        } else if (channelID === this.shellChannel.getLocalChannelID()) {
           // Shell channel failed - close connection
           this.sendError('通道打开被拒绝', 'channel_rejected');
           this.close();
@@ -2367,7 +2430,13 @@ export class SSHSession {
             this.sftpHandler.onChannelEof();
             this.sftpHandler.dispose();
             this.sftpHandler = null;
+            const channel = this.channels.get(channelID);
             this.channels.delete(channelID);
+            // EOF only ends the inbound stream. We are done too, so initiate
+            // CLOSE now; the peer's subsequent CLOSE must not get a second reply.
+            if (channel && this.canCloseChannel(channelID, channel)) {
+              await this.sendPacketReply(channel.buildClose());
+            }
           }
           const directStream = this.directTcpipStreams.get(channelID);
           if (directStream) {
@@ -2393,7 +2462,7 @@ export class SSHSession {
 
           // Reply CLOSE if we haven't sent it yet (RFC 4254 §5.3)
           const channel = this.channels.get(channelID);
-          if (channel && !channel.isClosed()) {
+          if (channel?.isOpenConfirmed() && !channel.isClosed()) {
             try {
               await this.sendPacketReply(channel.buildClose());
             } catch {
@@ -2550,9 +2619,15 @@ export class SSHSession {
     }
   }
 
-  async handleSFTPWebSocketMessage(data: string | ArrayBuffer): Promise<void> {
-    if (this.onRouteHandoff) return;
+  async handleSFTPWebSocketMessage(
+    data: string | ArrayBuffer, source: SSHSessionClient | null = this.sftpWs
+  ): Promise<void> {
+    if (this.onRouteHandoff || this.sftpWs !== source) return;
     if (typeof data === 'string') {
+      if (data.length > MAX_SFTP_CONTROL_CHARS) {
+        this.sendSFTPError('protocol', 'SFTP control message too large');
+        return;
+      }
       let parsed: any;
       try {
         parsed = JSON.parse(data);
@@ -2574,22 +2649,32 @@ export class SSHSession {
       }
 
       if (parsed.type === 'sftp_download_cancel') {
-        if (!(await this.auditSFTPRequest(parsed))) return;
-        this.sftpHandler?.cancelDownload();
+        const handler = this.sftpHandler;
+        if (!(await this.auditSFTPRequest(parsed)) || source !== this.sftpWs) return;
+        if (handler === this.sftpHandler) handler?.cancelDownload();
         return;
       }
 
-      if (parsed.type === 'sftp_upload_cancel' && parsed.requestId === undefined) {
-        if (!(await this.auditSFTPRequest(parsed))) return;
-        void this.sftpHandler?.uploadCancel();
-        return;
-      }
-
+      // Both tagged and legacy cancels must finish closing the old handle
+      // before the next OPEN can install its upload state.
       const requestId = this.getSFTPRequestId(parsed);
-      // A batch cancellation is ordered after any pending OPEN/END, unlike the legacy cancel.
-      this.enqueueSFTPTask(this.getSFTPOperation(parsed.type), () =>
-        this.handleSFTPMessage(parsed, requestId), requestId
-      );
+      const operation = this.getSFTPOperation(parsed.type);
+      const queue = (this.sftpQueue ??= { tail: Promise.resolve(), tasks: 0, chars: 0 });
+      if (queue.tasks >= 1024 || queue.chars + data.length > MAX_SFTP_CONTROL_CHARS) {
+        this.sendSFTPError(operation, 'SFTP control queue full', requestId);
+        return;
+      }
+      const chars = data.length;
+      queue.tasks++;
+      queue.chars += chars;
+      this.enqueueSFTPTask(queue, operation, async () => {
+        try {
+          if (!this.closed && this.sftpWs === source) await this.handleSFTPMessage(parsed, requestId);
+        } finally {
+          queue.tasks--;
+          queue.chars -= chars;
+        }
+      }, requestId);
       return;
     }
 
@@ -2607,7 +2692,8 @@ export class SSHSession {
   }
 
   private getSFTPRequestId(msg: any): string | undefined {
-    const tagged = msg.type === 'sftp_stat' || msg.type === 'sftp_upload_cancel' ||
+    const tagged = msg.type === 'sftp_list' || msg.type === 'sftp_edit_read' ||
+      msg.type === 'sftp_stat' || msg.type === 'sftp_upload_cancel' ||
       (msg.type === 'sftp_mkdir' && msg.ensureDirectory === true);
     return tagged && typeof msg.requestId === 'string' && msg.requestId.length > 0 &&
       msg.requestId.length <= 64 ? msg.requestId : undefined;
@@ -2639,11 +2725,16 @@ export class SSHSession {
       return;
     }
 
-    if (!(await this.auditSFTPRequest(msg))) return;
+    if (!validSftpPaths(msg)) {
+      this.sendSFTPError(this.getSFTPOperation(msg.type), 'Invalid SFTP path', requestId);
+      return;
+    }
+    const handler = this.sftpHandler;
+    if (!(await this.auditSFTPRequest(msg)) || handler !== this.sftpHandler) return;
 
     switch (msg.type) {
       case 'sftp_list':
-        await this.sftpHandler.listDirectory(msg.path || '.');
+        await this.sftpHandler.listDirectory(msg.path || '.', requestId);
         break;
       case 'sftp_stat':
         await this.sftpHandler.stat(msg.path, requestId);
@@ -2655,7 +2746,7 @@ export class SSHSession {
         await this.sftpHandler.downloadArchive(msg.paths, msg.filename);
         break;
       case 'sftp_edit_read':
-        await this.sftpHandler.editReadFile(msg.path);
+        await this.sftpHandler.editReadFile(msg.path, requestId);
         break;
       case 'sftp_download_cancel':
         this.sftpHandler.cancelDownload();
@@ -2674,7 +2765,7 @@ export class SSHSession {
         );
         break;
       case 'sftp_upload_cancel':
-        await this.sftpHandler.uploadCancel(!requestId && msg.deletePartial === true, requestId);
+        await this.sftpHandler.uploadCancel(false, requestId);
         break;
       case 'sftp_delete':
         await this.sftpHandler.deletePath(msg.path);
@@ -2708,16 +2799,18 @@ export class SSHSession {
     const sftpChannel = new SSHChannel(this.channelMaxPacketSize);
     this.channels.set(channelID, sftpChannel);
 
-    this.sftpHandler = new SFTPHandler(
+    const handler = new SFTPHandler(
       channelID,
       sftpChannel,
       (chunk, channel) => this.sendEncryptedChannelData(chunk, channel),
       (msg: any) => {
+        if (this.sftpHandler !== handler) return;
         this.sendDebug(() => `SFTP sendJSON: type=${msg.type}`);
         this.auditSFTPResult(msg);
         this.sendSFTPJSON(msg);
       },
       (data: Uint8Array) => {
+        if (this.sftpHandler !== handler) return;
         this.sendDebug(() => `SFTP sendBinary: len=${data.length}`);
         this.sendSFTPBinary(data);
       },
@@ -2725,10 +2818,11 @@ export class SSHSession {
         this.sendDebug(message);
       },
       this.debugMode,
-      (remotePath: string) => this.computeRemoteChecksum(remotePath),
+      (remotePath: string, signal?: AbortSignal) => this.computeRemoteChecksum(remotePath, signal),
       this.config.transportType === 'cf_tunnel'
     );
 
+    this.sftpHandler = handler;
     const openMsg = sftpChannel.buildOpenSession(channelID);
     await this.sendEncrypted(openMsg);
     this.sendDebug(
@@ -2736,12 +2830,19 @@ export class SSHSession {
     );
   }
 
-  private enqueueSFTPTask(operation: string, task: () => Promise<void> | void, requestId?: string): void {
-    const run = this.sftpTaskQueue.then(async () => {
+  private enqueueSFTPTask(
+    queue: { tail: Promise<void>; tasks: number; chars: number },
+    operation: string,
+    task: () => Promise<void> | void,
+    requestId?: string
+  ): void {
+    const recipient = this.sftpWs;
+    const run = queue.tail.then(async () => {
       await task();
     });
 
-    this.sftpTaskQueue = run.catch((error) => {
+    queue.tail = run.catch((error) => {
+      if (recipient !== this.sftpWs) return;
       const errMsg = error instanceof Error ? error.message : String(error);
       this.sendDebug(`SFTP task ERROR: ${errMsg}`);
       this.sendSFTPError(operation, `SFTP 操作失败: ${errMsg}`, requestId);
@@ -2905,13 +3006,24 @@ export class SSHSession {
     this.sendDebug('SFTP binary dropped because SFTP WebSocket is not connected');
   }
 
+  private canCloseChannel(channelID: number, channel: SSHChannel): boolean {
+    if (this.closed || channel.isClosed()) return false;
+    if (channel.isOpenConfirmed()) return true;
+    // Never address the placeholder remote ID. Bound the remembered IDs even for a silent peer.
+    if (this.cancelledOpens.size >= MAX_CANCELLED_OPENS) {
+      this.cancelledOpens.delete(this.cancelledOpens.values().next().value!);
+    }
+    this.cancelledOpens.add(channelID);
+    return false;
+  }
+
   private closeSFTPChannel(): void {
     if (!this.sftpHandler) return;
 
     const channelID = this.sftpHandler.getChannelID();
     const channel = this.channels.get(channelID);
 
-    if (channel && !channel.isClosed()) {
+    if (channel && this.canCloseChannel(channelID, channel)) {
       const eof = channel.buildEof();
       const close = channel.buildClose();
       void this.sendEncrypted(eof)
@@ -2946,7 +3058,7 @@ export class SSHSession {
     this.channelDataFlushInProgress = true;
     try {
       while (!this.closed && this.channelDataQueueHead < this.channelDataQueue.length) {
-        const current = this.channelDataQueue[this.channelDataQueueHead];
+        const current = this.channelDataQueue[this.channelDataQueueHead]!;
         const chunk = this.shellChannel.takeChannelDataChunk(current, this.channelDataQueueOffset);
         if (!chunk) break;
 
@@ -2955,7 +3067,11 @@ export class SSHSession {
         this.channelDataQueueOffset += chunk.bytesConsumed;
 
         if (this.channelDataQueueOffset >= current.length) {
-          this.channelDataQueueHead++;
+          this.channelDataQueue[this.channelDataQueueHead++] = undefined;
+          if (this.channelDataQueueHead >= 64 && this.channelDataQueueHead * 2 >= this.channelDataQueue.length) {
+            this.channelDataQueue = this.channelDataQueue.slice(this.channelDataQueueHead);
+            this.channelDataQueueHead = 0;
+          }
           this.channelDataQueueOffset = 0;
           this.channelDataQueueBytes -= current.length;
         }
@@ -3006,7 +3122,7 @@ export class SSHSession {
     const waiters = this.channelWindowWaiters.get(channelID);
     this.channelWindowWaiters.delete(channelID);
     if (waiters) for (const wake of waiters) wake();
-    if (channel.isClosed()) return;
+    if (!this.canCloseChannel(channelID, channel)) return;
     try {
       await this.sendEncrypted(channel.buildEof());
       await this.sendEncrypted(channel.buildClose());
@@ -3618,14 +3734,15 @@ export class SSHSession {
   /**
    * 计算远端文件的 SHA-256 哈希值，用于 SFTP 上传完整性校验。
    */
-  async computeRemoteChecksum(remotePath: string): Promise<string | null> {
-    if (this.state !== 'ready' && this.state !== 'rekey') return null;
-    if (this.config.os === 'windows' || /[\0\r\n]/.test(remotePath)) return null;
+  async computeRemoteChecksum(remotePath: string, signal?: AbortSignal): Promise<string | null> {
+    if (signal?.aborted || (this.state !== 'ready' && this.state !== 'rekey')) return null;
+    if (!isDetectedOS(this.config.os) || this.config.os === 'windows' ||
+      !validSftpPath(remotePath) || /[\r\n]/.test(remotePath)) return null;
     const path = remotePath.startsWith('-') ? `./${remotePath}` : remotePath;
     const escaped = `'${path.replace(/'/g, "'\\''")}'`;
     const cmd = `sha256sum -- ${escaped} 2>/dev/null || sha256 -q -- ${escaped} 2>/dev/null || shasum -a 256 -- ${escaped} 2>/dev/null`;
     try {
-      const res = await this.executeAgentCommand(cmd, 30000);
+      const res = await this.executeAgentCommand(cmd, 30000, signal);
       if (res.exitCode === 0 && res.stdout.trim()) {
         const match = res.stdout.match(/[a-fA-F0-9]{64}/);
         return match ? match[0].toLowerCase() : null;
@@ -3931,6 +4048,8 @@ export class SSHSession {
     this.channelWindowWaiters.clear();
     this.finishAgentConfirmation(false);
     this.channels.clear();
+    this.cancelledOpens.clear();
+    this.resetSFTPQueue();
     this.channelDataQueue = [];
     this.channelDataQueueHead = 0;
     this.channelDataQueueOffset = 0;

@@ -109,13 +109,19 @@ test('pure touch multi-select handles disjoint toggle, select-all, dblclick guar
   await page.locator('[data-sftp-multi-btn]').tap();
   await page.locator('.sftp-entry').first().tap();
   await page.locator('[data-sftp-open-btn]').tap();
-  expect(await page.evaluate(() => (window as any).__sftpTouch.messages)).toContainEqual({ type: 'sftp_list', path: '/files/file-0.txt' });
+  expect(await page.evaluate(() => (window as any).__sftpTouch.messages)).toContainEqual({
+    type: 'sftp_list', path: '/files/file-0.txt', requestId: expect.stringMatching(/^list-\d+$/),
+  });
   await expect(page.locator('[data-sftp-multi-btn]')).toHaveAttribute('aria-pressed', 'false');
 });
 
 test('active transfer confirmation guards close, connection-page, drawer, tab switch and disposal', async ({ page }) => {
   await mount(page, true);
-  await page.evaluate(() => { (window as any).__sftpTouch.panel.downloadActive = true; });
+  await page.evaluate(() => {
+    const { panel, messages } = (window as any).__sftpTouch;
+    panel.downloadActive = true;
+    panel.ws = { readyState: WebSocket.OPEN, send: (data: string) => messages.push(JSON.parse(data)), close() {} };
+  });
 
   // Duplicate close prompts ask once; cancel keeps panel open without closing SFTP.
   await page.locator('[data-sftp-close-btn]').tap();

@@ -120,6 +120,9 @@ export interface AgentSessionState {
   requestId: string | null;
   phase: 'idle' | 'thinking' | 'executing' | 'waiting_confirmation' | 'stopping';
   iteration: number;
+  /** Present only after beginTurn accepted this request. */
+  userIndex?: number;
+  earliestEditableTurn?: number;
   tool?: string;
   text: string;
   textId: number;
@@ -149,6 +152,9 @@ export function isAgentSessionState(value: unknown): value is ReceivedAgentState
   const confirmation = state.confirmation;
   return Number.isSafeInteger(state.runId) && state.runId >= 0 &&
     (state.requestId === null || typeof state.requestId === 'string') &&
+    (state.userIndex === undefined || (Number.isSafeInteger(state.userIndex) && state.userIndex >= 0)) &&
+    (state.earliestEditableTurn === undefined ||
+      (Number.isSafeInteger(state.earliestEditableTurn) && state.earliestEditableTurn >= 0)) &&
     ['idle', 'thinking', 'executing', 'waiting_confirmation', 'stopping'].includes(state.phase) &&
     Number.isSafeInteger(state.iteration) && state.iteration >= 0 &&
     Number.isSafeInteger(state.textId) && state.textId >= 0 &&

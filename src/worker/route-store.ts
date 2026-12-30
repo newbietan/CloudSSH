@@ -496,9 +496,10 @@ export class RouteStore {
         result = { box };
       }
       this.sql.exec('DELETE FROM ssh_route_sessions WHERE expires<=?', Date.now());
+      // Keep issuance order: pending logins expire in 4 minutes, active sessions in 24 hours.
       this.sql.exec(
         `DELETE FROM ssh_route_sessions WHERE id IN (SELECT id FROM ssh_route_sessions
-        WHERE user_id=? ORDER BY expires DESC LIMIT -1 OFFSET 127)`,
+        WHERE user_id=? ORDER BY rowid DESC LIMIT -1 OFFSET 127)`,
         userId
       );
       this.sql.exec(

@@ -1,5 +1,6 @@
 import type { ITheme } from '@xterm/xterm';
 import {
+  BUILT_IN_EFFECTS,
   type BuiltInThemeName,
   type ColorScheme,
   type NormalizedThemeData,
@@ -371,11 +372,7 @@ export const BUILT_IN_BACKGROUND: Partial<Record<BuiltInThemeName, ThemeBackgrou
   },
 };
 
-/** V3 内置主题的效果配置（键存在且 >0 即启用） */
-export const BUILT_IN_EFFECTS: Partial<Record<BuiltInThemeName, ThemeEffects>> = {
-  cyberpunk: { scanline: 1, flicker: 1 },
-  'liquid-glass': { glow: 0.35 },
-};
+export { BUILT_IN_EFFECTS };
 
 /** V3 内置主题的版式缩放（缺省 1/1） */
 export const BUILT_IN_TYPOGRAPHY: Partial<Record<BuiltInThemeName, ThemeTypography>> = {

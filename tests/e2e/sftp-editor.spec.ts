@@ -29,14 +29,14 @@ async function mountEditor(page: Page, options: MountEditorOptions = {}): Promis
         frames.push(frame);
         if (frame.type === 'sftp_edit_read') {
           queueMicrotask(() => {
-            panel.handleMessage({ type: 'sftp_edit_start', path: frame.path, size: payload.length, mtime });
+            panel.handleMessage({ type: 'sftp_edit_start', requestId: frame.requestId, path: frame.path, size: payload.length, mtime });
             panel.handleBinaryData(payload);
-            panel.handleMessage({ type: 'sftp_edit_done', path: frame.path, size: payload.length, mtime });
+            panel.handleMessage({ type: 'sftp_edit_done', requestId: frame.requestId, path: frame.path, size: payload.length, mtime });
           });
         } else if (frame.type === 'sftp_stat') {
           const override = (window as any).__sftpEditorTest.nextStat;
           queueMicrotask(() => panel.handleMessage({
-            type: 'sftp_stat_result', path: frame.path,
+            type: 'sftp_stat_result', requestId: frame.requestId, path: frame.path,
             attrs: override ?? { modifiedTime: mtime, size: payload.length },
           }));
         } else if (frame.type === 'sftp_upload_start') {
@@ -175,6 +175,27 @@ test('远端文件已被修改时保存需显式确认覆盖', async ({ page }) 
   await expect(page.locator('.app-toast')).toContainText('已保存：nginx.conf');
   expect(await page.evaluate(() => (window as any).__sftpEditorTest.frames.filter((f: any) => f.type === 'sftp_upload_start')))
     .toEqual([expect.objectContaining({ path: '/home/deploy/nginx.conf', overwrite: true })]);
+});
+
+test('保存途中 SFTP 断连在编辑器弹窗内明确提示失败而非静默复原', async ({ page }) => {
+  await mountEditor(page);
+  await page.evaluate(() => {
+    const { panel } = (window as any).__sftpEditorTest;
+    const coordinator = panel.editorCoordinator;
+    const snapshot = coordinator.getActiveEditor();
+    coordinator.statRemote = async () => ({ ok: true, mtime: snapshot.mtime, size: snapshot.size });
+    coordinator.ctx.enqueueUploadTask = async () => {
+      panel.sftpReady = false;
+      coordinator.disconnect();
+      return false;
+    };
+  });
+  const editor = page.locator('dialog.remote-editor');
+  await editor.locator('.cm-content').click();
+  await page.keyboard.type('# changed\n');
+  await editor.locator('.remote-editor__button--save').click();
+  await expect(page.locator('.app-toast')).toContainText('保存失败');
+  await expect(editor).toBeVisible();
 });
 
 test('非 UTF-8（GBK）文件以只读模式打开', async ({ page }) => {

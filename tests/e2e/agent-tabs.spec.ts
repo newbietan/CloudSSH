@@ -92,6 +92,31 @@ test('tab clicks swap open drawers in place and restore each draft, scroll posit
   await expect(input).toHaveValue('draft Alpha');
 });
 
+test('Auto continues countdown and approves even when the document is hidden in the background', async ({ page }) => {
+  await openTabs(page);
+  await freezeClock(page);
+  const visibility = (hidden: boolean) => page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  const auto = page.locator('#agent-mode-control [data-mode="auto"]');
+  await expect(auto).toHaveAttribute('title', /SSH 标签.*网页.*后台/);
+  await page.evaluate(() => (window as any).__agentTabs.b.confirm('hidden-confirmation-1'));
+  const title = page.locator('#agent-confirm-title');
+  await expect(title).toBeVisible();
+  await expect(title).toContainText(/3 秒后自动批准.*后台/);
+  expect(await title.evaluate(el => Array.from(el.children).every(
+    child => child.scrollWidth <= child.clientWidth
+  ))).toBe(true);
+  await page.clock.runFor(2000);
+  await visibility(true);
+  await page.clock.runFor(999);
+  expect(await replies(page)).toEqual([]);
+  await page.clock.runFor(1);
+  expect(await replies(page)).toEqual([decision('Beta', 'hidden-confirmation-1', true)]);
+  await visibility(false);
+});
+
 test('Auto keeps deadlines across tab switches and pauses while the server picker hides drawers', async ({ page }) => {
   await openTabs(page);
   await freezeClock(page);

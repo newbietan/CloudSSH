@@ -192,17 +192,82 @@ it('does not route a Tunnel through literal dialing or send Access headers to Do
   expect(connect).not.toHaveBeenCalled();
 });
 
-it('paces Tunnel output by outstanding bytes instead of the former lifetime upload cap', async () => {
-  vi.useFakeTimers();
-  const ws = Object.assign(new EventTarget(), { bufferedAmount: 0, send: vi.fn(), accept: vi.fn(), close: vi.fn() });
+function mockTunnel(ws: EventTarget) {
   vi.stubGlobal('fetch', vi.fn(async (value: string) => {
     const url = new URL(value);
     if (url.hostname === dnsHost) return { status: 101, webSocket: ws };
     const type = Number(url.searchParams.get('type'));
     return type === 1 ? dns(type, '9.9.9.9') : dns(type);
   }));
+}
+
+function earlyTunnel(...frames: ArrayBuffer[]) {
+  const sendFrame = (data: ArrayBuffer) => { ws.dispatchEvent(new MessageEvent('message', { data })); };
+  const ws = Object.assign(new EventTarget(), {
+    accept: () => frames.forEach(sendFrame), close: vi.fn(), sendFrame,
+  });
+  mockTunnel(ws);
+  return ws;
+}
+
+const tunnel = { host: dnsHost, route: 'tunnel', port: undefined } as const;
+
+it('holds Tunnel frames arriving during accept until read and drains in order before EOF', async () => {
+  const ws = earlyTunnel(Uint8Array.of(1).buffer);
+  const transport = await open(tunnel);
+  ws.sendFrame(Uint8Array.of(2).buffer);
+  await Promise.resolve();
+  expect(ws.close).not.toHaveBeenCalled();
+  const received: number[] = [];
+  const done = transport.read(async bytes => { received.push(...bytes); });
+  ws.sendFrame(Uint8Array.of(3).buffer);
+  ws.dispatchEvent(new Event('close'));
+  await done;
+  expect(received).toEqual([1, 2, 3]);
+});
+
+it('drops early Tunnel frames when authorization is aborted before read', async () => {
   const controller = new AbortController();
-  const transport = await open({ host: dnsHost, route: 'tunnel', port: undefined }, controller.signal);
+  const ws = earlyTunnel(new ArrayBuffer(1));
+  const transport = await open(tunnel, controller.signal);
+  controller.abort();
+  const deliver = vi.fn();
+  await transport.read(deliver);
+  expect(deliver).not.toHaveBeenCalled();
+  expect(ws.close).toHaveBeenCalledOnce();
+});
+
+it('counts early Tunnel frames against the same window until delivery completes', async () => {
+  const ws = earlyTunnel(new ArrayBuffer(RDP_WINDOW));
+  const transport = await open(tunnel);
+  const deliver = vi.fn(async () => {});
+  const done = transport.read(deliver);
+  ws.sendFrame(new ArrayBuffer(1));
+  await expect(done).rejects.toThrow('tunnel_closed');
+  expect(deliver).not.toHaveBeenCalled();
+  expect(ws.close).toHaveBeenCalledOnce();
+});
+
+it('bounds the number of tiny Tunnel frames before read', async () => {
+  const ws = earlyTunnel(...Array.from({ length: RDP_WINDOW / RDP_FRAME + 1 }, () => new ArrayBuffer(1)));
+  const transport = await open(tunnel);
+  await expect(transport.read(vi.fn())).rejects.toThrow('tunnel_closed');
+  expect(ws.close).toHaveBeenCalledOnce();
+});
+
+it.each([0, RDP_WINDOW + 1])('rejects a %i-byte message during Tunnel accept', async length => {
+  const ws = earlyTunnel(new ArrayBuffer(length));
+  const transport = await open(tunnel);
+  await expect(transport.read(vi.fn())).rejects.toThrow('tunnel_closed');
+  expect(ws.close).toHaveBeenCalledOnce();
+});
+
+it('paces Tunnel output by outstanding bytes instead of the former lifetime upload cap', async () => {
+  vi.useFakeTimers();
+  const ws = Object.assign(new EventTarget(), { bufferedAmount: 0, send: vi.fn(), accept: vi.fn(), close: vi.fn() });
+  mockTunnel(ws);
+  const controller = new AbortController();
+  const transport = await open(tunnel, controller.signal);
   const frame = new Uint8Array(RDP_FRAME);
   const frames = 8 * 1024 * 1024 / RDP_FRAME + 1;
   for (let i = 0; i < frames; i++) await transport.write(frame);
@@ -228,13 +293,8 @@ it('paces Tunnel output by outstanding bytes instead of the former lifetime uplo
 it('allows Tunnel uploads beyond 8 MiB when WebSocket bufferedAmount is unavailable (workerd)', async () => {
   vi.useFakeTimers();
   const ws = Object.assign(new EventTarget(), { send: vi.fn(), accept: vi.fn(), close: vi.fn() });
-  vi.stubGlobal('fetch', vi.fn(async (value: string) => {
-    const url = new URL(value);
-    if (url.hostname === dnsHost) return { status: 101, webSocket: ws };
-    const type = Number(url.searchParams.get('type'));
-    return type === 1 ? dns(type, '9.9.9.9') : dns(type);
-  }));
-  const transport = await open({ host: dnsHost, route: 'tunnel', port: undefined });
+  mockTunnel(ws);
+  const transport = await open(tunnel);
   const frame = new Uint8Array(RDP_FRAME);
   const frames = 8 * 1024 * 1024 / RDP_FRAME + 2;
   for (let i = 0; i < frames; i++) {

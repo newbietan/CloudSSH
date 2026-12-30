@@ -162,6 +162,12 @@ export interface ThemeEffects {
   noise?: number;
 }
 
+/** V3 内置主题的效果配置（键存在且 >0 即启用） */
+export const BUILT_IN_EFFECTS: Partial<Record<BuiltInThemeName, ThemeEffects>> = {
+  cyberpunk: { scanline: 1, flicker: 1 },
+  'liquid-glass': { glow: 0.35 },
+};
+
 export interface ThemeTypography {
   /** UI 字号缩放 0.85–1.25，叠加在密度档位基准之上 */
   fontScale: number;
@@ -197,7 +203,14 @@ export function normalizeThemeData(data: unknown): NormalizedThemeData | null {
       ? input.colorScheme
       : inferColorScheme(ui['--bg'] || terminal.background);
   const background = sanitizeBackground(input.background, colorScheme);
-  const effects = sanitizeEffects(input.effects);
+  const baseTheme =
+    typeof input.baseTheme === 'string'
+      ? BUILT_IN_THEME_SET.has(input.baseTheme)
+        ? (input.baseTheme as BuiltInThemeName)
+        : LEGACY_BASE_THEME_MAP[input.baseTheme]
+      : undefined;
+  const fallback = baseTheme || (colorScheme === 'light' ? 'standard-light' : 'cyberpunk');
+  const effects = sanitizeEffects(input.effects, BUILT_IN_EFFECTS[fallback]);
   const typography = sanitizeTypography(input.typography);
 
   if (
@@ -211,12 +224,6 @@ export function normalizeThemeData(data: unknown): NormalizedThemeData | null {
     return null;
   }
 
-  const baseTheme =
-    typeof input.baseTheme === 'string'
-      ? BUILT_IN_THEME_SET.has(input.baseTheme)
-        ? (input.baseTheme as BuiltInThemeName)
-        : LEGACY_BASE_THEME_MAP[input.baseTheme]
-      : undefined;
   const name = typeof input.name === 'string' ? input.name.trim().slice(0, 80) : '';
 
   return {
@@ -312,7 +319,7 @@ function sanitizeBackground(value: unknown, colorScheme: ColorScheme): ThemeBack
   return { type, stops, angle, scrim, animation };
 }
 
-function sanitizeEffects(value: unknown): ThemeEffects | undefined {
+function sanitizeEffects(value: unknown, inherited?: ThemeEffects): ThemeEffects | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const input = value as Record<string, unknown>;
   const effects: ThemeEffects = {};
@@ -320,7 +327,8 @@ function sanitizeEffects(value: unknown): ThemeEffects | undefined {
     const raw = input[name];
     if (typeof raw === 'number' && Number.isFinite(raw)) {
       const clamped = Math.min(1, Math.max(0, raw));
-      if (clamped > 0) effects[name] = clamped;
+      // Missing inherits the base effect. Explicit zero disables it.
+      if (clamped > 0 || (raw === 0 && inherited?.[name])) effects[name] = clamped;
     }
   }
   return Object.keys(effects).length ? effects : undefined;

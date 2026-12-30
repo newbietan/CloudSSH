@@ -173,8 +173,12 @@ async function resolveHostname(hostname: string): Promise<{ ips: string[]; trunc
       ips.push(...result.reason.partialAnswers);
     }
   }
-  // Keep any successful family for this check, but retry both after a partial outage or truncation.
-  if (!truncated && ips.length && outcomes.every((result) => result.status === 'fulfilled')) {
+  // A successful empty answer for one family is fine. A failed lookup is not NODATA:
+  // never authorize the subsequent hostname-based dial on incomplete evidence.
+  if (!truncated && outcomes.some(result => result.status === 'rejected')) {
+    return { ips: [], truncated: false };
+  }
+  if (!truncated && ips.length) {
     evictCacheIfNeeded();
     DNS_CACHE.set(hostname, { ips, expiresAt: Date.now() + DNS_CACHE_TTL });
   }
@@ -194,8 +198,14 @@ async function resolveRecord(name: string, type: 'A' | 'AAAA', code: number): Pr
   }
   const data = await response.json<{ Status: number; TC?: boolean; Answer?: { type: number; data: string }[] }>();
   const answers = (data.Answer ?? [])
-    .filter((answer) => answer.type === code && typeof answer.data === 'string')
-    .map((answer) => answer.data);
+    .filter(answer => answer.type === code)
+    .map(answer => {
+      const ip = typeof answer.data === 'string' && normalizeNetworkHostname(answer.data);
+      if (!ip || !(code === 1 ? isIPv4Literal(ip) : isIPv6Literal(ip))) {
+        throw new Error('Invalid DNS address');
+      }
+      return ip;
+    });
   if (data.TC) throw new TruncatedDnsResponseError(answers);
   if (data.Status !== 0) throw new Error('DNS response incomplete');
   return answers;
@@ -231,6 +241,9 @@ export async function checkHostResolved(
 
   // Domain — resolve and check every IP
   const { ips, truncated } = await resolveHostname(cleanHost);
+  if (!truncated && !ips.length) {
+    return { blocked: true, reason: 'DNS 解析失败或无可用地址，无法完成安全校验 (SSRF 防护)' };
+  }
 
   for (const ip of ips) {
     if (isBlockedIP(ip)) {

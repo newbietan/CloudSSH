@@ -9,9 +9,9 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SSHAuth } from '../../src/ssh/auth';
-import { DerError } from '../../src/ssh/der';
+import { DerError, parseDer } from '../../src/ssh/der';
 import { parseSec1Ec } from '../../src/ssh/pkcs';
 import { concat, encodeString, readUint32 } from '../../src/ssh/utils';
 
@@ -146,6 +146,36 @@ describe('多格式私钥导入 — RSA（PKCS#1 / PKCS#8）', () => {
 });
 
 describe('多格式私钥导入 — ECDSA（SEC1 / PKCS#8）', () => {
+  it.each([
+    ['id_ecdsa_256', 32],
+    ['id_ecdsa_384', 48], // OpenSSH mpint 含符号填充
+    ['id_ecdsa_521', 66], // [1] 和 BIT STRING 均需 DER 长长度
+    ['id_ecdsa_256_sec1.pem', 32],
+    ['id_ecdsa_256_pkcs8.pem', 32],
+  ] as const)('%s 导入 WebCrypto 时仅外层指定曲线、内层保留公钥点', async (name, width) => {
+    const importKey = vi.spyOn(crypto.subtle, 'importKey');
+    try {
+      const request = parseRequest(
+        await SSHAuth.buildPublicKeyAuthRequest('testuser', loadKey(name), SESSION_ID)
+      );
+      const [format, der, , extractable] = importKey.mock.calls[0];
+      expect(format).toBe('pkcs8');
+      expect(extractable).toBe(false);
+      if (!(der instanceof Uint8Array)) throw new Error('期望 PKCS#8 DER');
+      const outer = parseDer(der).children!;
+      expect(outer[1].children?.map(node => node.tag)).toEqual([0x06, 0x06]);
+      const inner = parseDer(outer[2].value).children!;
+      expect(inner.map(node => node.tag)).toEqual([0x02, 0x04, 0xa1]);
+      expect(inner[1].value.length).toBe(width);
+      const point = inner[2].children![0];
+      expect(point.tag).toBe(0x03);
+      expect(point.value[0]).toBe(0); // BIT STRING 未用位数
+      expect(point.value.subarray(1)).toEqual(request.publicKeyBlob.slice(-(1 + 2 * width)));
+    } finally {
+      importKey.mockRestore();
+    }
+  });
+
   it('同一密钥三种编码产出完全一致的公钥 blob', async () => {
     const fromOpenSSH = parseRequest(
       await SSHAuth.buildPublicKeyAuthRequest('testuser', EC_OPENSSH, SESSION_ID)
@@ -213,26 +243,39 @@ describe('多格式私钥导入 — ECDSA（SEC1 / PKCS#8）', () => {
     expect(ok).toBe(true);
   });
 
-  it('SEC1 缺失公钥点时经 JWK 推导公钥，blob 仍一致', async () => {
-    // 从夹具提取组件，手工重打包为不含 [1] 公钥点的最小 SEC1 DER
-    const ec = parseSec1Ec(new Uint8Array(Buffer.from(EC_SEC1.split('\n').filter((l) => !l.startsWith('-----')).join(''), 'base64')));
-    expect(ec.kind).toBe('ec');
+  const sec1Der = Buffer.from(EC_SEC1.split('\n').slice(1, -1).join(''), 'base64');
 
-    // P-256 曲线 OID: 1.2.840.10045.3.1.7
-    const derTlv = (tag: number, content: Uint8Array): Uint8Array => {
-      const head = tag === 0x30 || tag === 0xa0 ? [tag, content.length] : [tag, content.length];
-      return new Uint8Array([...head, ...content]);
-    };
-    const inner = new Uint8Array([
-      ...derTlv(0x02, new Uint8Array([1])), // version 1
-      ...derTlv(0x04, ec.privateKey), // privateKey
-      ...derTlv(0xa0, derTlv(0x06, new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]))), // [0] P-256 曲线 OID 1.2.840.10045.3.1.7
-    ]);
-    const sec1NoPub = new Uint8Array(derTlv(0x30, inner));
-    const pem =
-      '-----BEGIN EC PRIVATE KEY-----\n' +
-      (Buffer.from(sec1NoPub).toString('base64').replace(/(.{64})/g, '$1\n')) +
-      '\n-----END EC PRIVATE KEY-----';
+  it('拒绝与 PKCS#8 外层曲线不匹配的 SEC1 参数', () => {
+    expect(() => parseSec1Ec(sec1Der, 'P-384')).toThrow(/曲线不匹配/);
+  });
+
+  // 仅构造 P-256 短长度 DER，复用夹具中的私钥标量。
+  function sec1Pem(privateKey: Uint8Array, extra: number[] = []): string {
+    const fields = [
+      0x02, 1, 1, 0x04, privateKey.length, ...privateKey,
+      0xa0, 10, 0x06, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+      ...extra,
+    ];
+    const body = Buffer.from([0x30, fields.length, ...fields]).toString('base64');
+    return `-----BEGIN EC PRIVATE KEY-----\n${body}\n-----END EC PRIVATE KEY-----`;
+  }
+
+  it('不将损坏的 SEC1 公钥当作缺省值，不截断超宽标量', async () => {
+    const { privateKey } = parseSec1Ec(sec1Der);
+    for (const [pem, error] of [
+      [sec1Pem(privateKey, [0xa1, 0]), /公钥点格式错误/],
+      [sec1Pem(privateKey, [0xa1, 4, 0x03, 2, 0, 4]), /公钥点无效/],
+      [sec1Pem(new Uint8Array([1, ...privateKey])), /私钥标量无效/],
+      [sec1Pem(new Uint8Array(32)), /私钥标量无效/],
+    ] as const) {
+      await expect(SSHAuth.buildPublicKeyAuthRequest('testuser', pem, SESSION_ID)).rejects.toThrow(
+        error
+      );
+    }
+  });
+
+  it('SEC1 缺失公钥点时经 JWK 推导公钥，blob 仍一致', async () => {
+    const pem = sec1Pem(parseSec1Ec(sec1Der).privateKey);
 
     const parsed = parseRequest(
       await SSHAuth.buildPublicKeyAuthRequest('testuser', pem, SESSION_ID)

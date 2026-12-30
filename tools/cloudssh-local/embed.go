@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,40 @@ func validSite(site string) bool {
 	return true
 }
 
+// Admission and token issuance share siteTrust.mu and the same trust snapshot.
+// Revocation never renews a reserved slot. Preserve the existing LAN frame TTL
+// unless a newly trusted site needs to reclaim a revoked site's slot.
+func (s *siteTrust) rememberFrame(site string, sites []string, now time.Time) (trusted, ok bool) {
+	for _, frames := range []map[string]time.Time{s.frames, s.trustedFrames} {
+		for name, until := range frames {
+			if !now.Before(until) {
+				delete(frames, name)
+			}
+		}
+	}
+	until := now.Add(15 * time.Second)
+	if slices.Contains(sites, site) {
+		if _, present := s.trustedFrames[site]; !present && len(s.trustedFrames) >= maxSites {
+			// readSites caps the current list at maxSites, so one slot must be stale.
+			for name := range s.trustedFrames {
+				if _, found := slices.BinarySearch(sites, name); !found {
+					delete(s.trustedFrames, name)
+					break
+				}
+			}
+		}
+		delete(s.frames, site)
+		s.trustedFrames[site] = until
+		return true, true
+	}
+	if _, present := s.frames[site]; !present && len(s.frames) >= 32 {
+		return false, false
+	}
+	delete(s.trustedFrames, site)
+	s.frames[site] = until
+	return false, true
+}
+
 // The credentialless HEAD is the only cross-origin API. Remember the requesting
 // origin briefly so a blind iframe cannot load an interactive document. A probe
 // never grants trust; only a previously trusted site receives a route permit.
@@ -65,20 +100,11 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 			h.Set("Access-Control-Allow-Private-Network", "true")
 		}
 	} else {
-		b.mu.Lock()
-		now := time.Now()
-		for name, until := range b.frames {
-			if !now.Before(until) {
-				delete(b.frames, name)
-			}
-		}
-		if _, present := b.frames[site]; !present && len(b.frames) >= 32 {
-			b.mu.Unlock()
+		request, permit, ok := b.trust.probe(site)
+		if !ok {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		b.frames[site] = now.Add(15 * time.Second)
-		b.mu.Unlock()
 		h.Set("Access-Control-Expose-Headers", "X-CloudSSH-Local, X-CloudSSH-Session, X-CloudSSH-Vault, X-CloudSSH-Credentials, X-CloudSSH-Features, X-CloudSSH-Build, X-CloudSSH-Build-Order, X-CloudSSH-Site-Request, X-CloudSSH-Route-Permit")
 		if buildID != "" {
 			h.Set("X-CloudSSH-Build", buildID)
@@ -91,7 +117,6 @@ func (b *bridge) probe(w http.ResponseWriter, r *http.Request) {
 		h.Set("X-CloudSSH-Vault", "v1")
 		h.Set("X-CloudSSH-Credentials", "browser-key")
 		features := "early-pong device-cards device-edit unified-tabs"
-		request, permit := b.trust.probe(site)
 		if request != "" {
 			features += " site-trust-v1"
 			h.Set("X-CloudSSH-Site-Request", request)
@@ -124,10 +149,12 @@ func (b *bridge) frameHeaders(h http.Header, r *http.Request) {
 	if !ok || !validSite(site) {
 		return
 	}
-	b.mu.Lock()
-	until := b.frames[site]
-	b.mu.Unlock()
-	if !time.Now().Before(until) || (r.URL.Path == "/route" && !b.trust.trusted(site)) {
+	s := b.trust
+	s.mu.Lock()
+	now := time.Now()
+	live := now.Before(s.frames[site]) || now.Before(s.trustedFrames[site])
+	s.mu.Unlock()
+	if !live || (r.URL.Path == "/route" && !s.trusted(site)) {
 		return
 	}
 	// Restrict the complete ancestor chain to this exact origin, never '*'.

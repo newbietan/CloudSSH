@@ -1,5 +1,45 @@
 import { expect, test, type Page } from './fixtures';
 
+test('only the latest directory request updates the view, including errors and CR names', async ({ page }) => {
+  await mountList(page);
+  const result = await page.evaluate(() => {
+    const { __listPanel: panel, __listSentFrames: sent, __listEntries: entries } = window as any;
+    panel.navigate('/older');
+    panel.navigate('/newer');
+    const [older, newer] = sent;
+    const name = 'left\rright.txt';
+    panel.handleMessage({ ...newer, type: 'sftp_list_result',
+      entries: [{ ...entries[0], name }] });
+    panel.handleMessage({ ...older, type: 'sftp_list_result', entries: [] });
+    panel.handleMessage({ type: 'sftp_error', operation: 'list', requestId: older.requestId });
+    return { current: panel.currentPath, ready: panel.listReady, exact: panel.entryRows.has(name) };
+  });
+  expect(result).toEqual({ current: '/newer', ready: true, exact: true });
+});
+
+test('hiding an unused or connecting panel never dials or revives a stale socket', async ({ page }) => {
+  await page.goto('/?lang=en-US');
+  const result = await page.evaluate(async () => {
+    const { SFTPPanel } = await (window as any).eval("import('/src/sftp-panel.ts')");
+    const sockets: any[] = [];
+    const panel = new SFTPPanel(() => () => {
+      const socket = { readyState: WebSocket.CONNECTING, close() {} };
+      sockets.push(socket);
+      return socket;
+    });
+    panel.hide();
+    const unused = sockets.length;
+    let heartbeats = 0;
+    panel.startHeartbeat = () => { heartbeats++; };
+    panel.sendJSON({ type: 'sftp_init' });
+    panel.hide();
+    sockets[0].onopen();
+    panel.dispose();
+    return { unused, sockets: sockets.length, heartbeats };
+  });
+  expect(result).toEqual({ unused: 0, sockets: 1, heartbeats: 0 });
+});
+
 async function mountList(page: Page, count = 6, path = '/var/log/nginx') {
   await page.goto('/?lang=en-US');
   await page.evaluate(async ({ count, path }) => {

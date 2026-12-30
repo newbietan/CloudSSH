@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SSHChannel } from '../../src/ssh/channel';
 import type { SFTPFileEntry } from '../../src/ssh/sftp-types';
-import { SSH_FXP_HANDLE, SSH_FXP_STATUS, SSH_S_IFDIR, SSH_S_IFLNK } from '../../src/ssh/sftp-types';
+import {
+  SSH_FX_FAILURE,
+  SSH_FXP_ATTRS,
+  SSH_FXP_HANDLE,
+  SSH_FXP_STATUS,
+  SSH_S_IFDIR,
+  SSH_S_IFLNK,
+  SSH_S_IFREG,
+} from '../../src/ssh/sftp-types';
 import { SFTPDeleteBudget } from '../../src/worker/sftp-delete-budget';
 import { SFTPHandler } from '../../src/worker/sftp-handler';
 
@@ -12,6 +20,8 @@ function fixture(entries: SFTPFileEntry[], isTruncated = false) {
   const sendJSON = vi.fn();
   const handler = new SFTPHandler(1, new SSHChannel(), vi.fn(), sendJSON, vi.fn(), vi.fn());
   const sftp = {
+    lstat: vi.fn(async () => Uint8Array.of(SSH_FXP_ATTRS)),
+    parseAttrsResponse: vi.fn((): { permissions?: number } => ({ permissions: SSH_S_IFDIR })),
     openDir: vi.fn(async () => new Uint8Array([SSH_FXP_HANDLE])),
     parseHandleResponse: vi.fn(() => new Uint8Array([1])),
     listAllEntries: vi.fn(async () => ({ entries, isTruncated })),
@@ -61,6 +71,35 @@ describe('bounded recursive SFTP deletion', () => {
     expect(sftp.rmdir).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['symlink', SSH_FXP_ATTRS, SSH_S_IFLNK],
+    ['file', SSH_FXP_ATTRS, SSH_S_IFREG],
+    ['missing mode', SSH_FXP_ATTRS, undefined],
+    ['failed lookup', SSH_FXP_STATUS, undefined],
+  ] as const)('stops before opening a listed directory when LSTAT reports %s', async (_, type, permissions) => {
+    const { handler, sftp, sendJSON } = fixture([entry('child', SSH_S_IFDIR)]);
+    sftp.parseStatusResponse.mockReturnValueOnce({ code: SSH_FX_FAILURE, message: 'Failure' });
+    sftp.lstat.mockResolvedValueOnce(Uint8Array.of(SSH_FXP_ATTRS)).mockResolvedValueOnce(Uint8Array.of(type));
+    sftp.parseAttrsResponse.mockReturnValueOnce({ permissions: SSH_S_IFDIR }).mockReturnValueOnce({ permissions });
+    await handler.removeDirectory('/root');
+    expect(sftp.lstat).toHaveBeenLastCalledWith('/root/child', { deadline: expect.any(Number) });
+    expect(sftp.openDir).toHaveBeenCalledOnce();
+    expect(sftp.closeHandle).toHaveBeenCalledOnce();
+    expect(sftp.removeFile).not.toHaveBeenCalled();
+    expect(sftp.rmdir).toHaveBeenCalledOnce();
+    expect(sendJSON).toHaveBeenCalledWith(expect.objectContaining({ type: 'sftp_error', operation: 'rmdir' }));
+    expect(sendJSON).not.toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+  });
+
+  it('charges the child LSTAT before reserving its OPENDIR and CLOSE', async () => {
+    const { handler, sftp } = fixture([entry('child', SSH_S_IFDIR)]);
+    const budget = new SFTPDeleteBudget({ maxRequests: 5 });
+    await expect((handler as any).rmdirRecursive('/root', budget)).rejects.toThrow('request limit');
+    expect(sftp.lstat).toHaveBeenLastCalledWith('/root/child', { deadline: budget.deadline });
+    expect(sftp.openDir).toHaveBeenCalledOnce();
+    expect(sftp.closeHandle).toHaveBeenCalledOnce();
+  });
+
   it('deadline expiry still attempts bounded handle cleanup, then stops mutations', async () => {
     const { handler, sftp } = fixture([entry('a')]);
     const budget = new SFTPDeleteBudget({ timeoutMs: 10 });
@@ -77,7 +116,7 @@ describe('bounded recursive SFTP deletion', () => {
 
   it('reserves cleanup and stops when the shared request budget is exhausted', async () => {
     const { handler, sftp } = fixture([entry('a')]);
-    const budget = new SFTPDeleteBudget({ maxRequests: 2 });
+    const budget = new SFTPDeleteBudget({ maxRequests: 3 });
     await expect((handler as any).rmdirRecursive('/root', budget)).rejects.toThrow('request limit');
     expect(sftp.closeHandle).toHaveBeenCalledOnce();
     expect(sftp.removeFile).not.toHaveBeenCalled();

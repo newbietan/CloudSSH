@@ -31,7 +31,11 @@ import {
 import { currentTerminalFontSize, TERMINAL_FONT_CHANGE_EVENT } from './terminal-layout';
 import { TerminalTouchSelection } from './terminal-selection';
 import { requestManualPaste } from './manual-paste-dialog';
-import { TerminalRemoteCopy } from './terminal-remote-copy';
+import {
+  isSafeTerminalText,
+  normalizeTerminalCommand,
+  TerminalRemoteCopy,
+} from './terminal-remote-copy';
 import { localizedSSHMessage } from './terminal-status';
 import { TerminalOutputAck } from './terminal-output-ack';
 import { centerTerminalText } from './terminal-text';
@@ -175,6 +179,8 @@ export class SSHTerminal {
   private trzszFilter: TrzszFilter | null = null;
   private terminalOutputAck: TerminalOutputAck | null = null;
   private mounted: boolean = false;
+  private disposed = false;
+  private resumePending = false;
   private connectionGeneration = 0;
   private reconnectAttempts: number = 0;
   private maxReconnectAttempts: number = 5;
@@ -241,6 +247,13 @@ export class SSHTerminal {
   private shareSessionEndedByServer = false;
   /** 分享会话是否具备断线恢复资格（未绑定设备身份的环境为 false）。 */
   private shareResumeSupported = true;
+  private readonly nativePasteListener = (event: ClipboardEvent): void => {
+    // Intercept before xterm's textarea and element handlers can frame unvalidated input.
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const text = event.clipboardData?.getData('text/plain');
+    if (text) this.pasteText(text);
+  };
   private readonly contextMenuPasteListener = async (event: MouseEvent): Promise<void> => {
     if (window.matchMedia?.('(pointer: coarse)').matches) return;
     event.preventDefault();
@@ -517,6 +530,18 @@ export class SSHTerminal {
     this.pasteController = null;
   }
 
+  private pasteText(text: string): boolean {
+    if (!this.sessionReady || this.ws?.readyState !== WebSocket.OPEN) return false;
+    if (!isSafeTerminalText(text, 'paste')) {
+      notify(t('terminal.unsafePaste'), { variant: 'danger' });
+      return false;
+    }
+    // Keep xterm's newline/bracketed-paste handling and the trzsz pipeline.
+    this.setMobileModifier(null);
+    this.terminal.paste(text);
+    return true;
+  }
+
   async pasteFromClipboard(): Promise<boolean> {
     const socket = this.ws;
     if (this.pasteController || !this.sessionReady || socket?.readyState !== WebSocket.OPEN) return false;
@@ -532,11 +557,7 @@ export class SSHTerminal {
         if (!current()) return false;
         text = await requestManualPaste(controller.signal);
       }
-      if (!current() || !text) return false;
-      // All clipboard paths retain xterm newline/bracketed-paste handling and the trzsz pipeline.
-      this.setMobileModifier(null);
-      this.terminal.paste(text);
-      return true;
+      return current() && !!text && this.pasteText(text);
     } catch {
       if (current()) notify(t('terminal.pasteFailed'), { variant: 'danger' });
       return false;
@@ -547,7 +568,7 @@ export class SSHTerminal {
 
   /** 将文本填入当前远端终端输入行，不附加回车。 */
   fillInput(text: string): boolean {
-    if (!text || /[\r\n]/.test(text)) return false;
+    if (!text || !isSafeTerminalText(text, 'single-line')) return false;
     if (!this.sessionReady || this.ws?.readyState !== WebSocket.OPEN || !this.trzszFilter)
       return false;
 
@@ -560,15 +581,10 @@ export class SSHTerminal {
    * 将命令片段插入远端终端。单行复用 fillInput，多行走 xterm paste 管线；run 为 true 时追加回车。
    */
   insertSnippet(command: string, run: boolean): boolean {
-    const trimmed = command.trim();
+    const trimmed = normalizeTerminalCommand(command, 'snippet');
     if (!trimmed) return false;
-    if (/[\r\n]/.test(trimmed)) {
-      if (!this.sessionReady || this.ws?.readyState !== WebSocket.OPEN) return false;
-      this.setMobileModifier(null);
-      this.terminal.paste(trimmed);
-    } else if (!this.fillInput(trimmed)) {
-      return false;
-    }
+    const multiline = trimmed.includes('\n');
+    if (!(multiline ? this.pasteText(trimmed) : this.fillInput(trimmed))) return false;
     if (run) return this.sendInput('\r');
     this.terminal.focus();
     return true;
@@ -783,6 +799,7 @@ export class SSHTerminal {
   mount(): void {
     if (!this.mounted) {
       this.terminal.open(this.container);
+      this.terminal.element?.addEventListener('paste', this.nativePasteListener, true);
       this.mounted = true;
       this.installIMEHandlers();
     }
@@ -1800,6 +1817,7 @@ export class SSHTerminal {
   private resetActiveConnection(): void {
     this.authChallengeDialog?.dismiss();
     this.connectionGeneration++;
+    this.resumePending = false;
     this.cancelPendingPaste();
     this.remoteCopy?.dispose();
     this.remoteCopy = null;
@@ -1847,13 +1865,21 @@ export class SSHTerminal {
       Boolean(
         this.lastConfig ||
           this.reconnectWebSocketFactory ||
-          (this.activeSessionId && this.activeResumeToken)
+          (this.reconnectAttempts === 0 && this.activeSessionId && this.activeResumeToken)
       )
     );
   }
 
-  private async tryResumeSession(): Promise<boolean> {
-    if (LOCAL_APP || !this.activeSessionId || !this.activeResumeToken) return false;
+  private async tryResumeSession(): Promise<void> {
+    if (this.disposed || this.resumePending) return;
+    if (LOCAL_APP || !this.activeSessionId || !this.activeResumeToken) {
+      this.resumeFailed();
+      return;
+    }
+    this.resumePending = true;
+    const generation = this.connectionGeneration;
+    const current = () => !this.disposed && generation === this.connectionGeneration;
+    let socket: WebSocket;
     try {
       const params = new URLSearchParams({
         session: this.activeSessionId,
@@ -1864,6 +1890,7 @@ export class SSHTerminal {
       // 设备绑定挑战签名：浏览器不支持或密钥不可用时省略；
       // 服务端仅对认领时绑定了公钥的分享会话强制校验。
       const challenge = await createResumeChallengeParams(this.activeSessionId);
+      if (!current()) return;
       this.shareResumeChallengeMissing = !challenge && hasDeviceBindingSupport();
       if (challenge) {
         params.set('did_nonce', challenge.nonce);
@@ -1871,22 +1898,27 @@ export class SSHTerminal {
         params.set('did_sig', challenge.signature);
       }
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(
-        `${protocol}//${window.location.host}/api/ssh?${params.toString()}`
-      );
+      socket = new WebSocket(`${protocol}//${window.location.host}/api/ssh?${params.toString()}`);
       socket.binaryType = 'arraybuffer';
-      this.resetActiveConnection();
-      this.ws = socket;
-      this.setupWebSocketHandlers();
-      return true;
     } catch {
-      this.activeSessionId = null;
-      this.activeResumeToken = null;
-      return false;
+      if (current()) this.resumeFailed();
+      return;
     }
+    this.resetActiveConnection();
+    this.ws = socket;
+    this.setupWebSocketHandlers();
+  }
+
+  private resumeFailed(): void {
+    this.resumePending = false;
+    this.activeSessionId = null;
+    this.activeResumeToken = null;
+    if (this.resumeOnlyMode) this.finishShareResume();
+    else this.scheduleFallbackReconnect();
   }
 
   private scheduleReconnect(): void {
+    if (this.disposed || this.resumePending) return;
     this.clearReconnectTimeout();
 
     this.reconnectAttempts++;
@@ -1902,9 +1934,7 @@ export class SSHTerminal {
     // 恢复失败（含服务端拒绝）回退到常规指数退避完整重连。
     if (this.reconnectAttempts === 1 && this.activeSessionId && this.activeResumeToken) {
       this.terminal.writeln(`\x1b[32m[+] ${t('terminal.reconnecting')}\x1b[0m`);
-      void this.tryResumeSession().then((resumed) => {
-        if (!resumed) this.scheduleFallbackReconnect();
-      });
+      void this.tryResumeSession();
       return;
     }
 
@@ -1966,10 +1996,7 @@ export class SSHTerminal {
 
     this.reconnectTimeout = setTimeout(() => {
       this.reconnectTimeout = null;
-      void this.tryResumeSession().then((resumed) => {
-        // 构造失败立即终态；构造成功后的失败由 onclose 驱动下一轮恢复
-        if (!resumed) this.finishShareResume();
-      });
+      void this.tryResumeSession();
     }, delay);
   }
 
@@ -1979,14 +2006,28 @@ export class SSHTerminal {
     this.shareResumeDeadline = null;
     this.shareResumeChallengeMissing = false;
     this.sessionRequiresDeviceSig = false;
+    this.terminal.writeln(`\x1b[31m[!] ${t('terminal.shareResumeEnded')}\x1b[0m`);
+    this.finishReconnect();
+  }
+
+  /** No socket remains to deliver the final close after an asynchronous reconnect failure. */
+  private finishReconnect(): void {
+    this.clearReconnectTimeout();
+    this.resumePending = false;
+    this.canReconnect = false;
     this.activeSessionId = null;
     this.activeResumeToken = null;
-    this.terminal.writeln(`\x1b[31m[!] ${t('terminal.shareResumeEnded')}\x1b[0m`);
+    this.onSessionClosed?.(new CloseEvent('close', { code: 1006 }), false);
   }
 
   /** 常规指数退避重连：完整重建连接（lastConfig 或 factory）。 */
   private scheduleFallbackReconnect(): void {
     this.clearReconnectTimeout();
+    if (!this.lastConfig && !this.reconnectWebSocketFactory) {
+      this.terminal.writeln(`\x1b[31m[!] ${t('terminal.reconnectFailed')}\x1b[0m`);
+      this.finishReconnect();
+      return;
+    }
 
     const delay = Math.min(1000 * 2 ** this.reconnectAttempts, 30000);
 
@@ -1997,16 +2038,20 @@ export class SSHTerminal {
     this.reconnectTimeout = setTimeout(async () => {
       this.reconnectTimeout = null;
       if (this.lastConfig) {
+        const generation = this.connectionGeneration;
+        this.resumePending = true;
         this.terminal.writeln(`\x1b[32m[+] ${t('terminal.reconnecting')}\x1b[0m`);
         try {
           await this.connect(this.lastConfig, { resetDisplay: false });
         } catch {
+          if (generation === this.connectionGeneration) this.resumePending = false;
           this.terminal.writeln(`\x1b[31m[!] ${t('terminal.reconnectFailed')}\x1b[0m`);
         }
       } else if (this.reconnectWebSocketFactory) {
         this.terminal.writeln(`\x1b[32m[+] ${t('terminal.reconnecting')}\x1b[0m`);
         const reconnectFactory = this.reconnectWebSocketFactory;
         const generation = this.connectionGeneration;
+        this.resumePending = true;
         try {
           const socket = await reconnectFactory();
           // 用户可能在令牌请求期间主动关闭标签或发起另一条连接。
@@ -2018,14 +2063,17 @@ export class SSHTerminal {
             socket.close(1000);
             return;
           }
+          this.resumePending = false;
           this.connectWithWebSocket(socket, this.lastHostInfo ?? undefined, {
             resetDisplay: false,
             reconnectFactory,
           });
         } catch {
           if (generation !== this.connectionGeneration) return;
+          this.resumePending = false;
           this.terminal.writeln(`\x1b[31m[!] ${t('terminal.reconnectFailed')}\x1b[0m`);
           if (this.hasReconnectStrategy()) this.scheduleReconnect();
+          else this.finishReconnect();
         }
       }
     }, delay);
@@ -2048,6 +2096,7 @@ export class SSHTerminal {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.disconnect();
     this.authChallengeDialog?.destroy();
     this.authChallengeDialog = null;
@@ -2066,6 +2115,7 @@ export class SSHTerminal {
     window.removeEventListener('pointerup', this.selectionPointerUpListener, true);
     window.removeEventListener('pointercancel', this.selectionPointerCancelListener, true);
     this.container.removeEventListener('contextmenu', this.contextMenuPasteListener);
+    this.terminal.element?.removeEventListener('paste', this.nativePasteListener, true);
     this.imeTextarea?.removeEventListener('keydown', this.imeKeydownListener, true);
     this.imeTextarea?.removeEventListener('keyup', this.imeKeyupListener, true);
     this.imeTextarea?.removeEventListener(
@@ -2117,6 +2167,6 @@ export class SSHTerminal {
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 }

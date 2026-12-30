@@ -219,7 +219,14 @@ func TestRouteSSH(t *testing.T) {
 	if _, _, err := c.Read(ctx); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
 		t.Fatal("measurement not closed", err)
 	}
-	denied(request("measure", fresh(), nil))
+	rateLimited := fresh()
+	denied(request("measure", rateLimited, nil))
+	b.trust.mu.Lock()
+	_, stranded := b.trust.permits[rateLimited]
+	b.trust.mu.Unlock()
+	if stranded {
+		t.Fatal("rate-limited measurement stranded claimed permit")
+	}
 	denied(request("dial", used, nil))
 	if lookups.Load() != 2 {
 		t.Fatal("replayed measurement permit")

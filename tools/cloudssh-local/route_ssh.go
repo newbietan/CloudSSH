@@ -152,8 +152,12 @@ func (b *bridge) routeSSH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t := verifyRoute(ticket, nonce)
-	if t == nil || !b.trust.claim(permit, t) ||
-		(t.Purpose == "measure" && !b.allowMeasure(t.Host, t.Port, time.Now())) {
+	if t == nil || !b.trust.claim(permit, t) {
+		ws.Close(websocket.StatusPolicyViolation, "denied")
+		return
+	}
+	if t.Purpose == "measure" && !b.allowMeasure(t.Host, t.Port, time.Now()) {
+		b.trust.discard(permit)
 		ws.Close(websocket.StatusPolicyViolation, "denied")
 		return
 	}

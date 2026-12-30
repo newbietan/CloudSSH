@@ -70,14 +70,21 @@ export async function loadOrCreateKeyPair(id = KEY_RECORD_ID): Promise<StoredKey
       'sign',
       'verify',
     ]);
-    await new Promise<void>((resolve, reject) => {
+    // 生成密钥时其他标签页可能已完成首次写入；在同一读写事务中复核并复用胜者。
+    return await new Promise<StoredKeyPair>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(keyPair, id);
-      tx.oncomplete = () => resolve();
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(id);
+      let selected = keyPair;
+      req.onsuccess = () => {
+        const saved = req.result as StoredKeyPair | undefined;
+        if (saved?.publicKey && saved?.privateKey) selected = saved;
+        else store.put(keyPair, id);
+      };
+      tx.oncomplete = () => resolve(selected);
       tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
       tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'));
     });
-    return keyPair as StoredKeyPair;
   } finally {
     db.close();
   }

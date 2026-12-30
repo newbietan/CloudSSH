@@ -2,10 +2,24 @@ import { expect, test, type Page } from './fixtures';
 import { mockSocketURL } from './helpers';
 
 async function openTerminalTab(page: Page, baseURL: string | undefined): Promise<void> {
-  const wsUrl = encodeURIComponent(mockSocketURL('/fake', baseURL));
+  const wsUrl = encodeURIComponent(mockSocketURL('/api/ssh?token=drawer-preview', baseURL));
+  await page.routeWebSocket('**/api/ssh?token=drawer-preview', socket => {
+    socket.onMessage(() => {});
+  });
   await page.goto(`/?wsUrl=${wsUrl}&name=DrawerPreview&host=127.0.0.1&port=22&lang=zh-CN`);
   await expect(page.locator('.terminal-app-header')).toBeVisible();
 }
+
+test('独立终端拒绝同源非 SSH 终端路径且不打开套接字', async ({ page, baseURL }) => {
+  let opened = false;
+  await page.routeWebSocket('**/api/ssh/sftp*', () => {
+    opened = true;
+  });
+  const wsUrl = mockSocketURL('/api/ssh/sftp?token=fixture', baseURL);
+  await page.goto('/?' + new URLSearchParams({ wsUrl, lang: 'en-US' }));
+  await expect(page.getByText('Error: Invalid or untrusted WebSocket URL.')).toBeVisible();
+  expect(opened).toBe(false);
+});
 
 test('命令片段编辑无改动不保存，改回原文本置灰', async ({ page }) => {
   let row = { id: '1', name: 'Disk space', command: 'df -h', category: 'Tools' };

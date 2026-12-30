@@ -150,7 +150,7 @@ func TestRouteSites(t *testing.T) {
 	b := newBridge(dir, nil)
 	defer b.revoke()
 	for _, site := range []string{"", "http://localhost:8787", "http://127.0.0.1", "https://user@host", "https://UPPER.test", "https://*.test", "https://a..test", "https://a.test/", "https://a.test?q", "https://a.test#x", "https://a.test:443", "https://a.test:080", "https://[a.test]:8443", "https://127.1", "https://0x7f000001"} {
-		if req, permit := b.trust.probe(site); req != "" || permit != "" {
+		if req, permit, _ := b.trust.probe(site); req != "" || permit != "" {
 			t.Errorf("noncanonical origin %q", site)
 		}
 	}

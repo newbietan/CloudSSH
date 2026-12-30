@@ -134,15 +134,26 @@ describe('checkHostResolved — IP literals & DNS rebinding defence', () => {
     expect(r.blocked).toBe(false);
   });
 
-  it('fails open when DNS resolution fails', async () => {
-    fetchMock.mockRejectedValue(new Error('DNS timeout'));
-
-    const r = await checkHostResolved('unreachable.example.com');
-
-    // Fail open — DNS failure means connection would also fail,
-    // so no rebinding risk. String-based check + redirect:manual still in place.
-    expect(r.blocked).toBe(false);
-  });
+  it.each(['timeout', 'empty', 'partial', 'missing-status', 'malformed-address'])(
+    'rejects %s DNS results and retries the lookup instead of caching them',
+    async failure => {
+      const valid = [{ type: 1, data: '93.184.216.34' }];
+      if (failure === 'timeout') fetchMock.mockRejectedValueOnce(new Error('DNS timeout'));
+      if (failure === 'empty') fetchMock.mockResolvedValueOnce(dohResponse([]));
+      if (failure === 'partial') fetchMock.mockResolvedValueOnce(dohResponse(valid));
+      if (failure === 'missing-status') fetchMock.mockResolvedValueOnce(Response.json({ Answer: valid }));
+      if (failure === 'malformed-address') {
+        fetchMock.mockResolvedValueOnce(dohResponse([{ type: 1, data: 'not-an-ip' }]));
+      }
+      if (failure === 'partial') fetchMock.mockRejectedValueOnce(new Error('DNS timeout'));
+      else fetchMock.mockResolvedValueOnce(dohResponse([]));
+      const host = 'unreachable.example.com';
+      expect((await checkHostResolved(host)).blocked).toBe(true);
+      fetchMock.mockResolvedValueOnce(dohResponse(valid)).mockResolvedValueOnce(dohResponse([]));
+      expect((await validateBaseUrlWithDNS(`https://${host}:8443`)).valid).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    }
+  );
 
   it('uses cache on repeated calls', async () => {
     fetchMock

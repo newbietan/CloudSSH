@@ -202,5 +202,7 @@ export function escapeHtml(str: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    // HTML 会把字面 CR 和 CRLF 归一成 LF，破坏文件名与面包屑路径。
+    .replace(/\r/g, '&#13;');
 }

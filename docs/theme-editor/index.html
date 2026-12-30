@@ -3878,8 +3878,7 @@ function renderControls() {
     input.addEventListener('input', (event) => {
       const key = event.target.dataset.effect;
       const value = Number(event.target.value);
-      if (value > 0) effects[key] = value;
-      else delete effects[key];
+      effects[key] = value;
       markThemeCustomized();
       applyTheme();
     });
@@ -4087,7 +4086,7 @@ document.getElementById('import-input').addEventListener('change', (e) => {
       appearance = mergeAppearance(fallbackPreset.appearance, importedAppearance);
       background = sanitizeBackground(data.background, importedScheme)
         || structuredClone(fallbackPreset.background || null);
-      effects = { ...(fallbackPreset.effects || {}), ...(sanitizeEffects(data.effects) || {}) };
+      effects = { ...(fallbackPreset.effects || {}), ...(sanitizeEffects(data.effects, fallbackPreset.effects) || {}) };
       typography = sanitizeTypography(data.typography)
         || (fallbackPreset.typography ? { ...fallbackPreset.typography } : null);
       activePreset = requestedBase;
@@ -4137,7 +4136,7 @@ document.getElementById('btn-export').addEventListener('click', () => {
   };
   const safeBackground = sanitizeBackground(background, colorScheme);
   if (safeBackground) output.background = safeBackground;
-  const safeEffects = sanitizeEffects(effects);
+  const safeEffects = sanitizeEffects(effects, PRESETS[output.baseTheme]?.effects);
   if (safeEffects) output.effects = safeEffects;
   const safeTypography = sanitizeTypography(typography);
   if (safeTypography) output.typography = safeTypography;
@@ -4207,12 +4206,14 @@ function sanitizeBackground(value, scheme) {
   return { type, stops, angle, scrim, animation };
 }
 
-function sanitizeEffects(value) {
+function sanitizeEffects(value, inherited) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const result = {};
   for (const name of ['scanline', 'flicker', 'glow', 'noise']) {
     const raw = Number(value[name]);
-    if (Number.isFinite(raw) && raw > 0) result[name] = Math.min(1, raw);
+    if (Number.isFinite(raw) && (raw > 0 || (value[name] === 0 && inherited?.[name]))) {
+      result[name] = Math.min(1, raw);
+    }
   }
   return Object.keys(result).length ? result : undefined;
 }

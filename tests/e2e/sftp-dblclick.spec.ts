@@ -72,14 +72,14 @@ async function mountDirectory(page: Page, initialPath: string, entries: Array<Re
           const path = String(frame.path);
           if (path.endsWith('.bin') || path.endsWith('/binary-link')) {
             queueMicrotask(() =>
-              panel.handleMessage({ type: 'sftp_error', operation: 'edit', message: '文件包含二进制内容，不支持在线编辑', code: 'binary' })
+              panel.handleMessage({ type: 'sftp_error', requestId: frame.requestId, operation: 'edit', message: '文件包含二进制内容，不支持在线编辑', code: 'binary' })
             );
           } else {
             const bytes = new TextEncoder().encode(text);
             queueMicrotask(() => {
-              panel.handleMessage({ type: 'sftp_edit_start', path, size: bytes.length, mtime: 1712345678 });
+              panel.handleMessage({ type: 'sftp_edit_start', requestId: frame.requestId, path, size: bytes.length, mtime: 1712345678 });
               panel.handleBinaryData(bytes);
-              panel.handleMessage({ type: 'sftp_edit_done', path, size: bytes.length, mtime: 1712345678 });
+              panel.handleMessage({ type: 'sftp_edit_done', requestId: frame.requestId, path, size: bytes.length, mtime: 1712345678 });
             });
           }
         } else if (frame.type === 'sftp_download') {

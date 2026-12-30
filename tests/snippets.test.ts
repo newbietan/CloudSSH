@@ -95,6 +95,15 @@ describe('snippet filtering & variables', () => {
     expect(filterSnippets(mockSnippets, 'kubernetes')).toEqual([]);
   });
 
+  it('preserves incomplete, empty and missing placeholders without rescanning replacements', () => {
+    const unfinished = '{{' + ' '.repeat(1970) + 'x';
+    const command = '{{ a }}{{ }}{{b}}' + unfinished;
+    expect(extractSnippetVariables(command)).toEqual(['a', 'b']);
+    expect(resolveSnippetVariables(command, { a: '{{b}}' })).toBe('{{b}}{{ }}{{b}}' + unfinished);
+    expect(extractSnippetVariables('{{bad} {{ good }}')).toEqual(['good']);
+    expect(extractSnippetVariables('{{'.repeat(1000))).toEqual([]);
+  });
+
   it('extracts and resolves {{var}} placeholders preserving order, dedup, Unicode, and missing values', () => {
     expect(extractSnippetVariables('df -h && echo "{not_a_var}"')).toEqual([]);
     expect(

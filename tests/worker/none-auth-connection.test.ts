@@ -40,6 +40,12 @@ describe('Anonymous SSH authentication configuration', () => {
       password: 'stale-password',
       privateKey: 'stale-key',
       userId: '7',
+      githubId: '7',
+      userDbRouteKey: 'private',
+      serverId: 1,
+      os: 'linux',
+      adminSessionDigest: 'digest',
+      knownHostIdentity: 'fake',
       jumpHosts: [{ host: 'private.example.com' }],
       sessionPolicy: { source: 'share' },
     }));
@@ -77,10 +83,47 @@ describe('Anonymous SSH authentication configuration', () => {
     expect(ws.close).toHaveBeenCalledWith(1011, 'Invalid credentials');
   });
 
+  it.each([
+    ['host', {}], ['host', ' '.repeat(3)], ['host', 'h'.repeat(1025)],
+    ['username', ['user']], ['username', 'u'.repeat(1025)],
+    ['port', '22'], ['port', 65536], ['port', 1.5], ['port', 0],
+    ['transportType', 'other'], ['cfTunnelHost', false], ['cfAccessClientSecret', {}],
+    ['cfAccessClientId', 'id\r\nother'], ['certificate', []], ['privateKey', {}],
+    ['expectedFingerprint', {}], ['expectedHostKeyType', 'unknown'], ['verifyLegacyRsa', 1],
+    ['cols', '80'], ['password', '中'.repeat(90_000)], ['privateKey', 'k'.repeat(256 * 1024 + 1)],
+    ['certificate', 'c'.repeat(256 * 1024 + 1)],
+  ] as const)('拒绝匿名配置中的非法字段 %s (case %#)', async (field, value) => {
+    const { instance, init, ws, socket } = createConnection();
+    await instance.webSocketMessage(socket, JSON.stringify({ ...target, password: '', [field]: value }));
+    expect(init).not.toHaveBeenCalled();
+    expect(ws.close).toHaveBeenCalledWith(1011, 'Invalid credentials');
+  });
+
+  it('保留匿名公钥、主机固定信息和终端尺寸，拒绝仅含空白的私钥', async () => {
+    const { instance, init, socket } = createConnection();
+    const config = {
+      ...target, username: 'u'.repeat(1024), authMethod: 'publickey', password: '',
+      privateKey: 'k'.repeat(256 * 1024), certificate: 'cert', cols: 80, rows: 24,
+      expectedFingerprint: `SHA256:${'a'.repeat(43)}`, expectedHostKeyType: 'ssh-ed25519',
+    };
+    await instance.webSocketMessage(socket, JSON.stringify(config));
+    expect(init).toHaveBeenCalledWith(socket, config, undefined, undefined);
+    const bad = createConnection();
+    await bad.instance.webSocketMessage(bad.socket, JSON.stringify({ ...config, privateKey: '  ' }));
+    expect(bad.init).not.toHaveBeenCalled();
+  });
+
   it.each(['host', 'username'])('none 仍要求 %s', async (field) => {
     const { instance, init, ws, socket } = createConnection();
     await instance.webSocketMessage(socket, JSON.stringify({ ...target, authMethod: 'none', [field]: '' }));
     expect(init).not.toHaveBeenCalled();
     expect(ws.close).toHaveBeenCalledWith(1011, 'Invalid credentials');
+  });
+
+  it('极小视口的有效数字 cols/rows 回退默认尺寸而非中断连接', async () => {
+    const { instance, init, ws, socket } = createConnection();
+    await instance.webSocketMessage(socket, JSON.stringify({ ...target, authMethod: 'none', cols: 6, rows: 3 }));
+    expect(init).toHaveBeenCalledWith(socket, { ...target, authMethod: 'none', password: '' }, undefined, undefined);
+    expect(ws.close).not.toHaveBeenCalled();
   });
 });

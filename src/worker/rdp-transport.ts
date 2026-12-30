@@ -121,8 +121,12 @@ export async function openRdpTransport(lease: RdpLease, signal: AbortSignal): Pr
   ws.binaryType = 'arraybuffer';
   let closed = false;
   let receiver: ((data: Uint8Array) => Promise<void>) | undefined;
-  let chain = Promise.resolve();
+  // accept() can deliver frames while the relay is still renewing its lease. Charge them
+  // to the live window immediately, but only drain after read() or discard on close().
+  let startReading!: () => void;
+  let chain = new Promise<void>(resolve => { startReading = resolve; });
   let queued = 0;
+  let earlyFrames = 0;
   let resolveDone!: () => void;
   let rejectDone!: (error: Error) => void;
   const done = new Promise<void>((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
@@ -130,6 +134,7 @@ export async function openRdpTransport(lease: RdpLease, signal: AbortSignal): Pr
   function close() {
     if (closed) return;
     closed = true;
+    startReading();
     signal.removeEventListener('abort', close);
     try { ws.close(1000, 'RDP closed'); } catch { /* already closed */ }
     resolveDone();
@@ -140,7 +145,9 @@ export async function openRdpTransport(lease: RdpLease, signal: AbortSignal): Pr
   }
   ws.addEventListener('message', ({ data }) => {
     if (closed) return;
-    if (!(data instanceof ArrayBuffer) || !data.byteLength || queued + data.byteLength > RDP_WINDOW || !receiver) return fail();
+    if (!(data instanceof ArrayBuffer) || !data.byteLength || queued + data.byteLength > RDP_WINDOW) return fail();
+    // Tiny messages must not build a window's worth of one-byte promises before authorization.
+    if (!receiver && ++earlyFrames > RDP_WINDOW / RDP_FRAME) return fail();
     queued += data.byteLength;
     chain = chain.then(async () => {
       if (!closed) await receiver?.(new Uint8Array(data));
@@ -152,7 +159,7 @@ export async function openRdpTransport(lease: RdpLease, signal: AbortSignal): Pr
   ws.accept();
   if (signal.aborted) { close(); signal.throwIfAborted(); }
   return {
-    read(deliver) { receiver = deliver; return done; },
+    read(deliver) { receiver = deliver; startReading(); return done; },
     async write(data) {
       if (closed || data.length > RDP_FRAME) throw new Error('tunnel_write_limit');
       // Cloudflared uses a 16 KiB per-message copy buffer. This is the TLS byte stream, not RDP PDUs.

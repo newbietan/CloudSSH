@@ -69,6 +69,14 @@ function patternedBytes(size: number): Uint8Array {
 }
 
 describe('TunnelWebSocketStream', () => {
+  it('fails closed when unread inbound frames exceed the receive budget', async () => {
+    const ws = new FakeWebSocket();
+    const stream = new TunnelWebSocketStream(ws as unknown as WebSocket);
+    const frame = new Uint8Array(16 * 1024).buffer;
+    for (let i = 0; i < 513; i++) ws.emitMessage(frame);
+    await expect(stream.readable.getReader().read()).rejects.toThrow('receive backlog');
+    await expect(stream.writable.getWriter().write(new Uint8Array([1]))).rejects.toThrow();
+  });
   it('设置 binaryType 为 arraybuffer 并将接收的二进制数据泵入 readable', async () => {
     const ws = new FakeWebSocket();
     const stream = new TunnelWebSocketStream(ws as unknown as WebSocket);

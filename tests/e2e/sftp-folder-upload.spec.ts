@@ -54,6 +54,39 @@ async function mount(page: Page, mode = 'normal') {
   }, mode);
 }
 
+for (const reason of ['cancel', 'write error']) {
+  test(`single upload ${reason} waits for its own cleanup before the next file`, async ({ page }) => {
+    await mount(page, 'pending-file');
+    await page.evaluate(() => {
+      const { panel } = (window as any).__folderUpload;
+      panel.queueUploadFiles([new File(['first'], 'a'), new File(['next'], 'b')]);
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).__folderUpload.binary.length)).toBe(5);
+    await page.evaluate(reason => {
+      const { panel } = (window as any).__folderUpload;
+      if (reason === 'cancel') panel.cancelCurrentTransfer();
+      else panel.handleMessage({ type: 'sftp_error', operation: 'upload', message: 'write failed' });
+    }, reason);
+    const cancels = async () => (await frames(page)).filter(frame => frame.type === 'sftp_upload_cancel');
+    await expect.poll(cancels).toHaveLength(1);
+    const id = (await cancels())[0].requestId;
+    expect(id).toBeTruthy();
+    await page.evaluate(() => {
+      const { panel } = (window as any).__folderUpload;
+      panel.handleMessage({ type: 'sftp_upload_cancelled', requestId: 'stale' });
+    });
+    expect((await frames(page)).filter(frame => frame.type === 'sftp_upload_start')).toHaveLength(1);
+    await page.evaluate(requestId => {
+      const state = (window as any).__folderUpload;
+      state.mode = 'normal';
+      state.panel.handleMessage({ type: 'sftp_upload_cancelled', requestId });
+    }, id);
+    await expect.poll(async () => (await frames(page)).filter(frame => frame.type === 'sftp_upload_end')).toHaveLength(1);
+    expect((await frames(page)).filter(frame => frame.type === 'sftp_upload_start').map(f => f.path))
+      .toEqual(['/target/a', '/target/b']);
+  });
+}
+
 async function dropFixture(page: Page, fixture: 'mixed' | 'invalid' | 'unreadable' = 'mixed') {
   await page.evaluate((fixture) => {
     const file = (name: string, text: string) => ({
@@ -205,4 +238,20 @@ test('cancelling mkdir ignores stale/late replies; file cancellation waits for i
   expect(mutations(await frames(page)).map(({ path }) => path)).toEqual([
     '/target/folder', '/target/folder/nested', '/target/folder/nested/inside.txt', '/other/later.txt',
   ]);
+});
+
+test('upload attempted before sftpReady does not tear down the SFTP WebSocket', async ({ page }) => {
+  await mount(page);
+  const closed = await page.evaluate(async () => {
+    const { panel, frames } = (window as any).__folderUpload;
+    let wsClosed = false;
+    panel.closeWebSocket = () => { wsClosed = true; };
+    panel.sftpReady = false;
+    frames.length = 0;
+    panel.queueUploadFiles([new File(['hello'], 'early.txt')]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return { wsClosed, sent: frames.length };
+  });
+  expect(closed).toEqual({ wsClosed: false, sent: 0 });
+  await expect(page.locator('[data-sftp-error-text]')).not.toContainText('cleanup');
 });

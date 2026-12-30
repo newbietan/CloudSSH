@@ -99,16 +99,24 @@ describe('folder upload WebSocket dispatch', () => {
     expect(sftpHandler.ensureUploadDirectory).not.toHaveBeenCalled();
   });
 
-  it('orders tagged cancellation behind the pending OPEN and never deletes the partial', async () => {
+  it.each([undefined, 'cancel-1'])('orders cancellation %s between OPENs without deleting partial files', async requestId => {
     const { session, send, sftpHandler } = router();
     let finishOpen!: () => void;
     sftpHandler.uploadStart.mockReturnValueOnce(new Promise<void>((resolve) => { finishOpen = resolve; }));
     await send({ type: 'sftp_upload_start', path: `${path}/part`, size: 20 });
-    await send({ type: 'sftp_upload_cancel', requestId: 'cancel-1', deletePartial: true });
+    let finishCancel!: () => void;
+    sftpHandler.uploadCancel.mockReturnValueOnce(new Promise<void>(resolve => { finishCancel = resolve; }));
+    await send({ type: 'sftp_upload_cancel', requestId, deletePartial: true });
+    const cancelling = session.sftpTaskQueue;
+    await send({ type: 'sftp_upload_start', path: `${path}/next`, size: 30 });
     expect(sftpHandler.uploadStart).toHaveBeenCalledOnce();
     expect(sftpHandler.uploadCancel).not.toHaveBeenCalled();
     finishOpen();
+    await vi.waitFor(() => expect(sftpHandler.uploadCancel).toHaveBeenCalledExactlyOnceWith(false, requestId));
+    expect(sftpHandler.uploadStart).toHaveBeenCalledOnce();
+    finishCancel();
+    await cancelling;
     await session.sftpTaskQueue;
-    expect(sftpHandler.uploadCancel).toHaveBeenCalledExactlyOnceWith(false, 'cancel-1');
+    expect(sftpHandler.uploadStart).toHaveBeenCalledTimes(2);
   });
 });

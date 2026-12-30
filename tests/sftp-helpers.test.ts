@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { openRemoteEditor } from '../frontend/src/code-editor';
+import { SFTPEditorCoordinator } from '../frontend/src/sftp-editor-session';
 import { validateRemoteName } from '../frontend/src/sftp-dialogs';
 import {
   escapeHtml,
@@ -63,6 +65,8 @@ describe('SFTP helpers, validation, selection & upload waiter', () => {
       '&lt;script&gt;alert(&quot;xss&quot;)&amp;&lt;/script&gt;'
     );
 
+    expect(escapeHtml('dir\r\nfile&#13;')).toBe('dir&#13;\nfile&amp;#13;');
+
     for (const ok of ['app.js', 'nginx-2025.conf', '中文文档.pdf', '.env']) {
       expect(validateRemoteName(ok)).toBeNull();
     }
@@ -109,5 +113,99 @@ describe('SFTP helpers, validation, selection & upload waiter', () => {
     const aborted = waiter.waitReady();
     waiter.reject('network aborted');
     await expect(aborted).rejects.toThrow('network aborted');
+  });
+});
+
+vi.mock('../frontend/src/code-editor', () => ({ openRemoteEditor: vi.fn() }));
+vi.mock('../frontend/src/ui-feedback', () => ({ notify: vi.fn(), confirmAction: vi.fn() }));
+
+describe('SFTPEditorCoordinator reply isolation', () => {
+  const path = '/app.conf';
+  function setup(local = false) {
+    vi.useFakeTimers();
+    const sendJSON = vi.fn();
+    const enqueueUploadTask = vi.fn();
+    const editor = new SFTPEditorCoordinator({
+      isVisible: () => true,
+      isSftpReady: () => true,
+      isLocal: () => local,
+      sendJSON,
+      enqueueUploadTask,
+      queueDownloadFile: vi.fn(),
+      refresh: vi.fn(),
+      setStatus: vi.fn(),
+      setIdleStatus: vi.fn(),
+      getItemsStatus: () => '',
+    });
+    vi.mocked(openRemoteEditor).mockImplementation(({ content, onClose }) => ({
+      getContent: () => content.text,
+      close: onClose,
+      isDirty: () => false,
+      markSaved: vi.fn(),
+      focus: vi.fn(),
+    }));
+    const lastId = () => sendJSON.mock.lastCall![0].requestId as string;
+    function stream(id: string | undefined, text: string, target = path) {
+      editor.onEditStart(target, 3, 10, id);
+      expect(editor.handleBinaryData(new TextEncoder().encode(text))).toBe(true);
+      editor.onEditDone(target, 3, 10, id);
+    }
+    return { editor, enqueueUploadTask, lastId, stream };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.clearAllMocks();
+  });
+
+  it.each([false, true])('discards expired same-path edit streams (legacy local: %s)', async local => {
+    const { editor, lastId, stream } = setup(local);
+    const first = editor.openEditorForFile(path, 'app.conf', 3);
+    const old = local ? undefined : lastId();
+    await vi.advanceTimersByTimeAsync(30000);
+    await first;
+    const second = editor.openEditorForFile(path, 'app.conf', 3);
+    expect(editor.handleBinaryData(Uint8Array.of(1))).toBe(false); // download before edit_start
+    stream(old, 'old');
+    await Promise.resolve();
+    expect(openRemoteEditor).not.toHaveBeenCalled();
+    stream(local ? undefined : lastId(), 'new');
+    await second;
+    expect(editor.getActiveEditor()?.handle.getContent()).toBe('new');
+  });
+
+  it('rejects a mismatched edit path and a short stream without opening the editor', async () => {
+    const { editor, lastId, stream } = setup();
+    for (const [target, text] of [['/wrong', 'abc'], [path, 'ab']]) {
+      const read = editor.openEditorForFile(path, 'app.conf', 3);
+      stream(lastId(), text, target);
+      await read;
+      expect(openRemoteEditor).not.toHaveBeenCalled();
+    }
+  });
+
+  it('ignores expired STAT replies and cancels pending save on reset', async () => {
+    const { editor, enqueueUploadTask, lastId, stream } = setup();
+    const read = editor.openEditorForFile(path, 'app.conf', 3);
+    stream(lastId(), 'new');
+    await read;
+    const expired = editor.statRemote(path);
+    const old = lastId();
+    await vi.advanceTimersByTimeAsync(15000);
+    expect((await expired).ok).toBe(false);
+    const save = editor.saveActiveEditor();
+    const requestId = lastId();
+    const reply = { type: 'sftp_stat_result', path, requestId, attrs: { modifiedTime: 10, size: 3 } };
+    expect(requestId).not.toBe(old);
+    editor.handleStatMessage({ ...reply, requestId: old });
+    editor.handleStatMessage({ ...reply, path: '/wrong' });
+    editor.handleStatMessage({ ...reply, requestId: undefined });
+    await Promise.resolve();
+    expect(enqueueUploadTask).not.toHaveBeenCalled();
+    editor.handleStatMessage(reply);
+    editor.resetEditState();
+    expect(await save).toBe(false);
+    expect(enqueueUploadTask).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

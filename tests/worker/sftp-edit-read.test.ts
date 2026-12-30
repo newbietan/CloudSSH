@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SSHChannel } from '../../src/ssh/channel';
 import {
+  SSH_FX_EOF,
   SSH_FX_PERMISSION_DENIED,
   SSH_FXP_ATTRS,
   SSH_FXP_DATA,
@@ -63,7 +64,8 @@ describe('SFTP 在线编辑读取（editReadFile）', () => {
       })),
     });
 
-    await handler.editReadFile('/var/log/big.log');
+    await handler.editReadFile('/var/log/big.log', 'read-2');
+    expect(sendJSON.mock.calls[0][0]).toMatchObject({ requestId: 'read-2', code: 'too_large' });
 
     const first = sendJSON.mock.calls[0][0] as { type: string; operation: string; message: string };
     expect(first.type).toBe('sftp_error');
@@ -145,17 +147,17 @@ describe('SFTP 在线编辑读取（editReadFile）', () => {
       parseDataResponse: vi.fn(() => content),
     });
 
-    await handler.editReadFile('/home/deploy/.env');
+    await handler.editReadFile('/home/deploy/.env', 'read-1');
 
     expect(sentTypes(sendJSON)).toEqual(['sftp_edit_start', 'sftp_edit_done']);
     expect(sendJSON.mock.calls[0][0]).toEqual({
-      type: 'sftp_edit_start',
+      type: 'sftp_edit_start', requestId: 'read-1',
       path: '/home/deploy/.env',
       size: content.length,
       mtime: 1712345678,
     });
     expect(sendJSON.mock.calls[1][0]).toEqual({
-      type: 'sftp_edit_done',
+      type: 'sftp_edit_done', requestId: 'read-1',
       path: '/home/deploy/.env',
       size: content.length,
       mtime: 1712345678,
@@ -191,6 +193,30 @@ describe('SFTP 在线编辑读取（editReadFile）', () => {
     const frameLengths = (sendBinary.mock.calls as Array<[Uint8Array]>).map(([d]) => d.length);
     expect(frameLengths).toEqual([128 * 1024, 128 * 1024, 1000]);
     expect(sftp.closeHandle).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])('编辑短读按实际长度发帧，必须确认远端确实缩短：%s', async shrank => {
+    const bytes = Uint8Array.of(65, 66);
+    const { handler, sendJSON, sendBinary } = createHandler({
+      stat: vi.fn().mockResolvedValue(attrsResponse()),
+      parseAttrsResponse: vi.fn().mockReturnValueOnce({ size: 5, permissions: SSH_S_IFREG, mtime: 1 })
+        .mockReturnValue({ size: shrank ? 2 : 5, permissions: SSH_S_IFREG, mtime: 2 }),
+      openFile: vi.fn().mockResolvedValue(Uint8Array.of(SSH_FXP_HANDLE)),
+      readFile: vi.fn().mockResolvedValueOnce(dataResponse(bytes)).mockResolvedValue(Uint8Array.of(SSH_FXP_STATUS)),
+      parseDataResponse: vi.fn(() => bytes),
+      parseStatusResponse: vi.fn(() => ({ code: SSH_FX_EOF })),
+    });
+    await handler.editReadFile('/log', 'read-short');
+    if (!shrank) {
+      expect(sentTypes(sendJSON)).toEqual(['sftp_error']);
+      expect(sendBinary).not.toHaveBeenCalled();
+      return;
+    }
+    expect(sentTypes(sendJSON)).toEqual(['sftp_edit_start', 'sftp_edit_done']);
+    expect(sendBinary).toHaveBeenCalledExactlyOnceWith(bytes);
+    for (const [frame] of sendJSON.mock.calls) {
+      expect(frame).toMatchObject({ path: '/log', size: bytes.length, mtime: 1, requestId: 'read-short' });
+    }
   });
 
   it('读通道异常时以 edit 操作上报且不发送半截报文', async () => {

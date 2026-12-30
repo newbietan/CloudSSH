@@ -166,6 +166,34 @@ describe('consumed one-time shares converge on connection failure', () => {
     expect((await f.consume({ adminOwner: '123', adminRevision: revision })).status).toBe(200);
   });
 
+  it.each([
+    ['active', 'closed'], ['revoked', 'revoked'], ['expired', 'expired'], ['past deadline', 'expired'],
+  ])('only the consumed session can fail setup once (%s)', async (status, expected) => {
+    let config: () => unknown;
+    const f = await fixture(async () => Response.json(config()));
+    config = f.config;
+    const fail = (sessionName: string, phase: string) => f.instance.fetch(
+      new Request('http://internal/internal/session/closed', {
+        method: 'POST', body: JSON.stringify({ normal: false, sessionName, phase }),
+      })
+    );
+    await fail('session-1', 'forward');
+    expect((await f.consume()).ok).toBe(true);
+    await fail('other-session', 'forward');
+    expect(f.share.status).toBe('active');
+    if (status === 'past deadline') f.share.session_expires_at = Date.now() - 1;
+    else f.share.status = status;
+    await fail('session-1', 'dial');
+    await fail('session-1', 'forward');
+    expect(f.share.status).toBe(expected);
+    expect(f.updates.map(update => update.status)).toEqual(
+      status === expected ? ['active'] : ['active', expected]
+    );
+    expect(f.events.filter(event => event.type === 'session.connection_failed')).toEqual(
+      expected === 'closed' ? [{ type: 'session.connection_failed', details: JSON.stringify({ phase: 'dial' }) }] : []
+    );
+  });
+
   it('valid setup delivers config once and remains active', async () => {
     let config: () => unknown;
     const f = await fixture(async () => Response.json(config()));

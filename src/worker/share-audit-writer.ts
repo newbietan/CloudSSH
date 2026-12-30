@@ -56,6 +56,7 @@ export class ShareAuditWriter {
   recordTerminalOutput(data: Uint8Array): void {
     if (
       !this.started ||
+      this.closed ||
       this.options.sessionPolicy?.source !== 'share' ||
       data.length === 0
     ) {
@@ -116,6 +117,7 @@ export class ShareAuditWriter {
     const policy = this.options.sessionPolicy;
     if (policy?.source !== 'share' || !this.options.env?.SSH_SHARE || this.closed) return;
     this.closed = true;
+    this.shareAuditBuffer += this.auditTextDecoder.decode();
     this.runBackground(
       this.flushTerminalOutput().finally(async () => {
         try {
@@ -148,6 +150,7 @@ export class ShareAuditWriter {
       clearTimeout(this.shareAuditFlushTimer);
       this.shareAuditFlushTimer = null;
     }
-    this.shareAuditBuffer = '';
+    // notifySessionClosed 的最后一次刷新可能仍在等待前一批写入。
+    if (!this.closed) this.shareAuditBuffer = '';
   }
 }

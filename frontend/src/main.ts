@@ -221,6 +221,7 @@ function validateWsUrl(wsUrl: string): boolean {
   try {
     const url = new URL(wsUrl);
     if (url.protocol !== 'wss:' && url.protocol !== 'ws:') return false;
+    if (url.pathname !== '/api/ssh') return false;
     return (
       url.origin === window.location.origin ||
       url.origin === window.location.origin.replace(/^http/, 'ws')
@@ -243,7 +244,7 @@ function initTerminalTab(): void {
     errorDiv.style.padding = '2em';
     errorDiv.style.fontFamily = 'monospace';
     errorDiv.textContent = t('terminal.invalidUrl');
-    document.body.replaceChildren(errorDiv);
+    document.getElementById('app')!.replaceChildren(errorDiv);
     return;
   }
 

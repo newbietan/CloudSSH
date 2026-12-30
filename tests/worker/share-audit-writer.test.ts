@@ -79,6 +79,36 @@ describe('ShareAuditWriter 分享会话审计器', () => {
     }
   });
 
+  it('关闭后立即 dispose 也会等待在途刷新、尾部输出和解码器残片，再通知关闭一次', async () => {
+    const pending: Promise<unknown>[] = [];
+    const events: unknown[] = [];
+    let release!: () => void;
+    const firstWrite = new Promise<void>((resolve) => { release = resolve; });
+    const fetch = async (request: Request) => {
+      const body = await request.json<{ details?: { text: string }; normal?: boolean }>();
+      events.push(request.url.endsWith('/session/closed') ? body.normal : body.details?.text);
+      if (events.length === 1) await firstWrite;
+      return new Response(null, { status: 204 });
+    };
+    const writer = new ShareAuditWriter({
+      env: { SSH_SHARE: { idFromName: () => 'id', get: () => ({ fetch }) } } as never,
+      sessionPolicy: { source: 'share', shareRef: 'ref' } as never,
+      waitUntil: (work) => pending.push(work),
+    });
+    writer.start();
+    const head = 'A'.repeat(SHARE_AUDIT_FLUSH_CHARS);
+    writer.recordTerminalOutput(new TextEncoder().encode(head));
+    await vi.waitFor(() => expect(events).toEqual([head]));
+    writer.recordTerminalOutput(new TextEncoder().encode('尾部字').slice(0, -1));
+    writer.notifySessionClosed(true);
+    writer.dispose();
+    writer.notifySessionClosed(false);
+    writer.recordTerminalOutput(new TextEncoder().encode('late'));
+    release();
+    await Promise.all(pending);
+    expect(events).toEqual([head, '尾部�', true]);
+  });
+
   it('审计写入失败时触发致命错误回调', async () => {
     const onFatalFailure = vi.fn();
     const fetchFn = vi.fn(async () => ({ ok: false } as any));

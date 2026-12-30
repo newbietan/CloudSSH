@@ -381,7 +381,7 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
       const stub = makeDOStub(() => Response.json({ githubId: '-2' }));
       const route = await getAccessUserRouteKey('user@example.com');
       const env = makeEnv({ GITHUB_CLIENT_ID: 'client', GITHUB_CLIENT_SECRET: 'secret', userDbStub: stub });
-      const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh?token=${route}:secret`, {
+      const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh?token=${route}:${crypto.randomUUID()}`, {
         headers: { Origin: 'https://cloudssh.local', Upgrade: 'websocket' },
       }), env);
       expect(res.status).toBe(403);
@@ -423,7 +423,7 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
         expect(new URL(req.url).pathname).toBe('/internal/access-user');
         return Response.json({ id: 1, github_id: -2, username: 'alice@example.com' });
       });
-      const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh?token=${route}:secret`, {
+      const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh?token=${route}:${crypto.randomUUID()}`, {
         headers: { Origin: 'https://cloudssh.local', Upgrade: 'websocket' },
       }), makeEnv({ userDbStub: stub }), accessContext('alice@example.com'));
       expect(res.status).toBe(403);
@@ -431,7 +431,7 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
     });
 
     it('fails closed for direct and resume SSH when Access is required but not verified', async () => {
-      for (const query of ['', '?session=s&resume_token=r']) {
+      for (const query of ['', `?session=session:1:${crypto.randomUUID()}&resume_token=${'a'.repeat(64)}`]) {
         const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh${query}`, {
           headers: { Origin: 'https://cloudssh.local', Upgrade: 'websocket' },
         }), makeEnv({ CF_ACCESS: 'true' }));
@@ -473,6 +473,8 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
       expect(isConnectTokenRouteAllowed('github', '123')).toBe(true);
       expect(isConnectTokenRouteAllowed('github', route)).toBe(false);
       expect(isConnectTokenRouteAllowed('anonymous', '-1')).toBe(false);
+      expect(isConnectTokenRouteAllowed('anonymous', '123')).toBe(false);
+      expect(connectTokenRouteKey(`123:ag1.${'a'.repeat(64)}.${crypto.randomUUID()}`)).toBe('123');
       expect(connectTokenRouteKey('arbitrary:token')).toBeNull();
       expect(connectTokenRouteKey('123:token:extra')).toBeNull();
     });

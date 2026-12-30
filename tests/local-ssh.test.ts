@@ -1540,6 +1540,18 @@ describe('RouteQuality', () => {
     expect(quality.prefer('a')).toBe(false);
   });
 
+  it('resets once for a paired path change and keeps the local baseline after an edge-only change', () => {
+    expect(quality.observePath('local', 'L1')).toBe(false);
+    expect(quality.observePath('edge', 'E1')).toBe(false);
+    wins();
+    expect(quality.observePath('local', 'L2')).toBe(true);
+    expect(quality.prefer('a')).toBe(false);
+    expect(quality.observePath('edge', 'E2')).toBe(false);
+    expect(quality.observePath('local', 'L2')).toBe(false);
+    expect(quality.observePath('edge', 'E3')).toBe(true);
+    expect(quality.observePath('local', 'L3')).toBe(true);
+  });
+
   it('expires old probes independently of RTT and invalidates removed or offline routes', () => {
     wins();
     vi.stubGlobal('navigator', { onLine: false });

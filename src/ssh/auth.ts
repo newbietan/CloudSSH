@@ -840,8 +840,12 @@ export class SSHAuth {
     if (po + privKeyLen > privSection.length) throw new Error('私钥格式损坏：privKey 越界');
     const privKeyRaw = privSection.slice(po, po + privKeyLen);
 
-    // OpenSSH 格式自带公钥点，直接透传给共享构建器
-    return SSHAuth.parsedKeyFromEcComponents(namedCurve, privKeyRaw, pubKeyRaw);
+    // OpenSSH 用有符号 mpint，转成 RFC 5915 无符号标量前只去掉合法的符号填充。
+    if ((privKeyRaw[0] & 0x80) !== 0 || (privKeyRaw[0] === 0 && !(privKeyRaw[1] & 0x80))) {
+      throw new Error('私钥格式损坏：ECDSA mpint 无效');
+    }
+    const scalar = privKeyRaw[0] === 0 ? privKeyRaw.subarray(1) : privKeyRaw;
+    return SSHAuth.parsedKeyFromEcComponents(namedCurve, scalar, pubKeyRaw);
   }
 
   /**
@@ -887,7 +891,7 @@ export class SSHAuth {
           ? ECDSA_P384_ALGO
           : ECDSA_P521_ALGO;
     const sshCurve = namedCurve.replace('P-', 'nistp');
-    const pkcs8 = SSHAuth.buildECDSAPKCS8(namedCurve, privateKeyBytes);
+    const pkcs8 = SSHAuth.buildECDSAPKCS8(namedCurve, privateKeyBytes, publicKeyHint);
 
     if (!publicKeyHint) {
       // 部分工具导出的私钥不含公钥点：导入后经 JWK 导出推导
@@ -1052,7 +1056,11 @@ export class SSHAuth {
   /**
    * Build PKCS#8 DER format for ECDSA private key.
    */
-  private static buildECDSAPKCS8(namedCurve: string, privateKey: Uint8Array): Uint8Array {
+  private static buildECDSAPKCS8(
+    namedCurve: EcNamedCurve,
+    privateKey: Uint8Array,
+    publicKey: Uint8Array | null
+  ): Uint8Array {
     let curveOid: Uint8Array;
     if (namedCurve === 'P-256') {
       curveOid = new Uint8Array([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
@@ -1064,10 +1072,32 @@ export class SSHAuth {
       throw new Error(`不支持的曲线: ${namedCurve}`);
     }
 
+    const width = namedCurve === 'P-256' ? 32 : namedCurve === 'P-384' ? 48 : 66;
+    if (privateKey.length > width || !privateKey.some(byte => byte !== 0)) {
+      throw new Error('ECDSA 私钥标量无效');
+    }
+    const scalar = new Uint8Array(width);
+    scalar.set(privateKey, width - privateKey.length);
+
+    // 对齐 WebCrypto 的 PKCS#8 导出：曲线仅写在外层 AlgorithmIdentifier。
+    // WebKit 不接受重复的 [0] 参数，也不能从缺失 [1] 的私钥推导公钥。
+    let point: Uint8Array = new Uint8Array();
+    if (publicKey !== null) {
+      if (publicKey.length !== 1 + 2 * width || publicKey[0] !== 0x04) {
+        throw new Error('ECDSA 非压缩公钥点无效');
+      }
+      const bits = concat(
+        Uint8Array.of(0x03),
+        SSHAuth.encodeDERLength(1 + publicKey.length),
+        Uint8Array.of(0),
+        publicKey
+      );
+      point = concat(Uint8Array.of(0xa1), SSHAuth.encodeDERLength(bits.length), bits);
+    }
     const ecVersion = SSHAuth.buildDERInteger(new Uint8Array([1]));
-    const ecPrivKeyOctet = SSHAuth.buildDEROctetString(privateKey);
-    const parameters = new Uint8Array([0xa0, curveOid.length, ...curveOid]);
-    const ecPrivateKey = SSHAuth.buildDERSequence(concat(ecVersion, ecPrivKeyOctet, parameters));
+    const ecPrivateKey = SSHAuth.buildDERSequence(
+      concat(ecVersion, SSHAuth.buildDEROctetString(scalar), point)
+    );
 
     const ecOid = new Uint8Array([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
     const algoSeq = SSHAuth.buildDERSequence(concat(ecOid, curveOid));
