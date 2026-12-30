@@ -28,7 +28,8 @@ const stylePresets = readObjectLiteral(themeSource, 'export const UI_STYLE_PRESE
 const builtInAppearances = readObjectLiteral(themeSource, 'export const BUILT_IN_APPEARANCE:');
 const colorSchemes = readObjectLiteral(themeSource, 'const COLOR_SCHEMES:');
 const builtInBackgrounds = readObjectLiteral(themeSource, 'export const BUILT_IN_BACKGROUND:');
-const builtInEffects = readObjectLiteral(themeSource, 'export const BUILT_IN_EFFECTS:');
+const themeSchema = fs.readFileSync(path.join(rootDir, 'src', 'theme-schema.ts'), 'utf8');
+const builtInEffects = readObjectLiteral(themeSchema, 'export const BUILT_IN_EFFECTS:');
 const builtInTypography = readObjectLiteral(themeSource, 'export const BUILT_IN_TYPOGRAPHY:');
 const labels = {
   'standard-dark': 'Standard Dark',

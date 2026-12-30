@@ -45,6 +45,91 @@ async function state(page: Page, overrides: Record<string, unknown> = {}) {
   }, overrides);
 }
 
+test('只允许编辑后端保留的轮次，拒绝不清空历史，错过确认帧可用同步快照提交', async ({ page }) => {
+  await mount(page);
+  const users = page.locator('.agent-message.agent-user');
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__recovery;
+    for (let i = 0; i < 3; i++) {
+      panel.sendMessage(`问题 ${i}`);
+      const run = { requestId: sent.at(-1).requestId, runId: i + 1 };
+      panel.handleAgentFrame({ ...run, subType: 'run_start' });
+      panel.handleAgentFrame({ ...run, subType: 'context_status', userIndex: i, earliestEditableTurn: 0 });
+      panel.handleAgentFrame({ ...run, subType: 'response', content: `回答 ${i}` });
+      if (i !== 2) panel.handleAgentFrame({ ...run, subType: 'run_end', outcome: 'completed' });
+    }
+    const requestId = sent.at(-1).requestId;
+    panel.handleAgentFrame({ subType: 'context_status', requestId: 'stale', earliestEditableTurn: 9 });
+    panel.handleAgentFrame({ subType: 'context_status', requestId, compacted: true, earliestEditableTurn: 1 });
+  });
+  await expect(users.nth(0).locator('.agent-user-edit-btn')).toHaveCount(0);
+  await expect(users.nth(1).locator('.agent-user-edit-btn')).toHaveCount(1);
+  const draft = () => page.evaluate(() => localStorage.getItem('cloudssh_agent_draft_42_1'));
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__recovery;
+    panel.handleAgentFrame({ subType: 'run_end', requestId: sent.at(-1).requestId,
+      runId: 3, outcome: 'stopped', earliestEditableTurn: 1 });
+  });
+  const original = await draft();
+  expect(original).toContain('回答 2');
+  await users.nth(1).locator('.agent-user-edit-btn').press('Enter');
+  const editor = users.nth(1).locator('textarea');
+  await editor.fill('修改后的问题');
+  await editor.press('Enter');
+  // 服务端预检期间编辑控件锁定，按 Esc/取消不能撤销在途编辑导致稍后误清历史。
+  await expect(editor).toBeDisabled();
+  await expect(users.nth(1).locator('.agent-user-edit-cancel')).toBeDisabled();
+  await page.evaluate(() => {
+    const { panel, sent } = (window as any).__recovery;
+    const run = { requestId: sent.at(-1).requestId, runId: 4 };
+    panel.handleAgentFrame({ ...run, subType: 'run_start' });
+    panel.handleAgentFrame({ ...run, subType: 'error', code: 'responses_history' });
+    panel.handleAgentFrame({ ...run, subType: 'run_end', outcome: 'failed', earliestEditableTurn: 2 });
+  });
+  await expect(editor).toBeEnabled();
+  await expect(users.nth(1).locator('.agent-user-edit-cancel')).toBeEnabled();
+  await expect(editor).toHaveValue('修改后的问题');
+  await expect(users.nth(1).locator('.agent-user-edit-save')).toBeDisabled();
+  await editor.press('Enter');
+  expect(await draft()).toBe(original);
+  await expect(page.locator('#agent-messages')).toContainText('回答 2');
+  await users.nth(1).locator('.agent-user-edit-cancel').click();
+  await expect(users.nth(1).locator('.agent-user-edit-btn')).toHaveCount(0);
+  // 断线重连后经 agent_sync 收到被拒的内联编辑，同样不得污染本地草稿或锁死编辑器。
+  await users.nth(2).locator('.agent-user-edit-btn').press('Enter');
+  await users.nth(2).locator('textarea').fill('同步被拒');
+  await users.nth(2).locator('textarea').press('Enter');
+  const rejectedReqId = await page.evaluate(() => {
+    const { panel, sent } = (window as any).__recovery;
+    const id = sent.at(-1).requestId;
+    panel.suspendConnection();
+    panel.resumeConnection();
+    return id;
+  });
+  await state(page, {
+    requestId: rejectedReqId, runId: 5, phase: 'idle', outcome: 'failed',
+    errorCode: 'responses_history', earliestEditableTurn: 2,
+  });
+  expect(await draft()).toBe(original);
+  await expect(users.nth(2).locator('textarea')).toBeEnabled();
+  await users.nth(2).locator('textarea').fill('重试');
+  await users.nth(2).locator('textarea').press('Enter');
+  const requestId = await page.evaluate(() => {
+    const { panel, sent } = (window as any).__recovery;
+    const requestId = sent.at(-1).requestId;
+    panel.suspendConnection();
+    panel.resumeConnection();
+    return requestId;
+  });
+  await state(page, { requestId, runId: 6, userIndex: 2, earliestEditableTurn: 3 });
+  await expect(users.nth(2)).toContainText('重试');
+  await expect(page.locator('#agent-messages')).not.toContainText('回答 2');
+  await expect(users.locator('.agent-user-edit-btn')).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__recovery.sent
+    .filter((f: any) => f.type === 'agent_start').map((f: any) => f.userIndex ?? null)))
+    .toEqual([null, null, null, 1, 2, 2]);
+});
+
 test('短线恢复以服务端缓存统计和流式快照为准，连续重连忽略旧同步且任务结束后可继续', async ({ page }) => {
   await mount(page);
   await page.evaluate(() => {
@@ -368,6 +453,7 @@ test('远端关闭 (1011) 后新会话交接对话/步骤与续接上下文，�
     const { newPanel, sent } = (window as any).__recovery;
     const reqId = sent.at(-1).requestId;
     newPanel.handleAgentFrame({ subType: 'run_start', runId: 1, requestId: reqId });
+    newPanel.handleAgentFrame({ subType: 'context_status', runId: 1, requestId: reqId, userIndex: 0 });
     newPanel.handleAgentFrame({ subType: 'stream_end', runId: 1, requestId: reqId, content: '已接续执行测速。' });
     newPanel.handleAgentFrame({ subType: 'run_end', runId: 1, requestId: reqId, outcome: 'completed' });
   });
@@ -388,6 +474,7 @@ test('远端关闭 (1011) 后新会话交接对话/步骤与续接上下文，�
     const { newPanel, sent, tab } = (window as any).__recovery;
     const reqId = sent.at(-1).requestId;
     newPanel.handleAgentFrame({ subType: 'run_start', runId: 2, requestId: reqId });
+    newPanel.handleAgentFrame({ subType: 'context_status', runId: 2, requestId: reqId, userIndex: 0 });
     newPanel.handleAgentFrame({ subType: 'stream_end', runId: 2, requestId: reqId, content: '测速完成。' });
     newPanel.handleAgentFrame({ subType: 'run_end', runId: 2, requestId: reqId, outcome: 'completed' });
     tab.terminal.onSessionClosed(new CloseEvent('close', { code: 1011 }), true);

@@ -701,6 +701,21 @@ describe('UserDBDO SSH Credential Library', () => {
     }
   );
 
+  it('evicts the oldest issued session before a recent short-lived pending login at the cap', async () => {
+    const { database, pending, upgrade, route } = await routeFixture();
+    const oldest = await pending();
+    expect((await upgrade(oldest.loginToken)).status).toBe(204);
+    expect(vi.mocked(openRouteLogin).mock.lastCall![3]()).toBe(true);
+    const fill = database.prepare(`INSERT INTO ssh_route_sessions
+      SELECT ?,user_id,grant_id,owner,session_id,expires FROM ssh_route_sessions WHERE id=?`);
+    for (let i = 0; i < 126; i++) fill.run(`active-${i}`, oldest.agentToken);
+    const recent = await pending();
+    await pending();
+    expect(database.prepare('SELECT COUNT(*) AS n FROM ssh_route_sessions').get()).toEqual({ n: 128 });
+    expect((await upgrade(recent.loginToken)).status).toBe(204);
+    expect((await route({ action: 'agent', agentToken: oldest.agentToken })).status).toBe(403);
+  });
+
   it('bounds concurrent tickets and expires measurement, dial and login capabilities across restart', async () => {
     const { database, reopen, route, measure, dial, ticket, attest, proof, pending, upgrade } = await routeFixture();
     const path = { ip: '203.0.113.17', colo: 'HKG' };

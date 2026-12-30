@@ -3,16 +3,20 @@ import {
   normalizeTerminalSize,
   SESSION_GRACE_PERIOD_MS,
   type SSHConnectionConfig,
+  type SSHSessionPolicy,
   type TerminalSize,
 } from '../types';
 import {
   buildResumeChallengeMessage,
   RESUME_CHALLENGE_MAX_CLOCK_SKEW_MS,
 } from '../share-resume-schema';
+import { isHostKeyFingerprint } from '../known-hosts-schema';
+import { normalizeHostKeyType } from '../ssh/algorithms';
 import { isRestrictedTcpPort } from '../tcp-port-policy';
 import { LocalAgentSession } from './agent/local-agent-session';
 import { checkHostResolved } from './dns-check';
 import { handleRouteMeasure, ROUTE_MEASURE_PATH } from './route-measure';
+import { notifyShareConnectionFailure } from './share-do';
 import { SSHSession, terminalPong } from './ssh-session';
 import { isValidTunnelHostname, TunnelWebSocketStream } from './tunnel-stream';
 
@@ -49,6 +53,74 @@ function isBlockedHost(host: string): boolean {
   return false;
 }
 
+// 与匿名设备表单的凭据字节上限一致；解析前另限 JSON 总长度（含转义）。
+const MAX_ANONYMOUS_CREDENTIAL_BYTES = 256 * 1024;
+const MAX_ANONYMOUS_MESSAGE_LENGTH = 2 * 1024 * 1024;
+const MAX_RESUME_NONCES = 256;
+const encoder = new TextEncoder();
+
+function validCredential(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_ANONYMOUS_CREDENTIAL_BYTES &&
+    encoder.encode(value).byteLength <= MAX_ANONYMOUS_CREDENTIAL_BYTES;
+}
+
+function anonymousConfig(value: unknown): SSHConnectionConfig | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const input = value as Partial<SSHConnectionConfig>;
+  const {
+    username, port, password, privateKey, certificate, authMethod, transportType,
+    cfTunnelHost, cfAccessClientId, cfAccessClientSecret, expectedFingerprint,
+    expectedHostKeyType, verifyLegacyRsa, cols, rows,
+  } = input;
+  if (transportType !== undefined && transportType !== 'direct' && transportType !== 'cf_tunnel') {
+    return null;
+  }
+  const host = transportType === 'cf_tunnel' && (input.host === undefined || input.host === '')
+    ? cfTunnelHost : input.host;
+  if (typeof host !== 'string' || !host || host.length > 1024 || /[\s/?#@]/.test(host) ||
+      typeof username !== 'string' || username.length > 1024 || !username.trim() ||
+      typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 ||
+      (cfTunnelHost !== undefined && (typeof cfTunnelHost !== 'string' || cfTunnelHost.length > 1024)) ||
+      (expectedFingerprint !== undefined && !isHostKeyFingerprint(expectedFingerprint)) ||
+      (expectedHostKeyType !== undefined && !normalizeHostKeyType(expectedHostKeyType)) ||
+      (verifyLegacyRsa !== undefined && typeof verifyLegacyRsa !== 'boolean')) return null;
+  for (const header of [cfAccessClientId, cfAccessClientSecret]) {
+    if (header === undefined) continue;
+    if (typeof header !== 'string' || header.length > 4096 || /[\r\n\0]/.test(header)) return null;
+  }
+  for (const secret of [password, privateKey, certificate]) {
+    if (secret !== undefined && !validCredential(secret)) return null;
+  }
+  if (authMethod === 'publickey') {
+    if (!privateKey?.trim()) return null;
+  } else if (authMethod === undefined || authMethod === 'password') {
+    if (password === undefined) return null; // 显式空字符串是合法密码。
+  } else if (authMethod !== 'none') {
+    return null;
+  }
+  if ((cols !== undefined && (typeof cols !== 'number' || !Number.isFinite(cols))) ||
+      (rows !== undefined && (typeof rows !== 'number' || !Number.isFinite(rows)))) {
+    return null;
+  }
+  // 极小视口（如手机横屏弹键盘）可能低于 10×5；保留类型校验，越界数值与其他路径一致回退 80×24。
+  const size = normalizeTerminalSize(cols, rows);
+
+  // 白名单重建，绝不转发客户端指定的账户、服务器元数据、跳板或分享策略。
+  return {
+    host, port, username, authMethod, password: authMethod === 'none' ? '' : password ?? '',
+    ...(authMethod === 'publickey' ? { privateKey, certificate } : {}),
+    transportType, cfTunnelHost, cfAccessClientId, cfAccessClientSecret,
+    expectedFingerprint, expectedHostKeyType, verifyLegacyRsa, ...size,
+  };
+}
+
+interface PendingDial {
+  controller: AbortController;
+  policy?: SSHSessionPolicy;
+  sessionName?: string;
+  transport?: { close(): void | Promise<void> };
+}
+
 interface DetachedSessionRecord {
   sessionId: string;
   resumeToken: string;
@@ -60,8 +132,6 @@ interface DetachedSessionRecord {
   sftpAttachUrl?: string;
   /** 认领时绑定的设备公钥（SPKI base64url）；存在时恢复必须通过挑战验签。 */
   devicePubKey?: string;
-  /** 本 detached 周期内已消费的挑战 nonce，防重放；记录销毁时一并丢弃。 */
-  usedNonces: Set<string>;
   /** 上一代 resume token：容忍轮换帧在弱网下丢失后的客户端重试。 */
   previousResumeToken?: string;
 }
@@ -82,12 +152,10 @@ function resumeReject(status: number, error: string): Response {
   });
 }
 
-const resumeTokenEncoder = new TextEncoder();
-
 function resumeTokenMatches(expected: string, supplied: string): boolean {
   if (expected.length !== supplied.length) return false;
-  const a = resumeTokenEncoder.encode(expected);
-  const b = resumeTokenEncoder.encode(supplied);
+  const a = encoder.encode(expected);
+  const b = encoder.encode(supplied);
   if (a.length !== b.length) return false;
   if (typeof crypto.subtle.timingSafeEqual === 'function') return crypto.subtle.timingSafeEqual(a, b);
   // Some local WebCrypto providers do not implement the Workers extension.
@@ -100,6 +168,9 @@ export class SSHSessionDO {
   private state: DurableObjectState;
   private env: Env;
   private sessions: Map<WebSocket, SSHSession> = new Map();
+  private pendingDials = new Map<WebSocket, PendingDial>();
+  /** 按 SSH 会话而非单次断线保存，旧 token 重试时也必须使用新挑战。 */
+  private resumeNonces = new WeakMap<SSHSession, Map<string, number>>();
   private sessionChains: Map<WebSocket, SSHSession[]> = new Map();
   private sftpSessions: Map<WebSocket, SSHSession> = new Map();
   private sftpAttachTokens: Map<string, SSHSession> = new Map();
@@ -146,15 +217,21 @@ export class SSHSessionDO {
       const body = await request.json<{ shareId?: string }>();
       if (!body.shareId) return new Response('Invalid share', { status: 400 });
       let revoked = false;
-      for (const [ws, session] of this.sessions) {
-        if (!session.belongsToShare(body.shareId)) continue;
+      const revoke = (ws: WebSocket) => {
         revoked = true;
-        session.close(true);
+        // 不依赖稍后到达的 close 事件；此刻立即作废拨号、跳板和附件。
+        void this.webSocketClose(ws, 1000, 'Shared session revoked', true);
         try {
           ws.close(1000, 'Shared session revoked');
         } catch {
           /* 客户端连接可能已关闭 */
         }
+      };
+      for (const [ws, dial] of this.pendingDials) {
+        if (dial.policy?.shareId === body.shareId) revoke(ws);
+      }
+      for (const [ws, session] of this.sessions) {
+        if (session.belongsToShare(body.shareId)) revoke(ws);
       }
       // 撤销必须同时覆盖断线保持期：detached 会话不在 this.sessions 中，
       // 若不在此处销毁，撤销后仍可在宽限期内凭旧凭据恢复。
@@ -257,22 +334,12 @@ export class SSHSessionDO {
 
     if (prefilledConfig) {
       server.serializeAttachment({ state: 'prefilled' });
-      queueMicrotask(async () => {
-        try {
-          await this.initSSHSession(server, prefilledConfig!, attachToken, sessionName);
-        } catch (e) {
-          const errMsg = e instanceof Error ? e.message : String(e);
-          try {
-            server.send(JSON.stringify({ type: 'error', message: `连接失败: ${errMsg}` }));
-            server.close(1011, 'SSH connection failed');
-          } catch (e) {
-            console.error('Failed to notify client of connection error:', e);
-          }
-        }
-      });
+      // 首个 await 前登记拨号，以便 close / revoke 可立即找到它。
+      void this.initSSHSession(server, prefilledConfig, attachToken, sessionName);
     } else {
       const timeout = setTimeout(() => {
         try {
+          server.serializeAttachment({ state: 'expired' });
           server.send(JSON.stringify({ type: 'error', message: 'Connection timeout' }));
           server.close(1011, 'Timeout');
         } catch (e) {
@@ -316,7 +383,7 @@ export class SSHSessionDO {
 
       const sftpSession = this.sftpSessions.get(ws);
       if (sftpSession) {
-        await sftpSession.handleSFTPWebSocketMessage(message);
+        await sftpSession.handleSFTPWebSocketMessage(message, ws);
         return;
       }
 
@@ -326,18 +393,20 @@ export class SSHSessionDO {
 
       let msg: any;
       try {
+        if (message.length > MAX_ANONYMOUS_MESSAGE_LENGTH) throw new Error('Message too large');
         msg = JSON.parse(message);
       } catch {
+        this.cancelDial(ws);
         ws.send(JSON.stringify({ type: 'error', message: 'Invalid credentials format' }));
         ws.close(1011, 'Invalid format');
         return;
       }
 
-      if (msg.type === 'resize') {
+      if (msg?.type === 'resize') {
         this.rememberTerminalSize(ws, msg.cols, msg.rows);
         return;
       }
-      if (msg.type === 'ping') {
+      if (msg?.type === 'ping') {
         ws.send(terminalPong(msg.id));
         return;
       }
@@ -345,6 +414,7 @@ export class SSHSessionDO {
       // Only an anonymous socket waiting for its first config can initiate SSH.
       // Consume the state before any await; resize/ping above remain valid while dialing.
       if (ws.deserializeAttachment()?.state !== 'waiting') {
+        this.cancelDial(ws);
         ws.close(1008, 'Unexpected SSH configuration');
         return;
       }
@@ -355,39 +425,11 @@ export class SSHSessionDO {
         this._pendingTimeouts.delete(ws);
       }
 
-      const config = msg as SSHConnectionConfig;
-      // Strip userId from client-supplied config (anonymous flow — userId only set via trusted token flow)
-      delete config.userId;
-      delete config.githubId;
-      delete config.adminSessionDigest;
-      // Jump chains are resolved only from authenticated saved-server tokens.
-      delete config.jumpHosts;
-      delete config.knownHostIdentity;
-      delete config.sessionPolicy;
-
-      if (config.transportType === 'cf_tunnel') {
-        if (!config.host && config.cfTunnelHost) {
-          config.host = config.cfTunnelHost;
-        }
-      }
-
-      // An explicit empty password is valid; missing/non-string credentials are not.
-      const hasCredentials =
-        config.authMethod === 'none' ||
-        (config.authMethod === 'publickey'
-          ? typeof config.privateKey === 'string' && config.privateKey.length > 0
-          : (config.authMethod === undefined || config.authMethod === 'password') &&
-            typeof config.password === 'string');
-      if (!config.host || !config.username || !hasCredentials) {
+      const config = anonymousConfig(msg);
+      if (!config) {
         ws.send(JSON.stringify({ type: 'error', message: 'Missing credentials' }));
         ws.close(1011, 'Invalid credentials');
         return;
-      }
-
-      if (config.authMethod === 'none') {
-        config.password = '';
-        delete config.privateKey;
-        delete config.certificate;
       }
 
       const pendingSessionName = this.pendingSessionNames.get(ws);
@@ -409,6 +451,7 @@ export class SSHSessionDO {
     _reason: string,
     wasClean: boolean
   ): Promise<void> {
+    this.cancelDial(ws);
     const session = this.sessions.get(ws);
     if (session) {
       const chain = this.sessionChains.get(ws) || [session];
@@ -438,7 +481,6 @@ export class SSHSessionDO {
           graceTimeout,
           sftpAttachUrl: session.getSFTPAttachUrl(),
           devicePubKey: this.sessionToDeviceKey.get(session),
-          usedNonces: new Set<string>(),
           previousResumeToken: this.sessionToPrevResumeToken.get(session),
         };
         this.detachedSessions.set(sessionId, record);
@@ -589,6 +631,7 @@ export class SSHSessionDO {
 
     queueMicrotask(async () => {
       try {
+        if (this.sessions.get(server) !== session) return;
         await session.reattachWebSocket(server, newSize, {
           resumeToken: nextToken,
           sftpAttachUrl: detached.sftpAttachUrl,
@@ -620,18 +663,25 @@ export class SSHSessionDO {
     if (!nonce || !/^[A-Za-z0-9]{16,128}$/.test(nonce)) {
       return { ok: false, reason: 'missing_nonce' };
     }
-    if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > RESUME_CHALLENGE_MAX_CLOCK_SKEW_MS) {
+    const now = Date.now();
+    if (!Number.isSafeInteger(ts) || Math.abs(now - ts) > RESUME_CHALLENGE_MAX_CLOCK_SKEW_MS) {
       return { ok: false, reason: 'timestamp_skew' };
     }
     if (!sig || !/^[A-Za-z0-9_-]{64,1024}$/.test(sig)) {
       return { ok: false, reason: 'missing_signature' };
     }
-    if (detached.usedNonces.has(nonce)) {
-      return { ok: false, reason: 'nonce_replayed' };
+    let used = this.resumeNonces.get(detached.session);
+    if (!used) {
+      used = new Map();
+      this.resumeNonces.set(detached.session, used);
     }
-    // 验签前先消费 nonce：handleResumeRequest 含异步段，并发请求可能
-    // 在验签间隙交错；预先占位保证同一 challenge 只能通过一次。
-    detached.usedNonces.add(nonce);
+    for (const [key, expiresAt] of used) {
+      if (now > expiresAt) used.delete(key);
+    }
+    if (used.has(nonce)) return { ok: false, reason: 'nonce_replayed' };
+    // 满额时拒绝，禁止驱逐仍在签名有效期内的记录；异步验签前即消费。
+    if (used.size >= MAX_RESUME_NONCES) return { ok: false, reason: 'nonce_limit' };
+    used.set(nonce, ts + RESUME_CHALLENGE_MAX_CLOCK_SKEW_MS);
 
     try {
       const publicKey = await crypto.subtle.importKey(
@@ -696,6 +746,7 @@ export class SSHSessionDO {
   }
 
   private forgetSessionCredentials(session: SSHSession): void {
+    this.resumeNonces.delete(session);
     this.sessionToSessionId.delete(session);
     this.sessionToResumeToken.delete(session);
     this.sessionToPrevResumeToken.delete(session);
@@ -717,6 +768,33 @@ export class SSHSessionDO {
     }
   }
 
+  private closeDialTransport(dial: PendingDial): void {
+    const transport = dial.transport;
+    dial.transport = undefined;
+    try {
+      void transport?.close()?.catch(() => {});
+    } catch {
+      /* 连接可能已由上游关闭。 */
+    }
+  }
+
+  private cancelDial(ws: WebSocket): void {
+    const dial = this.pendingDials.get(ws);
+    if (!dial) return;
+    this.pendingDials.delete(ws);
+    // 成功交接后拨号记录已移除，关闭与断线恢复只由 SSHSession 负责。
+    if (dial.policy?.source === 'share' && dial.sessionName) {
+      this.state.waitUntil(
+        notifyShareConnectionFailure(this.env, dial.policy.shareRef, dial.sessionName, 'dial')
+      );
+    }
+    dial.controller.abort();
+    this.closeDialTransport(dial);
+    const chain = this.sessionChains.get(ws);
+    this.sessionChains.delete(ws);
+    if (chain) for (const hop of [...chain].reverse()) hop.close();
+  }
+
   private async initSSHSession(
     ws: WebSocket,
     config: SSHConnectionConfig,
@@ -724,7 +802,17 @@ export class SSHSessionDO {
     sessionName?: string
   ): Promise<void> {
     const chainSessions: SSHSession[] = [];
+    const policy = config.sessionPolicy;
+    const dial: PendingDial = { controller: new AbortController(), policy, sessionName };
+    const { signal } = dial.controller;
+    this.pendingDials.set(ws, dial);
+    const checkDial = () => {
+      if (ws.readyState >= 2) this.cancelDial(ws);
+      signal.throwIfAborted();
+      if (policy && Date.now() >= policy.sessionExpiresAt) throw new Error('分享会话已过期');
+    };
     try {
+      checkDial();
       const isTunnel = config.transportType === 'cf_tunnel';
       const jumpHosts = config.jumpHosts || [];
       if (jumpHosts.length > 3) throw new Error('最多允许 3 级 SSH 跳转');
@@ -756,6 +844,7 @@ export class SSHSessionDO {
           throw new Error('禁止连接内网或保留地址 (SSRF 防护)');
         }
         const dnsCheck = await checkHostResolved(tunnelHost);
+        checkDial();
         if (dnsCheck.blocked) {
           throw new Error(dnsCheck.reason!);
         }
@@ -779,7 +868,7 @@ export class SSHSessionDO {
         try {
           // redirect: 'manual' 是必需项：默认 follow 会把 Zero Trust 的 302 跟随到
           // 登录页（使下方 3xx 诊断分支失效），并把 Service Token 转发给重定向目标。
-          resp = await fetch(tunnelUrl, { headers, redirect: 'manual' });
+          resp = await fetch(tunnelUrl, { headers, redirect: 'manual', signal });
         } catch (fetchErr) {
           const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
           throw new Error(`Cloudflare 隧道连接失败 (${tunnelHost}): ${msg}`);
@@ -813,7 +902,9 @@ export class SSHSessionDO {
           );
         }
 
+        dial.transport = tunnelWs;
         tunnelWs.accept();
+        checkDial();
         transport = new TunnelWebSocketStream(tunnelWs, (msg) => {
           if (debugMode) {
             try {
@@ -823,7 +914,9 @@ export class SSHSessionDO {
             }
           }
         });
+        dial.transport = transport;
         await transport.opened;
+        checkDial();
         latency = Date.now() - startTime;
       } else {
         const outer = jumpHosts[0] || config;
@@ -836,6 +929,7 @@ export class SSHSessionDO {
           throw new Error('禁止连接内网或保留地址 (SSRF 防护)');
         }
         const dnsCheck = await checkHostResolved(outer.host);
+        checkDial();
         if (dnsCheck.blocked) {
           throw new Error(dnsCheck.reason!);
         }
@@ -849,11 +943,20 @@ export class SSHSessionDO {
         }
 
         const { connect } = await import('cloudflare:sockets');
-        const hostname = outer.host.includes(':') ? `[${outer.host}]` : outer.host;
+        checkDial();
+        const host = outer.host.trim();
+        const hostname = host.includes(':') ? `[${host.replace(/^\[|\]$/g, '')}]` : host;
 
         const startTime = Date.now();
         transport = connect({ hostname, port: outer.port });
-        await transport.opened;
+        dial.transport = transport;
+        // TCP close 不保证未完成的 opened 会立即结算；避免取消后遗留未捕获拒绝。
+        void transport.opened.catch(() => {});
+        const stopped = new Promise<void>((resolve) => {
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        await Promise.race([transport.opened, stopped]);
+        checkDial();
         latency = Date.now() - startTime;
       }
 
@@ -904,16 +1007,22 @@ export class SSHSessionDO {
             waitUntil: (promise) => this.state.waitUntil(promise),
           }
         );
+        // 传输所有权已交给跳板；之后取消时由 hopSession.close 关闭底层流。
+        dial.transport = undefined;
         chainSessions.push(hopSession);
         this.sessionChains.set(ws, chainSessions);
         await hopSession.startHandshake();
+        checkDial();
         // startHandshake 仅发送版本串即返回；必须等认证完成进入 tunnel-ready 后
         // 才能 openDirectTcpip，否则跳板连接必现 "not ready for TCP forwarding"
         // （v1.11.0 重构误删此等待导致回归，PR #109 修复，见 #108）
         await hopSession.waitUntilAuthenticated();
+        checkDial();
 
         const destination = jumpHosts[index + 1] || config;
         transport = await hopSession.openDirectTcpip(destination.host, destination.port);
+        dial.transport = transport;
+        checkDial();
       }
 
       const finalConfig = { ...config, jumpHosts: undefined };
@@ -944,10 +1053,14 @@ export class SSHSessionDO {
           waitUntil: (promise) => this.state.waitUntil(promise),
           colo,
           onRttUpdated: (latestLatency, latestColo) => {
-            this.sessionBaselines.set(session, { latencyMs: latestLatency, colo: latestColo });
+            if (this.sessionToSessionId.has(session)) {
+              this.sessionBaselines.set(session, { latencyMs: latestLatency, colo: latestColo });
+            }
           },
         }
       );
+      dial.transport = undefined;
+      this.pendingDials.delete(ws);
       chainSessions.push(session);
       this.sessionChains.set(ws, chainSessions);
       this.sessions.set(ws, session);
@@ -998,14 +1111,22 @@ export class SSHSessionDO {
 
       await session.startHandshake();
     } catch (error) {
-      const failedSession = this.sessions.get(ws);
-      for (const session of [...chainSessions].reverse()) session.close();
-      if (failedSession) {
+      if (signal.aborted) {
+        // 被取消的 fetch / direct-tcpip 仍可能返回新的传输对象。
+        this.closeDialTransport(dial);
+        return;
+      }
+      if (this.pendingDials.has(ws)) {
+        this.cancelDial(ws);
+      } else {
+        const failedSession = this.sessions.get(ws);
+        if (!failedSession) return; // 握手等待期间已关闭或撤销。
+        for (const session of [...chainSessions].reverse()) session.close();
         this.deleteAttachTokensForSession(failedSession);
         this.forgetSessionCredentials(failedSession);
+        this.sessionChains.delete(ws);
+        this.sessions.delete(ws);
       }
-      this.sessionChains.delete(ws);
-      this.sessions.delete(ws);
       const errMsg = error instanceof Error ? error.message : String(error);
       const normalClose =
         typeof error === 'object' &&
@@ -1065,6 +1186,9 @@ export class SSHSessionDO {
   }
 
   private deleteAttachTokensForSession(session: SSHSession): void {
+    for (const [ws, attached] of this.sftpSessions) {
+      if (attached === session) this.sftpSessions.delete(ws);
+    }
     for (const [token, tokenSession] of this.sftpAttachTokens) {
       if (tokenSession === session) {
         this.sftpAttachTokens.delete(token);

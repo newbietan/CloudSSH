@@ -110,11 +110,11 @@ test('mobile menu keeps tab actions in viewport and supports rename, saved-serve
   await page.route('**/api/servers/7/connect', async route => {
     if (route.request().method() !== 'POST') return route.fallback();
     const url = new URL(page.url());
-    const wsUrl = `ws://${url.host}/mobile-clone-${connections.length + 1}`;
+    const wsUrl = `ws://${url.host}/api/ssh?token=mobile-clone-${connections.length + 1}`;
     connections.push(wsUrl);
     await route.fulfill({ json: { wsUrl } });
   });
-  await page.routeWebSocket('**/mobile-clone-*', socket => {
+  await page.routeWebSocket('**/api/ssh?token=mobile-clone-*', socket => {
     socket.onMessage(() => {});
   });
 

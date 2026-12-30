@@ -25,6 +25,9 @@ export function isValidTunnelHostname(host: string): boolean {
 // Conn.Read copies a whole message into it without retaining an oversized tail.
 // Cap the encrypted carrier message, NOT just the SSH channel data payload.
 const MAX_TUNNEL_WEBSOCKET_MESSAGE_BYTES = 16 * 1024;
+const MAX_TUNNEL_RECEIVE_BYTES = 8 * 1024 * 1024;
+// Also bound the number of pending frames when a peer produces many tiny messages.
+const receiveCost = (chunk: Uint8Array) => Math.max(512, chunk.byteLength);
 
 /**
  * A minimal Socket-compatible duplex byte stream backed by an outbound
@@ -69,6 +72,10 @@ export class TunnelWebSocketStream {
           return;
         }
         if (chunk.length > 0) {
+          if (receiveCost(chunk) > (this.controller.desiredSize ?? 0)) {
+            this.closeStream(new Error('Tunnel receive backlog exceeded'));
+            return;
+          }
           this.controller.enqueue(chunk);
         }
       } catch {
@@ -100,7 +107,7 @@ export class TunnelWebSocketStream {
       cancel: () => {
         this.close();
       },
-    });
+    }, { highWaterMark: MAX_TUNNEL_RECEIVE_BYTES, size: receiveCost });
 
     this.writable = new WritableStream<Uint8Array>({
       write: async (data) => {

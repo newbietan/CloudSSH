@@ -202,17 +202,44 @@ type resident struct {
 	note   func(string)
 }
 
+var errDeviceUnlinked = errors.New("device unlinked")
+
 func (r resident) loop(ctx context.Context) {
+	// Standby only dispatches invitations. Each desktop has its own control socket and lease;
+	// keep the single-desktop slot and lifetime across standby reconnects.
+	desktops, cancel := context.WithCancel(ctx)
+	var jobs sync.WaitGroup
+	var active atomic.Bool
+	defer func() { cancel(); jobs.Wait() }()
+	connect := func(proof string, port int) {
+		if !active.CompareAndSwap(false, true) {
+			return
+		}
+		jobs.Add(1)
+		go func() {
+			defer jobs.Done()
+			defer active.Store(false)
+			peer, err := dialControl(desktops, r.client, r.id, "attach", protocol, proof, "", "")
+			if err != nil {
+				r.note("Desktop did not start (signaling_attach)")
+				return
+			}
+			dial := func(ctx context.Context) (net.Conn, error) { return r.dial(ctx, port) }
+			r.note("Desktop ended (" + desktopEndReason(run(desktops, peer, r.ice, dial, r.note)) + ")")
+		}()
+	}
+
 	backoff := time.Second
 	var lastFailure string
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := r.listen(ctx)
+		err := r.listen(ctx, connect)
 		if ctx.Err() != nil {
 			return
 		}
 		var rejected machineStatus
-		if errors.As(err, &rejected) && rejected.action == "challenge" && rejected.code == http.StatusGone {
+		if err == errDeviceUnlinked || (errors.As(err, &rejected) && rejected.action == "challenge" && rejected.code == http.StatusGone) {
+			cancel()
 			r.note("Device identity was removed or enrollment expired. Uninstall and set up again.")
 			<-ctx.Done() // Keep the service stoppable without polling a revoked binding.
 			return
@@ -235,7 +262,7 @@ func (r resident) loop(ctx context.Context) {
 	}
 }
 
-func (r resident) listen(parent context.Context) error {
+func (r resident) listen(parent context.Context, connect func(string, int)) error {
 	var c struct {
 		Challenge string `json:"challenge"`
 	}
@@ -253,12 +280,10 @@ func (r resident) listen(parent context.Context) error {
 	defer ws.CloseNow()
 	ws.SetReadLimit(256)
 	ctx, stop := context.WithCancel(parent)
-	var jobs sync.WaitGroup
-	defer func() { stop(); jobs.Wait() }()
-	var active atomic.Bool
-	jobs.Add(1)
+	heartbeatDone := make(chan struct{})
+	defer func() { stop(); <-heartbeatDone }()
 	go func() {
-		defer jobs.Done()
+		defer close(heartbeatDone)
 		timer := time.NewTicker(15 * time.Second)
 		defer timer.Stop()
 		for {
@@ -282,6 +307,11 @@ func (r resident) listen(parent context.Context) error {
 		kind, raw, err := ws.Read(readCtx)
 		end()
 		if err != nil {
+			// The server also sends 1000 for standby replacement, which is not an unlink.
+			var closed websocket.CloseError
+			if errors.As(err, &closed) && closed.Code == websocket.StatusNormalClosure && closed.Reason == "device_unlinked" {
+				return errDeviceUnlinked
+			}
 			return errors.New("standby disconnected")
 		}
 		if kind != websocket.MessageText {
@@ -299,21 +329,7 @@ func (r resident) listen(parent context.Context) error {
 			m.Port < 0 || m.Port > 65535 {
 			return errors.New("invalid standby message")
 		}
-		if !active.CompareAndSwap(false, true) {
-			continue
-		}
-		jobs.Add(1)
-		go func(proof string, port int) {
-			defer jobs.Done()
-			defer active.Store(false)
-			peer, err := dialControl(ctx, r.client, r.id, "attach", protocol, proof, "", "")
-			if err != nil {
-				r.note("Desktop did not start (signaling_attach)")
-				return
-			}
-			dial := func(ctx context.Context) (net.Conn, error) { return r.dial(ctx, port) }
-			r.note("Desktop ended (" + desktopEndReason(run(ctx, peer, r.ice, dial, r.note)) + ")")
-		}(m.Proof, m.Port)
+		connect(m.Proof, m.Port)
 	}
 }
 

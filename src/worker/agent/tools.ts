@@ -5,6 +5,9 @@ function tool(name: string, description: string, properties: Record<string, Tool
     parameters: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false } };
 }
 
+const SERVICE_ACTIONS = ['status', 'start', 'stop', 'restart', 'enable', 'disable'];
+const DOCKER_ACTIONS = ['ps', 'logs', 'inspect', 'images', 'stop', 'rm', 'rmi', 'restart'];
+
 export const AGENT_TOOLS: ToolDefinition[] = [
   tool('execute_command', '通过 SSH exec channel 执行一条命令，返回 stdout、stderr、exit_code。', {
     command: { type: 'string', description: '要执行的一条 shell 命令' },
@@ -19,13 +22,13 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   }),
   tool('list_processes', '列出内存占用最高的前 30 个进程。', {}),
   tool('service_manage', '管理 systemd 服务，危险操作仍由工具层检查和确认。', {
-    action: { type: 'string', description: '操作', enum: ['status', 'start', 'stop', 'restart', 'enable', 'disable'] },
+    action: { type: 'string', description: '操作', enum: SERVICE_ACTIONS },
     service: { type: 'string', description: '服务名' },
   }),
-  tool('docker_manage', '管理 Docker；日志有界，不允许 follow，删除和停止需要确认。', {
-    action: { type: 'string', description: '操作', enum: ['ps', 'logs', 'inspect', 'images', 'stop', 'rm', 'rmi', 'restart'] },
-    target: { type: ['string', 'null'], description: '容器或镜像名/ID，ps/images 时可为 null' },
-    options: { type: ['string', 'null'], description: '额外参数，没有时为 null' },
+  tool('docker_manage', '管理 Docker；日志有界，不允许 follow，删除、停止和重启需要确认。', {
+    action: { type: 'string', description: '操作', enum: DOCKER_ACTIONS },
+    target: { type: ['string', 'null'], description: '单个容器或镜像名/ID，ps/images 时为 null' },
+    options: { type: ['string', 'null'], description: '无参数用 null。logs 支持 --tail/-n 1~1000（默认 200）、--since/--until、-t、--details；ps/images 支持 -a、-q、--no-trunc、--filter；其他操作不传参' },
   }),
   tool('detect_environment', '探测当前服务器的用户、工作目录、Shell、PATH、alias 和系统环境。', {}),
   tool('fetch_web_content', '通过安全 HTTP/HTTPS 请求读取指定公开网页或 API 的文本内容（只读）。用于查阅公开技术文档、模型仓库页面、API 规范等。严格阻断内网和私网地址。', {
@@ -36,12 +39,68 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     offset: { type: ['number', 'null'], description: '起始行号（从 1 开始，默认 1）', minimum: 1 },
     limit: { type: ['number', 'null'], description: '读取的最大行数（默认 200，单次最多 1000 行且最大字节不超过 64KB）', minimum: 1, maximum: 1000 },
   }),
-  tool('write_file', '向远程服务器写入文件内容。支持全量覆盖写入或局部补丁替换（patch 模式）。写入系统敏感文件或危险目录时将触发用户审批确认。', {
+  tool('write_file', '在同目录原子替换普通文件，不支持链接，编码后命令最多 64KiB。支持全量覆盖写入或局部补丁替换（patch 模式）。写入系统敏感文件或危险目录时将触发用户审批确认。', {
     path: { type: 'string', description: '要写入的远程文件绝对路径或相对路径' },
     content: { type: 'string', description: '要写入的文件内容；若提供 search 则为替换后的新内容' },
-    search: { type: ['string', 'null'], description: '可选：要被替换的原文本。若提供，则仅将文件中匹配的这段文本替换为 content；为 null 时全量覆盖写入' },
+    search: { type: ['string', 'null'], description: '可选：要被替换的原文本。非空字符串（含空白）仅替换唯一匹配的 UTF-8 文本，重叠匹配也算多处；空字符串无效，null 表示全量覆盖写入' },
   }),
 ];
+
+// 解析入口和执行入口共用同一份语法；绝不丢弃非法参数后改执行另一条命令。
+export function serviceCommand(action: unknown, service: unknown): string | null {
+  if (typeof action !== 'string' || !SERVICE_ACTIONS.includes(action) ||
+      typeof service !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_@.-]{0,254}$/.test(service)) return null;
+  return `systemctl ${action} ${service}`;
+}
+
+function dockerOptions(action: string, options: string): string | null {
+  // 仅空格可以分隔参数。按 flag 逐个消费值，不允许值变成下一个选项。
+  if (options.length > 1024 || /[^a-zA-Z0-9_ .:/@=,+-]/.test(options)) return null;
+  const words = options.trim() ? options.trim().split(/ +/) : [];
+  const logs = action === 'logs';
+  const list = action === 'ps' || action === 'images';
+  let hasTail = false;
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    if (logs && ['-t', '--timestamps', '--details'].includes(word)) continue;
+    if (list && (/^-[aq]+$/.test(word) || ['--all', '--quiet', '--no-trunc'].includes(word))) continue;
+    if (action === 'ps' && ['-s', '--size', '-l', '--latest'].includes(word)) continue;
+    if (action === 'images' && word === '--digests') continue;
+
+    const eq = word.indexOf('=');
+    const flag = eq < 0 ? word : word.slice(0, eq);
+    const value = eq < 0 ? words[++i] : word.slice(eq + 1);
+    if (!value) return null;
+    if (logs && (flag === '--tail' || flag === '-n')) {
+      if (hasTail || !/^[1-9]\d{0,3}$/.test(value) || Number(value) > 1000) return null;
+      hasTail = true;
+    } else if (logs && (flag === '--since' || flag === '--until')) {
+      if (!/^(?:\d+(?:\.\d+)?(?:ns|us|ms|s|m|h)?|\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?)?)$/.test(value)) return null;
+    } else if (list && (flag === '--filter' || flag === '-f')) {
+      if (!/^[a-z][a-z-]*=[a-zA-Z0-9_./:@+-]+(?:=[a-zA-Z0-9_./:@+-]+)?$/.test(value)) return null;
+    } else {
+      return null;
+    }
+  }
+  if (logs && !hasTail) words.push('--tail', '200');
+  if (action === 'ps' && !words.length) words.push('-a');
+  return words.join(' ');
+}
+
+export function dockerCommand(action: unknown, target: unknown, options: unknown): string | null {
+  if (typeof action !== 'string' || !DOCKER_ACTIONS.includes(action)) return null;
+  if (action === 'ps' || action === 'images') {
+    if (target != null && target !== '') return null;
+  } else {
+    const name = action === 'inspect' || action === 'rmi'
+      ? /^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,511}$/
+      : /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/;
+    if (typeof target !== 'string' || !name.test(target)) return null;
+  }
+  if (options != null && typeof options !== 'string') return null;
+  const args = dockerOptions(action, options ?? '');
+  return args === null ? null : ['docker', action, args, target].filter(Boolean).join(' ');
+}
 
 // Strict schemas are an upstream aid, with resilient boundary coercion for smaller/varying models.
 export function parseToolArguments(name: string, json: string): Record<string, string | number | null> {
@@ -78,8 +137,15 @@ export function parseToolArguments(name: string, json: string): Record<string, s
       continue;
     }
 
-    // 允许为 null 的字段：弱模型常生成空字符串 ""，安全归一为 null
-    if (allowsNull && typeof field === 'string' && !field.trim()) {
+    if (name === 'docker_manage' && typeof field === 'string' && /[^ -~]/.test(field)) {
+      throw new Error('Invalid Docker argument');
+    }
+
+    // search 的空白是补丁内容，不得归一成表示全量覆盖的 null；
+    // write_file.content 允许空字符串或纯空白（用于补丁删行或创建空文件）。
+    const patchSearch = name === 'write_file' && key === 'search';
+    const allowEmpty = name === 'write_file' && key === 'content';
+    if (!patchSearch && !allowEmpty && allowsNull && typeof field === 'string' && !field.trim()) {
       result[key] = null;
       continue;
     }
@@ -103,7 +169,7 @@ export function parseToolArguments(name: string, json: string): Record<string, s
 
     if (typeof field === 'string') {
       if (field.length > 16_000) throw new Error('Tool argument value exceeds limit');
-      if (!field.trim()) throw new Error('Empty string argument');
+      if (!allowEmpty && !(patchSearch ? field : field.trim())) throw new Error('Empty string argument');
       if (schema.enum && !schema.enum.includes(field)) throw new Error('Invalid enum value');
       result[key] = field;
     } else if (typeof field === 'number') {
@@ -113,8 +179,11 @@ export function parseToolArguments(name: string, json: string): Record<string, s
     }
   }
 
-  if (name === 'docker_manage' && !['ps', 'images'].includes(String(result.action)) && !result.target) {
-    throw new Error('Missing Docker target');
+  if (name === 'docker_manage' && !dockerCommand(result.action, result.target, result.options)) {
+    throw new Error('Invalid Docker arguments');
+  }
+  if (name === 'service_manage' && !serviceCommand(result.action, result.service)) {
+    throw new Error('Invalid service arguments');
   }
   return result;
 }

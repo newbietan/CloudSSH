@@ -113,7 +113,9 @@ export class AgentCore {
 
   getStatus(): string { return this.state.status; }
 
-  getSessionState(): AgentSessionState { return { ...this.recovery }; }
+  getSessionState(): AgentSessionState {
+    return { ...this.recovery, earliestEditableTurn: this.context.earliestEditableTurn };
+  }
 
   async handleAgentStart(userId: string, message: string, locale: AgentLocale = 'zh-CN', timezone?: string, userIndex?: number, requestId?: string, resumeContext?: string): Promise<void> {
     const previous = this.activeRun;
@@ -257,12 +259,6 @@ export class AgentCore {
     try {
       signal.throwIfAborted();
       if (typeof message !== 'string' || !message.trim() || message.length > 16_000) throw new ResponsesError('responses_input');
-      if (userIndex == null && typeof resumeContext === 'string' && resumeContext.trim()) {
-        const boundedBody = boundAgentUtf8(resumeContext.trim(), MAX_AGENT_RESUME_CLIENT_BYTES);
-        context.seedSummary(
-          `Previous SSH session transcript before disconnect/reconnect. The earlier SSH connection ended and a new session/shell was opened: any running command may have terminated or partially completed, and working directory or shell environment state was reset. Inspect current remote state before repeating side-effecting actions.\n\n${boundedBody}`
-        );
-      }
       context.validateTurn(userIndex);
       aiConfig = await abortable(this.fetchAIConfig(userId), signal);
       signal.throwIfAborted();
@@ -298,11 +294,21 @@ export class AgentCore {
       const prefix = instructions + JSON.stringify(AGENT_TOOLS);
       const turnNow = Date.now();
       // Place stable per-server observations before volatile terminal, clock and user prompt to maximize KV cache reuse.
-      context.beginTurn(message, userIndex, () => {
+      if (userIndex == null && typeof resumeContext === 'string' && resumeContext.trim()) {
+        const boundedBody = boundAgentUtf8(resumeContext.trim(), MAX_AGENT_RESUME_CLIENT_BYTES);
+        context.seedSummary(
+          `Previous SSH session transcript before disconnect/reconnect. The earlier SSH connection ended and a new session/shell was opened: any running command may have terminated or partially completed, and working directory or shell environment state was reset. Inspect current remote state before repeating side-effecting actions.\n\n${boundedBody}`
+        );
+      }
+      const acceptedIndex = context.beginTurn(message, userIndex, () => {
         context.observeEnvironment(this.environment);
         this.observe(context, locale, timezone, turnNow);
         context.pending.push(observation('task time', `${formatCurrentTimeAnchor(turnNow, locale, timezone)} (${new Date(turnNow).toISOString()})`));
       });
+      // run_start also covers preflight failures. Only beginTurn commits a history branch.
+      this.recovery.userIndex = acceptedIndex;
+      this.emit(id, { subType: 'context_status', userIndex: acceptedIndex,
+        earliestEditableTurn: context.earliestEditableTurn });
       let stitchAttempts = 0;
       const MAX_AUTO_STITCHES = 2;
       while (!signal.aborted) {

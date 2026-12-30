@@ -353,6 +353,7 @@ test('error, instruction format, compaction fallback, and auxiliary memory diagn
   await expect(page.locator('#agent-send-btn')).not.toHaveClass(/is-stopping/);
 });
 
+
 test('confirmation buttons, closure frames, and auto-confirm timers bind strictly to one ID', async ({ page }) => {
   await page.clock.install();
   await mount(page);
@@ -689,6 +690,7 @@ test('Agent 主输入框与内联编辑均保护 IME 组词回车、保留 Shift
           panel.sendMessage('原问题');
           const requestId = sent.at(-1).requestId;
           panel.handleAgentFrame({ subType: 'run_start', runId: 1, requestId });
+          panel.handleAgentFrame({ subType: 'context_status', runId: 1, requestId, userIndex: 0 });
           panel.handleAgentFrame({ subType: 'run_end', runId: 1, requestId, outcome: 'completed' });
           sent.length = 0;
         });
@@ -743,6 +745,12 @@ test('Agent 主输入框与内联编辑均保护 IME 组词回车、保留 Shift
       expect(result.afterConfirm, `${inline}:${signal}`).toBe(0);
       expect(result.sent, `${inline}:${signal}`).toHaveLength(1);
       expect(result.sent[0], `${inline}:${signal}`).toMatchObject({ type: 'agent_start', message: '你好' });
+      if (inline) await page.evaluate(() => {
+        const { panel, sent } = (window as any).__responsesAgent;
+        const requestId = sent.at(-1).requestId;
+        panel.handleAgentFrame({ subType: 'context_status', runId: 2, requestId, userIndex: 0 });
+        panel.handleAgentFrame({ subType: 'run_end', runId: 2, requestId, outcome: 'completed' });
+      });
     }
   }
 });

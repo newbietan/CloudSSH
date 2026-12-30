@@ -67,6 +67,105 @@ test.beforeEach(async ({ page }) => {
 test.describe('桌面端页面切换与 Shell 就绪保护', () => {
   test.use({ viewport: { width: 1440, height: 900 }, hasTouch: false });
 
+  test('恢复签名期间关闭或替换终端不重连，无备用线路时通知断开', async ({ page }) => {
+    await page.goto('/?lang=zh-CN');
+    const result = await page.evaluate(async () => {
+      const { SSHTerminal } = await (window as any).eval("import('/src/terminal.ts')");
+      // Skip key storage but keep the asynchronous boundary before challenge completion.
+      Object.defineProperty(window, 'indexedDB', { configurable: true, value: undefined });
+      const root = document.createElement('div');
+      root.id = 'resume-cancel';
+      document.body.appendChild(root);
+      const states: boolean[] = [];
+      const makeTerminal = () => {
+        const terminal = new SSHTerminal(root.id);
+        terminal.setSessionClosedHandler((_: CloseEvent, retry: boolean) => states.push(retry));
+        terminal.activeSessionId = 'fixture';
+        terminal.activeResumeToken = 'old';
+        return terminal;
+      };
+      const closed = makeTerminal();
+      closed.scheduleReconnect();
+      closed.dispose();
+      const replaced = makeTerminal();
+      replaced.scheduleReconnect();
+      const next = new WebSocket('ws://localhost/api/ssh?replacement');
+      replaced.connectWithWebSocket(next);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const unchanged = replaced.ws === next;
+      replaced.dispose();
+      const failed = makeTerminal();
+      window.WebSocket = new Proxy(WebSocket, {
+        construct() { throw new Error('socket unavailable'); },
+      });
+      failed.scheduleReconnect();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const pending = failed.reconnectTimeout !== null;
+      failed.dispose();
+      root.remove();
+      return { sockets: (window as any).__testSockets.length, unchanged, pending, states };
+    });
+    expect(result).toEqual({ sockets: 1, unchanged: true, pending: false, states: [false] });
+  });
+
+  test('异步重连工厂在途期间触发 online 不会重复消耗次数或误判终止', async ({ page }) => {
+    await page.goto('/?lang=zh-CN');
+    const result = await page.evaluate(async () => {
+      const { SSHTerminal } = await (window as any).eval("import('/src/terminal.ts')");
+      const root = document.createElement('div');
+      root.id = 'async-factory-race';
+      document.body.appendChild(root);
+      const closedEvents: boolean[] = [];
+      let rejectFirst!: (err: Error) => void;
+      let factoryCalls = 0;
+      const terminal = new SSHTerminal(root.id) as any;
+      terminal.setSessionClosedHandler((_: CloseEvent, retry: boolean) => closedEvents.push(retry));
+      terminal.ws = { readyState: WebSocket.CLOSED, close: () => {} };
+      terminal.canReconnect = true;
+      terminal.reconnectAttempts = 3; // 本次为第 4 次，仍剩第 5 次机会
+      terminal.reconnectWebSocketFactory = () => {
+        factoryCalls++;
+        if (factoryCalls === 1) {
+          return new Promise((_, reject) => { rejectFirst = reject; });
+        }
+        return Promise.resolve(new WebSocket('ws://localhost/api/ssh?retry5'));
+      };
+
+      const origSetTimeout = window.setTimeout;
+      const timers = new Map<number, () => unknown>();
+      let nextId = 1;
+      (window as any).setTimeout = (fn: () => unknown) => {
+        const id = nextId++;
+        timers.set(id, fn);
+        return id;
+      };
+      try {
+        terminal.scheduleReconnect(); // attempt 4, queued
+        const runAttempt4 = timers.get(terminal.reconnectTimeout)!;
+        const inFlight = runAttempt4();
+        // attempt 4 的 reconnectFactory 正在 await 时网络恢复触发 online
+        terminal.verifyConnectionAfterResume();
+        const attemptsDuringFlight = terminal.reconnectAttempts;
+        rejectFirst(new Error('transient fail'));
+        await inFlight;
+        const attemptsAfterFail = terminal.reconnectAttempts;
+        const hasNextTimer = terminal.reconnectTimeout !== null;
+        terminal.dispose();
+        root.remove();
+        return { attemptsDuringFlight, attemptsAfterFail, hasNextTimer, closedEvents, factoryCalls };
+      } finally {
+        (window as any).setTimeout = origSetTimeout;
+      }
+    });
+    expect(result).toEqual({
+      attemptsDuringFlight: 4,
+      attemptsAfterFail: 5,
+      hasNextTimer: true,
+      closedEvents: [],
+      factoryCalls: 1,
+    });
+  });
+
   test('桌面端切前台不触发移动端恢复检查，且 Shell 未就绪前拒绝终端输入', async ({ page }) => {
     await page.goto('/?lang=zh-CN');
     const result = await page.evaluate(async () => {

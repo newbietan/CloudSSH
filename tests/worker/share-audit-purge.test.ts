@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SSHShareDO } from '../../src/worker/share-do';
 import { UserDBDO } from '../../src/worker/user-db';
+import { provisionFixtureUser } from './fixtures/provision-user-db';
+import { createSqliteDoFixture } from './fixtures/sqlite-do';
 
 // ==================== SSHShareDO 侧：内存伪 SQL ====================
 
@@ -33,6 +35,7 @@ function seedShare(overrides: Record<string, unknown> = {}): Record<string, unkn
     ticket_expires_at: null,
     audit_bytes: 500,
     device_pub_key: null,
+    owner_sync_due: null,
     audit_purge_due: null,
     audit_retention_days: 30,
     ...overrides,
@@ -96,6 +99,10 @@ class ShareFakeSql {
       if (this.share) this.share.audit_bytes = Number(this.share.audit_bytes ?? 0) + Number(values[0]);
       return tableRead;
     }
+    if (sql.includes('UPDATE share_state SET owner_sync_due = ?')) {
+      if (this.share) this.share.owner_sync_due = values[0];
+      return tableRead;
+    }
     if (sql.includes('UPDATE share_state SET audit_purge_due = NULL')) {
       if (this.share) this.share.audit_purge_due = null;
       return tableRead;
@@ -139,6 +146,7 @@ function makeShareDo(options: {
   fakeSql: ShareFakeSql;
   userDbFetch: ReturnType<typeof vi.fn>;
   deleteAlarm: ReturnType<typeof vi.fn>;
+  setAlarm: ReturnType<typeof vi.fn>;
 } {
   const fakeSql = new ShareFakeSql(options.share, options.events ?? []);
   const userDbFetch = vi.fn(
@@ -159,7 +167,7 @@ function makeShareDo(options: {
     },
   };
   const doInstance = new SSHShareDO(state as unknown as DurableObjectState, env as never);
-  return { doInstance, fakeSql, userDbFetch, deleteAlarm };
+  return { doInstance, fakeSql, userDbFetch, deleteAlarm, setAlarm: state.storage.setAlarm };
 }
 
 function ownerViewRequest(ownerUserId: number): Request {
@@ -258,6 +266,62 @@ describe('SSHShareDO 审计清理留痕', () => {
     expect(callBody.purge_type).toBe('auto');
   });
 
+  it('校验链接期间已撤销，迟到的过期处理不能覆盖终态', async () => {
+    const token = 'test-share';
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+    const token_hash = btoa(String.fromCharCode(...new Uint8Array(digest)))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const { doInstance, fakeSql } = makeShareDo({
+      share: seedShare({ status: 'unused', owner_github_id: '123', token_hash }),
+    });
+    let finish!: (hash: ArrayBuffer) => void;
+    const hash = new Promise<ArrayBuffer>((resolve) => { finish = resolve; });
+    const verify = vi.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(hash);
+    try {
+      const claim = doInstance.fetch(new Request('http://internal/internal/claim', {
+        method: 'POST', body: JSON.stringify({ token, authMode: 'github' }),
+      }));
+      await vi.waitFor(() => expect(verify).toHaveBeenCalled());
+      await doInstance.fetch(new Request('http://internal/internal/revoke', { method: 'POST' }));
+      finish(digest);
+      expect((await claim).ok).toBe(false);
+      expect(fakeSql.share?.status).toBe('revoked');
+    } finally {
+      verify.mockRestore();
+    }
+  });
+
+  it.each([false, true])('终态同步失败后补偿一次，保留审计排期（手动清理：%s）', async (purge) => {
+    const { doInstance, fakeSql, userDbFetch, setAlarm } = makeShareDo({
+      share: seedShare({ status: 'active', closed_at: null }), events: sampleEvents,
+      userDbFetch: async (req) => req.url.endsWith('/status')
+        ? new Response(null, { status: 503 }) : Response.json({}),
+    });
+    const revoke = () => doInstance.fetch(new Request('http://internal/internal/revoke', { method: 'POST' }));
+    expect((await revoke()).ok).toBe(true);
+    const retry = fakeSql.share?.owner_sync_due;
+    expect(retry).toBeGreaterThan(Date.now());
+    expect(retry).toBeLessThan(fakeSql.share?.audit_purge_due as number);
+    if (purge) expect((await doInstance.fetch(purgeRequest(7))).ok).toBe(true);
+    expect(setAlarm).toHaveBeenLastCalledWith(retry);
+    fakeSql.share!.owner_sync_due = Date.now() - 1;
+    userDbFetch.mockRejectedValueOnce(new Error('offline'));
+    await doInstance.alarm();
+    expect(fakeSql.share?.owner_sync_due).toBeNull();
+    if (!purge) expect(setAlarm).toHaveBeenLastCalledWith(fakeSql.share?.audit_purge_due);
+    // 旧数据也能通过重复撤销补同步，不重复追加事件或改写终态。
+    const before = [...fakeSql.events];
+    userDbFetch.mockResolvedValueOnce(Response.json({}));
+    expect((await revoke()).ok).toBe(true);
+    const updates = userDbFetch.mock.calls.map(([request]) => request as Request)
+      .filter((request) => request.url.endsWith('/status'));
+    expect(updates).toHaveLength(3);
+    for (const req of updates) {
+      expect(await req.json()).toMatchObject({ status: 'revoked', closed_at: fakeSql.share?.closed_at });
+    }
+    expect(fakeSql.events).toEqual(before);
+  });
+
   it('updateStatus 排期闹钟失败时回滚 audit_purge_due（修复幽灵状态）', async () => {
     const { doInstance, fakeSql } = makeShareDo({
       share: seedShare({ status: 'claimed', session_expires_at: 1, audit_retention_days: 30 }),
@@ -335,6 +399,42 @@ function auditPurgedRequest(body: unknown): Request {
 }
 
 describe('UserDBDO 审计清理留痕接缝', () => {
+  it('列表不能凭链接超时推断终态；迟到通知不能回退活动或已终结状态', async () => {
+    const { database, state } = createSqliteDoFixture();
+    try {
+      const db = new UserDBDO(state, {} as never);
+      const user_id = await provisionFixtureUser(db, 12345, 'tester');
+      database.prepare(`INSERT INTO servers(id,user_id,name,host,username,credential)
+        VALUES(1,?,'server','example.test','user','')`).run(user_id);
+      database.prepare(`INSERT INTO ssh_shares(id,user_id,server_id,share_ref,expires_at,max_session_seconds,created_at)
+        VALUES('share-1',?,1,'ref',1,300,0)`).run(user_id);
+      const update = async (status: string, times = {}) => {
+        const response = await db.fetch(new Request('http://internal/internal/shares/share-1/status', {
+          method: 'PUT', body: JSON.stringify({ user_id, status, ...times }),
+        }));
+        expect(response.ok).toBe(true);
+      };
+      const list = async () => (await db.fetch(new Request(
+        `http://internal/internal/servers/1/shares?user_id=${user_id}`
+      ))).json();
+      const remove = () => db.fetch(new Request('http://internal/internal/servers/1', {
+        method: 'DELETE', body: JSON.stringify({ user_id }),
+      }));
+      expect(await list()).toMatchObject([{ status: 'unused' }]);
+      expect((await remove()).status).toBe(409);
+      await update('active', { active_at: 20, claimed_at: 10 });
+      await update('claimed', { claimed_at: 11 });
+      expect(await list()).toMatchObject([{ status: 'active', claimedAt: 10, activeAt: 20 }]);
+      expect((await remove()).status).toBe(409);
+      await update('revoked', { closed_at: 30 });
+      await update('active', { active_at: 40 });
+      await update('closed', { closed_at: 50 });
+      expect(await list()).toMatchObject([{ status: 'revoked', closedAt: 30, activeAt: 20 }]);
+    } finally {
+      database.close();
+    }
+  });
+
   it('同步留痕：归属匹配时更新 audit_purged_at/audit_purge_type', async () => {
     const sql = new UserDbFakeSql(
       ['id', 'user_id', 'audit_purged_at', 'audit_purge_type'],

@@ -8,6 +8,23 @@ const MAX_BASE64_LENGTH = Math.ceil(MAX_REMOTE_COPY_BYTES / 3) * 4;
 const INTERACTION_WINDOW_MS = 2_500;
 const ACTION_TIMEOUT_MS = 30_000;
 
+/** Validate before trimming or adding xterm's own bracketed-paste delimiters. */
+export function isSafeTerminalText(text: string, mode: 'paste' | 'single-line'): boolean {
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Bidi_Control}]/u.test(text)) {
+    return false;
+  }
+  return mode === 'paste' || !/[\t\r\n\u2028\u2029]/.test(text);
+}
+
+/** 允许边界 LF/CRLF，但不能让 trim 隐去裸 CR 或单行中的 Tab、Unicode 换行。 */
+export function normalizeTerminalCommand(text: string, mode: 'single-line' | 'snippet'): string | null {
+  if (!isSafeTerminalText(text, 'paste') || /\r(?!\n)/.test(text)) return null;
+  const command = text.trim();
+  if (!command) return null;
+  if (command.includes('\n')) return mode === 'snippet' ? command : null;
+  return /[\t\u2028\u2029]/.test(text) ? null : command;
+}
+
 /** Support only nonempty OSC 52 writes to the clipboard (`c`), never reads or clears. */
 export function parseRemoteCopy(data: string): string | null {
   if (!data.startsWith('c;') || data.length > MAX_BASE64_LENGTH + 2) return null;
@@ -19,13 +36,7 @@ export function parseRemoteCopy(data: string): string | null {
     if (decoded.length > MAX_REMOTE_COPY_BYTES) return null;
     const bytes = Uint8Array.from(decoded, char => char.charCodeAt(0));
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    for (const char of text) {
-      const code = char.charCodeAt(0);
-      if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || (code >= 127 && code <= 159)) {
-        return null;
-      }
-    }
-    return text;
+    return isSafeTerminalText(text, 'paste') ? text : null;
   } catch {
     return null;
   }
@@ -140,9 +151,12 @@ export class TerminalRemoteCopy {
       this.showAction(text);
       return;
     }
-    if (fromClick && current()) {
-      if (copied) notify(t('terminal.copySuccess'), { variant: 'success', duration: 1500 });
-      else notify(t('terminal.copyFailed'), { variant: 'danger' });
+    if (current() && copied) {
+      notify(t(fromClick ? 'terminal.copySuccess' : 'terminal.remoteCopySuccess'), {
+        variant: 'success', duration: 1500,
+      });
+    } else if (fromClick && current()) {
+      notify(t('terminal.copyFailed'), { variant: 'danger' });
     }
     if (next !== null && this.parser && this.visible()) this.receive(next);
   }

@@ -452,10 +452,13 @@ export class RouteQuality {
   observePath(source: keyof Path, marker: string): boolean {
     const previous = this.path[source];
     if (previous === marker) return false;
-    const path = { ...this.path, [source]: marker };
-    if (previous !== undefined) this.resetNetwork();
-    this.path = path;
-    return previous !== undefined;
+    // Checks always observe local before edge. A local change invalidates the old
+    // edge baseline, but an edge change must retain this check's local marker.
+    const changed = previous !== undefined;
+    const baseline = changed && source === 'local' ? {} : this.path;
+    if (changed) this.resetNetwork();
+    this.path = { ...baseline, [source]: marker };
+    return changed;
   }
 
   resetNetwork(): void {

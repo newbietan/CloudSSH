@@ -18,7 +18,8 @@ describe('OSC 52 write payloads', () => {
 
   it('rejects invalid UTF-8 and terminal control characters', () => {
     expect(parseRemoteCopy('c;/w==')).toBeNull();
-    for (const char of ['\x00', '\x07', '\x1b', '\x7f', '\u009b']) {
+    for (const char of ['\x00', '\x07', '\x1b', '\x7f', '\u009b', '\u061c', '\u200e', '\u200f',
+      '\u202a', '\u202e', '\u2066', '\u2069']) {
       expect(parseRemoteCopy(clipboard(`text${char}`))).toBeNull();
     }
   });

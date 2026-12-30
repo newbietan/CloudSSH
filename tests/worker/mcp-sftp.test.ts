@@ -68,6 +68,9 @@ describe('bounded MCP SFTP text operations', () => {
     const malformed = file('valid');
     malformed.client.readFile.mockResolvedValueOnce(new Uint8Array([103, 0xff]));
     await expect(mcpRead(malformed.sftp, '/file')).rejects.toThrow('utf8_required');
+    malformed.client.readFile.mockResolvedValueOnce(new Uint8Array([103, 0x80, 0x80, 0x80, 0x80, 0x80]));
+    await expect(mcpRead(malformed.sftp, '/file', 0, 4)).rejects.toThrow('utf8_required');
+    expect(malformed.client.closeHandle).toHaveBeenCalledTimes(2);
   });
   it('creates via an exclusive temporary file, without truncating the destination', async () => {
     const { sftp, client } = file('', false);

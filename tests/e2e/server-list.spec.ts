@@ -360,6 +360,40 @@ test('分享弹窗：关闭或切换服务器清除旧链接，且转义危险�
   await expect(page.locator('#share-created-link')).toBeHidden();
 });
 
+test('分享审计：跨事件 OSC 在首个 ST 或 BEL 结束，不吞掉两段控制序列间的输出', async ({ page }) => {
+  await page.route('**/api/config', (route) => route.fulfill({ json: {
+    authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true,
+    turnstileEnabled: false, sshSharingEnabled: true,
+  } }));
+  const share = { id: 'audit-1', status: 'closed', createdAt: 1, expiresAt: 2, auditBytes: 100 };
+  await page.route('**/api/servers/*/shares', (route) => route.fulfill({ json: [share] }));
+  await page.route('**/api/shares/audit-1/audit?*', (route) => route.fulfill({ json: {
+    share, events: ['A\x1b]0;title\x1b', '\\B\x1b]8;;url\x1b\\C\x1b]8;;\x07D'].map((text) => ({
+      eventType: 'terminal.output', details: { text },
+    })),
+  } }));
+  await page.goto('/?lang=en-US');
+  await page.locator('#share-1').click();
+  await page.locator('[data-share-audit="audit-1"]').click();
+  await expect(page.locator('#share-audit-content pre')).toHaveText('ABCD');
+});
+
+test('分享恢复：首次并发创建的设备密钥与回读结果一致，私钥不可导出', async ({ page }) => {
+  await page.goto('/?lang=en-US');
+  const result = await page.evaluate(async () => {
+    const { loadOrCreateKeyPair } = await (window as any).eval("import('/src/device-identity.ts')");
+    const load = async () => {
+      const pair: CryptoKeyPair = await loadOrCreateKeyPair();
+      const spki = await crypto.subtle.exportKey('spki', pair.publicKey);
+      return { publicKey: Array.from(new Uint8Array(spki)), extractable: pair.privateKey.extractable };
+    };
+    const concurrent = await Promise.all([load(), load(), load(), load()]);
+    return { concurrent, saved: await load() };
+  });
+  expect(result.saved.extractable).toBe(false);
+  for (const pair of result.concurrent) expect(pair).toEqual(result.saved);
+});
+
 test('展示多级跳转路径并在编辑时排除自身跳板', async ({ page }) => {
   await page.unroute('**/api/servers');
   const jumpServers = servers.map((server) => ({

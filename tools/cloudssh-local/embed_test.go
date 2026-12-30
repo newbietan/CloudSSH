@@ -11,7 +11,12 @@ import (
 )
 
 func TestFrameProbeBudget(t *testing.T) {
-	b := newBridge(t.TempDir(), func() { t.Fatal("unexpected stop") })
+	const trusted = "https://cloudssh.test"
+	dir := t.TempDir()
+	setup := newBridge(dir, nil)
+	defer setup.revoke()
+	approveSite(t, setup, trusted)
+	b := newBridge(dir, func() { t.Fatal("unexpected stop") })
 	defer b.revoke()
 	probe := func(method, site string) int {
 		r := httptest.NewRequest(method, "/", nil)
@@ -22,10 +27,13 @@ func TestFrameProbeBudget(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		b.ServeHTTP(w, r)
+		if w.Code == 429 && (w.Header().Get("X-CloudSSH-Site-Request") != "" || w.Header().Get("X-CloudSSH-Route-Permit") != "" || w.Header().Get("X-CloudSSH-Network") != "") {
+			t.Fatal("rejected probe exposed capabilities")
+		}
 		return w.Code
 	}
 	const next = "https://next.test"
-	if probe("OPTIONS", next) != 204 || len(b.frames) != 0 {
+	if probe("OPTIONS", next) != 204 || len(b.trust.frames) != 0 {
 		t.Fatal("preflight enabled a frame")
 	}
 	for i := 0; i < 32; i++ {
@@ -33,11 +41,23 @@ func TestFrameProbeBudget(t *testing.T) {
 			t.Fatal("probe rejected", i)
 		}
 	}
-	if probe("HEAD", next) != 429 || len(b.frames) != 32 {
+	if probe("HEAD", next) != 429 || len(b.trust.frames) != 32 || len(b.trust.trustedFrames) != 0 || len(b.trust.requests) != 32 {
 		t.Fatal("unbounded frame grants")
 	}
-	b.frames["https://site0.test"] = time.Now().Add(-time.Second)
-	if probe("HEAD", next) != 204 || len(b.frames) != 32 {
+	// Even rapid trust-list turnover must not grow the reserve or block a new site.
+	for i := 0; i < maxSites; i++ {
+		b.trust.trustedFrames["https://revoked"+strconv.Itoa(i)+".test"] = time.Now().Add(15 * time.Second)
+	}
+	_, permit := probeSite(t, b, trusted)
+	if permit == "" || len(b.trust.trustedFrames) != maxSites || probe("HEAD", trusted+":8443") != 429 || probe("HEAD", "https://site0.test") != 204 {
+		t.Fatal("trusted probes must not share or evict ordinary slots")
+	}
+	sitePOST(t, b, `{"action":"revoke","site":"`+trusted+`"}`, 204)
+	if probe("HEAD", trusted) != 429 || len(b.trust.permits) != 0 {
+		t.Fatal("revocation did not end reserved admission")
+	}
+	b.trust.frames["https://site0.test"] = time.Now().Add(-time.Second)
+	if probe("HEAD", next) != 204 || len(b.trust.frames) != 32 {
 		t.Fatal("could not reuse expired slot")
 	}
 	if len(b.pending) != 0 {
@@ -102,7 +122,7 @@ func TestFramePermission(t *testing.T) {
 			t.Fatal("site not isolated", name)
 		}
 	}
-	b.frames["https://second.test"] = time.Now().Add(-time.Second)
+	b.trust.frames["https://second.test"] = time.Now().Add(-time.Second)
 	if request("GET", "/", "https://second.test", "iframe").Get("X-Frame-Options") != "DENY" {
 		t.Fatal("expired frame")
 	}
@@ -149,7 +169,7 @@ func TestRouteFrameBoundary(t *testing.T) {
 		t.Fatal("probe granted public routing")
 	}
 	approveSite(t, b, site)
-	delete(b.frames, site)
+	delete(b.trust.frames, site)
 	if request("GET", "/route", "iframe").Code != 403 || !strings.Contains(request("HEAD", "/", "empty").Header().Get("X-CloudSSH-Features"), "smart-route-v3") || request("GET", "/route", "document").Code != 403 {
 		t.Fatal("trusted route must still require a probe and an iframe")
 	}
@@ -158,6 +178,10 @@ func TestRouteFrameBoundary(t *testing.T) {
 	frame := request("GET", "/route", "iframe")
 	if frame.Code != assetCode || !strings.Contains(frame.Header().Get("Content-Security-Policy"), "frame-ancestors "+site+";") || frame.Header().Get("X-Frame-Options") != "" {
 		t.Fatal("route frame not isolated to probe site")
+	}
+	b.trust.trustedFrames[site] = time.Now().Add(-time.Second)
+	if request("GET", "/route", "iframe").Code != 403 || request("HEAD", "/", "empty").Code != 204 {
+		t.Fatal("trusted frames must expire and require a fresh probe")
 	}
 	for _, dest := range []string{"document", "iframe", "empty"} {
 		w := request("GET", "/site-trust", dest)

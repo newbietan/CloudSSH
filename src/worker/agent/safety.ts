@@ -125,10 +125,8 @@ export function needsConfirmation(command: string): { required: boolean; reason?
  * Normalizes a Unix file path for security checks (resolves . and .. components).
  */
 export function normalizeSecurityPath(filePath: string): string {
-  const trimmed = filePath.trim();
-  if (!trimmed) return '';
-  const isAbsolute = trimmed.startsWith('/');
-  const parts = trimmed.split(/\/+/);
+  const isAbsolute = filePath.startsWith('/');
+  const parts = filePath.split(/\/+/);
   const stack: string[] = [];
   for (const part of parts) {
     if (!part || part === '.') continue;
@@ -165,7 +163,8 @@ export function isBlockedFilePath(filePath: string): { blocked: boolean; reason?
  */
 export function needsFileReadConfirmation(filePath: string): { required: boolean; reason?: string } {
   const norm = normalizeSecurityPath(filePath);
-  const lower = norm.toLowerCase();
+  // 敏感文件名带有额外空白时仍按敏感文件处理，不修改实际访问和审批的路径。
+  const lower = norm.toLowerCase().trim();
 
   if (/^(?:\/)?etc\/(?:g?shadow)$/.test(lower)) {
     return { required: true, reason: `读取系统密码哈希敏感文件 (${norm})` };
@@ -193,7 +192,7 @@ export function needsFileReadConfirmation(filePath: string): { required: boolean
  */
 export function needsFileWriteConfirmation(filePath: string): { required: boolean; reason?: string } {
   const norm = normalizeSecurityPath(filePath);
-  const lower = norm.toLowerCase();
+  const lower = norm.toLowerCase().trim();
 
   const blocked = isBlockedFilePath(filePath);
   if (blocked.blocked) {

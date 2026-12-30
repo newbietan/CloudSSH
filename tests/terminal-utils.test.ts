@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { getLocale, setLocale } from '../frontend/src/i18n';
-import { matchTerminalShortcut } from '../frontend/src/terminal';
+import { matchTerminalShortcut, SSHTerminal } from '../frontend/src/terminal';
 import { localizedSSHMessage } from '../frontend/src/terminal-status';
 import { centerTerminalText, terminalTextWidth } from '../frontend/src/terminal-text';
 import { normalizeTerminalSize } from '../src/types';
@@ -18,6 +18,25 @@ const keyEvent = (
 });
 
 describe('terminal utils', () => {
+  it('insertSnippet 仅去除边界换行，单行填入、多行粘贴，拒绝隐式控制且不发送回车', () => {
+    const terminal: SSHTerminal = Object.create(SSHTerminal.prototype);
+    const fillInput = vi.fn(() => true);
+    const pasteText = vi.fn(() => true);
+    const sendInput = vi.fn(() => true);
+    Object.assign(terminal, { fillInput, pasteText, sendInput });
+
+    for (const command of [
+      'pwd\r', 'pwd\t\n', '\vpwd\n', 'pwd\u009b', 'pwd\u202e', 'pwd\u2028', 'a\rb', '\fone\ntwo',
+    ]) {
+      expect(terminal.insertSnippet(command, true)).toBe(false);
+    }
+    expect(terminal.insertSnippet('\n pwd\r\n', true)).toBe(true);
+    expect(terminal.insertSnippet('one\r\n\ttwo\n', true)).toBe(true);
+    expect(fillInput.mock.calls).toEqual([['pwd']]);
+    expect(pasteText.mock.calls).toEqual([['one\r\n\ttwo']]);
+    expect(sendInput.mock.calls).toEqual([['\r'], ['\r']]);
+  });
+
   it('matchTerminalShortcut maps search/clear shortcuts without stealing Ctrl+K or Ctrl+C', () => {
     expect(matchTerminalShortcut(keyEvent('F', { ctrlKey: true, shiftKey: true }))).toBe('search');
     expect(matchTerminalShortcut(keyEvent('f', { ctrlKey: true, shiftKey: true }))).toBe('search');

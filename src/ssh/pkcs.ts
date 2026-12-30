@@ -21,10 +21,8 @@ import {
   integerBytes,
   parseDer,
   sequenceChildren,
-  stripLeadingZeros,
   TAG_CONTEXT_0,
   TAG_CONTEXT_1,
-  TAG_OID,
   TAG_OCTET_STRING,
   TAG_SEQUENCE,
 } from './der';
@@ -68,7 +66,7 @@ export interface RsaComponents {
 export interface EcComponents {
   kind: 'ec';
   namedCurve: EcNamedCurve;
-  /** 私钥标量原始字节（去掉可能的符号填充）。 */
+  /** RFC 5915 OCTET STRING：无符号私钥标量，保留前导零。 */
   privateKey: Uint8Array;
   /** SEC1 [1] 的非压缩公钥点（0x04 || X || Y）；缺失时由上层经 JWK 导出推导。 */
   publicKey: Uint8Array | null;
@@ -120,52 +118,40 @@ export function parseSec1Ec(der: Uint8Array, forcedCurve?: EcNamedCurve): EcComp
     throw new DerError(`${context}: EC 私钥字段不足`);
   }
   expectIntegerValue(fields[0], 1, context);
-  const privateKey = stripLeadingZeros(
-    expectTag(fields[1], TAG_OCTET_STRING, 'OCTET STRING', context)
-  );
-
-  let curveOid: string | null = null;
-  let curveFromSpecified: EcNamedCurve | null = null;
+  const privateKey = expectTag(fields[1], TAG_OCTET_STRING, 'OCTET STRING', context);
+  let namedCurve = forcedCurve;
   let publicKey: Uint8Array | null = null;
-  for (let i = 2; i < fields.length; i++) {
-    const node = fields[i];
-    if (node.tag === TAG_CONTEXT_0 && node.children && node.children.length === 1) {
-      const param = node.children[0];
-      if (param.tag === TAG_OID) {
-        curveOid = decodeOid(param, context);
-      } else if (param.tag === TAG_SEQUENCE) {
-        // SpecifiedECDomain（显式曲线参数）：macOS `ssh-keygen -m PEM` 转换 EC 密钥
-        // 时不写命名曲线 OID，而是写完整素数域参数（真实用户会粘贴的形态）
-        curveFromSpecified = parseSpecifiedEcDomain(param, context);
-      }
-    } else if (node.tag === TAG_CONTEXT_1 && node.children && node.children.length === 1) {
-      publicKey = bitStringBytes(node.children[0], context);
+  let i = 2;
+  if (fields[i]?.tag === TAG_CONTEXT_0) {
+    const params = fields[i++].children;
+    if (params?.length !== 1) throw new DerError(`${context}: 曲线参数格式错误`);
+    const innerCurve = parseEcParameters(params[0], context);
+    if (namedCurve && namedCurve !== innerCurve) {
+      throw new DerError(`${context}: 与 PKCS#8 外层曲线不匹配`);
     }
+    namedCurve = innerCurve;
   }
-
-  if (publicKey !== null) {
-    // 非压缩点固定为 0x04 || X || Y
-    if (publicKey.length < 1 || publicKey[0] !== 0x04) {
+  if (!namedCurve) throw new DerError(`${context}: 缺少曲线参数`);
+  if (fields[i]?.tag === TAG_CONTEXT_1) {
+    const point = fields[i++].children;
+    if (point?.length !== 1) throw new DerError(`${context}: 公钥点格式错误`);
+    publicKey = bitStringBytes(point[0], context);
+    if (publicKey[0] !== 0x04) {
       throw new DerError(`${context}: 仅支持非压缩公钥点（0x04 前缀）`);
     }
   }
-
-  let namedCurve: EcNamedCurve;
-  if (forcedCurve) {
-    namedCurve = forcedCurve;
-  } else if (curveOid) {
-    const mapped = CURVE_OIDS[curveOid];
-    if (!mapped) {
-      throw new DerError(`${context}: 不支持的椭圆曲线 OID ${curveOid}`);
-    }
-    namedCurve = mapped;
-  } else if (curveFromSpecified) {
-    namedCurve = curveFromSpecified;
-  } else {
-    throw new DerError(`${context}: 缺少曲线参数`);
-  }
+  if (i !== fields.length) throw new DerError(`${context}: EC 私钥字段异常`);
 
   return { kind: 'ec', namedCurve, privateKey, publicKey };
+}
+
+/** SEC1 和 PKCS#8 均可能使用命名曲线或 macOS ssh-keygen 写入的显式参数。 */
+function parseEcParameters(node: DerNode, context: string): EcNamedCurve {
+  if (node.tag === TAG_SEQUENCE) return parseSpecifiedEcDomain(node, context);
+  const oid = decodeOid(node, context);
+  const curve = CURVE_OIDS[oid];
+  if (!curve) throw new DerError(`${context}: 不支持的椭圆曲线 OID ${oid}`);
+  return curve;
 }
 
 /**
@@ -220,22 +206,9 @@ export function parsePkcs8(der: Uint8Array): PkcsPrivateKey {
       return parsePkcs1Rsa(inner);
 
     case OID_EC_PUBLIC_KEY: {
-      // 曲线参数两种形态均可能出现（macOS ssh-keygen 写 SpecifiedECDomain）：
-      //   [1] OID → 命名曲线；[1] SEQUENCE → SpecifiedECDomain；缺省 → 依赖内层 SEC1 自带参数
-      let namedCurve: EcNamedCurve | null = null;
-      if (algo.length >= 2) {
-        if (algo[1].tag === TAG_OID) {
-          const curveOid = decodeOid(algo[1], context);
-          namedCurve = CURVE_OIDS[curveOid] ?? null;
-          if (!namedCurve) {
-            throw new DerError(`${context}: 不支持的椭圆曲线 OID ${curveOid}`);
-          }
-        } else if (algo[1].tag === TAG_SEQUENCE) {
-          namedCurve = parseSpecifiedEcDomain(algo[1], context);
-        }
-      }
-      // 内层为 SEC1 ECPrivateKey；曲线以 PKCS#8 参数为准，容忍文件内缺省或形态不一
-      return parseSec1Ec(inner, namedCurve ?? undefined);
+      if (algo.length > 2) throw new DerError(`${context}: EC 算法参数异常`);
+      const namedCurve = algo.length === 2 ? parseEcParameters(algo[1], context) : undefined;
+      return parseSec1Ec(inner, namedCurve);
     }
 
     case OID_ED25519: {

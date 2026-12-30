@@ -206,7 +206,11 @@ async function receive(message: LocalRequest): Promise<void> {
         const result = await session.executeCommand(DETECT_OS_COMMAND, 5000);
         if (result.exitCode === 0 && !result.truncated) os = parseDetectedOS(result.stdout);
       } catch { /* Optional metadata: restricted shells may reject exec. */ }
-      if (!closed) post({ kind: 'os_detected', os: isDetectedOS(os) ? os : null });
+      if (!closed) {
+        const detected = isDetectedOS(os) ? os : null;
+        if (detected) session?.setDetectedOS(detected);
+        post({ kind: 'os_detected', os: detected });
+      }
       break;
     }
     case 'attach': {

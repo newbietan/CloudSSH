@@ -1,3 +1,5 @@
+import { normalizeTerminalCommand } from '../terminal-remote-copy';
+
 const SHELL_LANGUAGES = new Set([
   'bash',
   'cmd',
@@ -28,9 +30,8 @@ export function getTerminalFillCommand(
 ): string | null {
   if (!SHELL_LANGUAGES.has(normalizeCodeLanguage(language))) return null;
 
-  const command = code.replace(/\r\n?/g, '\n').trim();
-  if (!command || command.includes('\n')) return null;
-  if (/[\u0000-\u001f\u007f]/.test(command)) return null;
+  const command = normalizeTerminalCommand(code, 'single-line');
+  if (!command) return null;
 
   return command.startsWith('$ ') ? command.slice(2).trimStart() || null : command;
 }

@@ -38,12 +38,12 @@ describe('SFTP logical symlink navigation', () => {
     'opens and returns the logical absolute path %s without REALPATH or eager STAT',
     async (path) => {
       const { handler, sftp, sendJSON } = setup();
-      await handler.listDirectory(path);
+      await handler.listDirectory(path, 'list-1');
       expect(sftp.realpath).not.toHaveBeenCalled();
       expect(sftp.stat).not.toHaveBeenCalled();
       expect(sftp.openDir).toHaveBeenCalledExactlyOnceWith(path);
       expect(sendJSON).toHaveBeenCalledExactlyOnceWith({
-        type: 'sftp_list_result', path, isTruncated: false,
+        type: 'sftp_list_result', path, isTruncated: false, requestId: 'list-1',
         entries: [expect.objectContaining({ type: 'link', isLink: true, isDir: false })],
       });
       expect(sftp.closeHandle).toHaveBeenCalledOnce();
@@ -64,9 +64,9 @@ describe('SFTP logical symlink navigation', () => {
   it('reports a broken or inaccessible directory link without listing it', async () => {
     const { handler, sftp, sendJSON } = setup();
     sftp.openDir.mockResolvedValue(new Uint8Array([SSH_FXP_STATUS]));
-    await handler.listDirectory('/root/broken');
+    await handler.listDirectory('/root/broken', 'list-2');
     expect(sendJSON).toHaveBeenCalledExactlyOnceWith({
-      type: 'sftp_error', operation: 'list', message: 'No such file',
+      type: 'sftp_error', operation: 'list', message: 'No such file', requestId: 'list-2',
     });
     expect(sftp.listAllEntries).not.toHaveBeenCalled();
   });

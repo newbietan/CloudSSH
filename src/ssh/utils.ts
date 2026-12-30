@@ -39,6 +39,9 @@ export function encodeUint32(value: number): Uint8Array {
 }
 
 export function encodeString(input: string | Uint8Array): Uint8Array {
+  if (typeof input !== 'string' && !(input instanceof Uint8Array)) {
+    throw new TypeError('Expected SSH string or bytes');
+  }
   const encoded = typeof input === 'string' ? textEncoder.encode(input) : input;
   const result = new Uint8Array(4 + encoded.length);
   writeUint32(result, 0, encoded.length);

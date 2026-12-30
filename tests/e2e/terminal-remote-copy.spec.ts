@@ -74,12 +74,15 @@ test('Herdr: trusted keyboard/pointer operations write once; unsolicited and bac
   ready(socket);
   socket.send(Buffer.from(osc('unsolicited')));
   await yank();
-  socket.send(Buffer.from('\x1b]52;c;?\x07\x1b]52;c;\x07\x1b]52;p;eA==\x07'));
+  socket.send(Buffer.from('\x1b]52;c;?\x07\x1b]52;c;\x07\x1b]52;p;eA==\x07' + osc('bad\u202e')));
   const text = '由 Herdr 複製 🐾\n  <b>text</b>\t';
   const frame = osc(text);
   socket.send(Buffer.from(frame.slice(0, 9)));
   socket.send(Buffer.from(frame.slice(9) + osc('same gesture extra write')));
   await expect.poll(() => probe(page)).toEqual({ writes: [text], reads: 0, attempts: 1 });
+  const success = page.locator('.app-toast[data-variant="success"] .app-toast__message');
+  await expect(success).toContainText(/remote.*clipboard/i);
+  await expect(success).not.toContainText('Herdr');
   await expect(action(page)).toHaveCount(0);
   await expect(terminal(page)).toBeFocused();
   await yank();

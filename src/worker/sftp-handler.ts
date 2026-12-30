@@ -70,6 +70,7 @@ type PlannedArchiveEntry =
       permissions?: number;
     };
 const MAX_SFTP_FILE_SIZE = 500 * 1024 * 1024; // 500MB limit
+const MAX_PENDING_UPLOAD_CHUNKS = 1024; // Bound tiny stream fragments independently of bytes.
 const EDITOR_MAX_FILE_SIZE = 2 * 1024 * 1024; // 在线编辑仅限小文本文件
 const BINARY_SNIFF_BYTES = 8192; // 与 Git 一致的空字节嗅探窗口
 
@@ -90,7 +91,7 @@ type SendChannelChunkFn = (chunk: ChannelDataChunk, channel: SSHChannel) => Prom
 type SendJSONFn = (msg: any) => void;
 type SendBinaryFn = (data: Uint8Array) => void;
 type SendDebugFn = (message: string) => void;
-type ComputeChecksumFn = (path: string) => Promise<string | null>;
+type ComputeChecksumFn = (path: string, signal?: AbortSignal) => Promise<string | null>;
 type SFTPOperation =
   | 'init'
   | 'list'
@@ -113,8 +114,9 @@ export class SFTPHandler {
   private sendDebug: SendDebugFn;
   private debugEnabled: boolean;
   private computeChecksum?: ComputeChecksumFn;
+  private readonly abortController = new AbortController();
   private ready: boolean = false;
-  private sftpSendQueue: Array<{ data: Uint8Array; offset: number }> = [];
+  private sftpSendQueue: Array<{ data: Uint8Array; offset: number } | undefined> = [];
   private sftpSendQueueHead: number = 0;
   private sftpSendFlushInProgress: boolean = false;
   private downloadCancelled: boolean = false;
@@ -129,7 +131,7 @@ export class SFTPHandler {
   private uploadAcceptingChunks = false;
   private uploadAborting = false;
   private readonly pendingUploadChunks = new Set<Promise<void>>();
-  private uploadWritePromises: Set<Promise<void>> = new Set();
+  private readonly uploadWriteWaiters: Array<() => void> = [];
   private uploadError: Error | null = null;
 
   // SFTP channel data send (wraps SFTP packets in CHANNEL_DATA)
@@ -145,7 +147,7 @@ export class SFTPHandler {
     this.sftpSendFlushInProgress = true;
     try {
       while (this.sftpSendQueueHead < this.sftpSendQueue.length) {
-        const current = this.sftpSendQueue[this.sftpSendQueueHead];
+        const current = this.sftpSendQueue[this.sftpSendQueueHead]!;
         const chunk = this.channel.takeChannelDataChunk(current.data, current.offset);
         if (!chunk) {
           if (this.debugEnabled)
@@ -156,10 +158,15 @@ export class SFTPHandler {
         }
 
         await this.sendChannelChunk(chunk, this.channel);
+        if (this.sftpSendQueue[this.sftpSendQueueHead] !== current) return; // Disposed while sending.
 
         current.offset += chunk.bytesConsumed;
         if (current.offset >= current.data.length) {
-          this.sftpSendQueueHead++;
+          this.sftpSendQueue[this.sftpSendQueueHead++] = undefined;
+          if (this.sftpSendQueueHead >= 64 && this.sftpSendQueueHead * 2 >= this.sftpSendQueue.length) {
+            this.sftpSendQueue = this.sftpSendQueue.slice(this.sftpSendQueueHead);
+            this.sftpSendQueueHead = 0;
+          }
         }
       }
 
@@ -176,6 +183,8 @@ export class SFTPHandler {
 
   private readonly isTunnel: boolean;
   private readonly maxInFlightWrites: number;
+  private readonly uploadChunkSize: number;
+  private readonly uploadWindowBytes: number;
   private readonly progressBytesThreshold: number;
 
   constructor(
@@ -201,6 +210,8 @@ export class SFTPHandler {
     this.isTunnel = isTunnel;
     const uploadPolicy = getSFTPUploadPolicy(isTunnel);
     this.maxInFlightWrites = uploadPolicy.maxInFlightWrites;
+    this.uploadChunkSize = uploadPolicy.chunkSize;
+    this.uploadWindowBytes = uploadPolicy.maxWindowBytes;
     this.progressBytesThreshold = uploadPolicy.progressAckBytes;
 
     this.sftp.setSendCallback(this.channelDataSend);
@@ -218,6 +229,7 @@ export class SFTPHandler {
   dispose(): void {
     this.ready = false;
     this.downloadCancelled = true;
+    this.abortController.abort();
     this.resetUploadState();
     this.sftpSendQueue = [];
     this.sftpSendQueueHead = 0;
@@ -233,7 +245,6 @@ export class SFTPHandler {
     this.uploadBytesSinceProgress = 0;
     this.uploadTotalSize = 0;
     this.uploadPath = '';
-    this.uploadWritePromises.clear();
     this.uploadError = null;
   }
 
@@ -252,21 +263,10 @@ export class SFTPHandler {
     });
   }
 
-  private trackUploadWrite(writePromise: Promise<void>): Promise<void> {
-    const safePromise = writePromise
-      .catch((e) => {
-        const error = e instanceof Error ? e : new Error(String(e));
-        if (!this.uploadError) {
-          this.uploadError = error;
-          this.sendError('upload', '写入文件失败: ' + error.message);
-        }
-      })
-      .finally(() => {
-        this.uploadWritePromises.delete(safePromise);
-      });
-
-    this.uploadWritePromises.add(safePromise);
-    return safePromise;
+  private failUpload(message: string): void {
+    if (this.uploadError) return;
+    this.uploadError = new Error(message);
+    this.sendError('upload', message);
   }
 
   private async drainUploadWrites(abortQueued: boolean = false): Promise<void> {
@@ -277,11 +277,14 @@ export class SFTPHandler {
     await Promise.allSettled(this.pendingUploadChunks);
   }
 
-  private async closeUploadHandle(): Promise<void> {
+  private async closeUploadHandle(): Promise<Error | undefined> {
     const handle = this.uploadHandle;
     this.uploadHandle = null;
-    if (handle) {
-      await this.sftp.closeHandle(handle).catch(() => {});
+    if (!handle) return;
+    try {
+      await this.sftp.closeHandle(handle);
+    } catch (e) {
+      return e instanceof Error ? e : new Error(String(e));
     }
   }
 
@@ -350,9 +353,9 @@ export class SFTPHandler {
   }
 
   // List directory
-  async listDirectory(path: string): Promise<void> {
+  async listDirectory(path: string, requestId?: string): Promise<void> {
     if (!this.ready) {
-      this.sendError('list', 'SFTP 未就绪');
+      this.sendError('list', 'SFTP 未就绪', undefined, requestId);
       return;
     }
 
@@ -385,12 +388,12 @@ export class SFTPHandler {
 
       if (openType === SSH_FXP_STATUS) {
         const status = this.sftp.parseStatusResponse(openResp);
-        this.sendError('list', status.message);
+        this.sendError('list', status.message, undefined, requestId);
         return;
       }
 
       if (openType !== SSH_FXP_HANDLE) {
-        this.sendError('list', '打开目录失败');
+        this.sendError('list', '打开目录失败', undefined, requestId);
         return;
       }
 
@@ -412,12 +415,13 @@ export class SFTPHandler {
 
       this.sendJSON({
         type: 'sftp_list_result',
+        ...(requestId ? { requestId } : {}),
         path: resolvedPath,
         entries: formatted,
         isTruncated,
       });
     } catch (e) {
-      this.sendError('list', '列出目录失败: ' + (e instanceof Error ? e.message : String(e)));
+      this.sendError('list', '列出目录失败: ' + (e instanceof Error ? e.message : String(e)), undefined, requestId);
     }
   }
 
@@ -1167,9 +1171,9 @@ export class SFTPHandler {
    * sftp_edit_start（元数据）→ 二进制分块 → sftp_edit_done。
    * 二进制文件在发送前拒绝，不产生半途报文。
    */
-  async editReadFile(path: string): Promise<void> {
+  async editReadFile(path: string, requestId?: string): Promise<void> {
     if (!this.ready) {
-      this.sendError('edit', 'SFTP 未就绪');
+      this.sendError('edit', 'SFTP 未就绪', undefined, requestId);
       return;
     }
 
@@ -1179,18 +1183,18 @@ export class SFTPHandler {
 
       if (statType === SSH_FXP_STATUS) {
         const status = this.sftp.parseStatusResponse(statResp);
-        this.sendError('edit', status.message);
+        this.sendError('edit', status.message, undefined, requestId);
         return;
       }
       if (statType !== SSH_FXP_ATTRS) {
-        this.sendError('edit', '获取文件信息失败');
+        this.sendError('edit', '获取文件信息失败', undefined, requestId);
         return;
       }
 
       const attrs = this.sftp.parseAttrsResponse(statResp);
       const fileType = getFileTypeFromPermissions(attrs.permissions ?? 0);
       if (fileType === 'dir') {
-        this.sendError('edit', '目标路径是目录，无法编辑');
+        this.sendError('edit', '目标路径是目录，无法编辑', undefined, requestId);
         return;
       }
 
@@ -1199,7 +1203,7 @@ export class SFTPHandler {
         this.sendError(
           'edit',
           `文件过大 (${formatFileSize(fileSize)})，在线编辑最大支持 ${formatFileSize(EDITOR_MAX_FILE_SIZE)}`,
-          'too_large'
+          'too_large', requestId
         );
         return;
       }
@@ -1209,11 +1213,11 @@ export class SFTPHandler {
 
       if (openType === SSH_FXP_STATUS) {
         const status = this.sftp.parseStatusResponse(openResp);
-        this.sendError('edit', status.message);
+        this.sendError('edit', status.message, undefined, requestId);
         return;
       }
       if (openType !== SSH_FXP_HANDLE) {
-        this.sendError('edit', '打开文件失败');
+        this.sendError('edit', '打开文件失败', undefined, requestId);
         return;
       }
 
@@ -1226,21 +1230,29 @@ export class SFTPHandler {
       }
 
       if (containsBinaryMarker(content)) {
-        this.sendError('edit', '文件包含二进制内容，不支持在线编辑', 'binary');
+        this.sendError('edit', '文件包含二进制内容，不支持在线编辑', 'binary', requestId);
         return;
       }
 
-      const mtime = attrs.mtime ?? 0;
-      this.sendJSON({ type: 'sftp_edit_start', path, size: fileSize, mtime });
+      // A shorter read can mean log rotation or a premature EOF. Only expose a
+      // confirmed shrink. Retain the original mtime for the save-time conflict check.
+      if (content.length !== fileSize) {
+        const latest = await this.sftp.stat(path);
+        if (latest[0] !== SSH_FXP_ATTRS || this.sftp.parseAttrsResponse(latest).size !== content.length) {
+          throw new Error('文件大小已变化，请重新打开');
+        }
+      }
+      const meta = { path, size: content.length, mtime: attrs.mtime ?? 0, ...(requestId ? { requestId } : {}) };
+      this.sendJSON({ type: 'sftp_edit_start', ...meta });
 
       for (let offset = 0; offset < content.length; offset += DOWNLOAD_CHUNK_SIZE) {
         const end = Math.min(offset + DOWNLOAD_CHUNK_SIZE, content.length);
         this.sendBinary(content.subarray(offset, end));
       }
 
-      this.sendJSON({ type: 'sftp_edit_done', path, size: fileSize, mtime });
+      this.sendJSON({ type: 'sftp_edit_done', ...meta });
     } catch (e) {
-      this.sendError('edit', '读取文件失败: ' + (e instanceof Error ? e.message : String(e)));
+      this.sendError('edit', '读取文件失败: ' + (e instanceof Error ? e.message : String(e)), undefined, requestId);
     }
   }
 
@@ -1276,6 +1288,7 @@ export class SFTPHandler {
       }
 
       const chunkData = this.sftp.parseDataResponse(readResp);
+      if (chunkData.length > length - loaded) throw new Error('读取响应超过请求长度');
       if (chunkData.length === 0) break;
 
       chunks.push(chunkData);
@@ -1408,18 +1421,25 @@ export class SFTPHandler {
 
   // Handle upload chunk (binary data from frontend)
   async onUploadChunk(data: Uint8Array): Promise<void> {
-    if (!this.uploadHandle || !this.uploadAcceptingChunks) {
+    if (!this.uploadHandle) {
       this.sendError('upload', '上传未初始化');
       return;
     }
-
-    if (this.uploadError) {
-      throw this.uploadError;
+    if (this.uploadError || this.uploadAborting) return;
+    if (!this.uploadAcceptingChunks || !data.length || data.length > this.uploadChunkSize) {
+      this.failUpload('无效的上传分片');
+      return;
     }
-
     if (data.length > this.uploadTotalSize - this.uploadOffset) {
-      this.uploadError = new Error('上传数据超过声明的文件大小');
-      this.sendError('upload', this.uploadError.message);
+      this.failUpload('上传数据超过声明的文件大小');
+      return;
+    }
+    // The browser checks its window before sending a whole chunk, which may straddle the limit.
+    if (
+      this.uploadOffset - this.uploadBytesWritten >= this.uploadWindowBytes ||
+      this.pendingUploadChunks.size >= MAX_PENDING_UPLOAD_CHUNKS
+    ) {
+      this.failUpload('上传待写入数据超出限制');
       return;
     }
 
@@ -1432,27 +1452,21 @@ export class SFTPHandler {
       await write;
     } finally {
       this.pendingUploadChunks.delete(write);
+      this.uploadWriteWaiters.shift()?.();
     }
   }
 
   private async writeUploadChunk(handle: Uint8Array, writeOffset: number, data: Uint8Array): Promise<void> {
-    // Bounded write pipeline: 512KiB in tunnel mode, unchanged 2MiB in direct mode.
-    while (
-      this.uploadWritePromises.size >= this.maxInFlightWrites &&
-      !this.uploadError &&
-      !this.uploadAborting &&
-      this.uploadHandle === handle
-    ) {
-      await Promise.race(Array.from(this.uploadWritePromises));
+    // Count earlier chunks only. Pass each freed slot to one waiter, without repeatedly
+    // attaching Promise.race callbacks to a possibly slow write.
+    if (this.pendingUploadChunks.size >= this.maxInFlightWrites) {
+      await new Promise<void>(resolve => this.uploadWriteWaiters.push(resolve));
     }
+    if (this.uploadHandle !== handle || this.uploadError || this.uploadAborting) return;
 
-    if (this.uploadHandle !== handle || this.uploadError || this.uploadAborting) {
-      return;
-    }
-
-    const writePromise = (async () => {
+    try {
       const resp = await this.sftp.writeFile(handle, writeOffset, data);
-      if (this.uploadHandle !== handle || this.uploadAborting) return;
+      if (this.uploadHandle !== handle || this.uploadError || this.uploadAborting) return;
       const type = resp[0];
 
       if (type !== SSH_FXP_STATUS) throw new Error('无效的文件写入响应');
@@ -1474,21 +1488,22 @@ export class SFTPHandler {
         });
         this.uploadBytesSinceProgress = 0;
       }
-    })();
-
-    await this.trackUploadWrite(writePromise);
+    } catch (e) {
+      if (this.uploadHandle === handle && !this.uploadAborting) {
+        this.failUpload('写入文件失败: ' + (e instanceof Error ? e.message : String(e)));
+      }
+    }
   }
 
   // Finish upload
   async uploadEnd(expectedHash?: string): Promise<void> {
     await this.drainUploadWrites();
 
-    const error = this.uploadError ?? (this.uploadHandle && this.uploadBytesWritten === this.uploadTotalSize
-      ? null : new Error('上传数据不完整'));
     const uploadedPath = this.uploadPath;
     const uploadedBytes = this.uploadBytesWritten;
-
-    await this.closeUploadHandle();
+    const complete = this.uploadHandle && !this.uploadAborting && uploadedBytes === this.uploadTotalSize;
+    const closeError = await this.closeUploadHandle();
+    const error = this.uploadError ?? closeError ?? (complete ? null : new Error('上传数据不完整'));
 
     if (error) {
       // 出现错误时保留已写入的部分文件，不调用 removeIncompleteUpload，以便断点续传！
@@ -1507,11 +1522,19 @@ export class SFTPHandler {
 
       if (this.computeChecksum && uploadedPath) {
         try {
-          actualHash = await this.computeChecksum(uploadedPath);
+          actualHash = await this.computeChecksum(uploadedPath, this.abortController.signal);
+          if (this.abortController.signal.aborted) {
+            this.resetUploadState();
+            return;
+          }
           if (actualHash && typeof expectedHash === 'string' && expectedHash.trim()) {
             hashMatch = actualHash.toLowerCase() === expectedHash.trim().toLowerCase();
           }
         } catch {
+          if (this.abortController.signal.aborted) {
+            this.resetUploadState();
+            return;
+          }
           /* 校验为增强特性，异常时不阻断上传成功结果 */
         }
       }
@@ -1679,6 +1702,13 @@ export class SFTPHandler {
     dirPath: string, budget = new SFTPDeleteBudget(), depth = 0
   ): Promise<void> {
     budget.checkDepth(depth);
+    // READDIR attributes can be stale. Require a fresh, explicit directory mode at every level.
+    budget.takeRequests();
+    const attrs = await this.sftp.lstat(dirPath, { deadline: budget.deadline });
+    if (attrs[0] !== SSH_FXP_ATTRS ||
+        ((this.sftp.parseAttrsResponse(attrs).permissions ?? 0) & SSH_S_IFMT) !== SSH_S_IFDIR) {
+      throw new Error('无法确认目录类型，已停止递归删除');
+    }
     budget.takeRequests(2); // Reserve OPENDIR + its mandatory cleanup CLOSE.
     const openResp = await this.sftp.openDir(dirPath, { deadline: budget.deadline });
     const openType = openResp[0];
@@ -1775,13 +1805,6 @@ export class SFTPHandler {
         // Generic Failure may mean non-empty, but is not proof of ENOTEMPTY.
         // Never use message text to turn an explicit permission failure into recursion.
         if (status.code === SSH_FX_FAILURE) {
-          budget.takeRequests();
-          const attrs = await this.sftp.lstat(target, { deadline: budget.deadline });
-          if (attrs[0] !== SSH_FXP_ATTRS ||
-              ((this.sftp.parseAttrsResponse(attrs).permissions ?? 0) & SSH_S_IFMT) !== SSH_S_IFDIR) {
-            this.sendError('rmdir', status.message);
-            return;
-          }
           if (this.debugEnabled) {
             this.sendDebug(`[SFTP] rmdir failed with Failure, attempting recursive deletion for: ${path}`);
           }

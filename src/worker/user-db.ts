@@ -2062,15 +2062,7 @@ export class UserDBDO {
     if (ownerUserId !== userId) {
       return Response.json({ error: 'Forbidden' }, { status: 403 });
     }
-    const now = Date.now();
-    this.db.exec(
-      `UPDATE ssh_shares SET status = 'expired', closed_at = ?
-       WHERE user_id = ? AND server_id = ? AND status = 'unused' AND expires_at <= ?`,
-      now,
-      userId,
-      serverId,
-      now
-    );
+    // 链接过期不等于会话结束：认领通知可能仍在途中，只有 SSHShareDO 可确认终态。
     const rows = this.db
       .exec(
         `SELECT id, server_id, expires_at, max_session_seconds, status,
@@ -2293,15 +2285,21 @@ export class UserDBDO {
     }
     this.db.exec(
       `UPDATE ssh_shares SET status = ?,
-       claimed_at = COALESCE(?, claimed_at),
-       active_at = COALESCE(?, active_at),
-       closed_at = COALESCE(?, closed_at)
-       WHERE id = ?`,
+       claimed_at = COALESCE(claimed_at, ?),
+       active_at = COALESCE(active_at, ?),
+       closed_at = COALESCE(closed_at, ?)
+       WHERE id = ? AND (
+         status = 'unused' OR
+         (status = 'claimed' AND ? IN ('active', 'closed', 'revoked', 'expired')) OR
+         (status = 'active' AND ? IN ('closed', 'revoked', 'expired'))
+       )`,
       body.status,
       body.claimed_at ?? null,
       body.active_at ?? null,
       body.closed_at ?? null,
-      shareId
+      shareId,
+      body.status,
+      body.status
     );
     return Response.json({ success: true });
   }

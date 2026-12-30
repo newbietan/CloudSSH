@@ -654,17 +654,13 @@ export class ExpiryStore {
         ? settings.remind_days_before
         : DEFAULT_REMIND_DAYS_BEFORE;
 
-      if (settings.retry_after != null && settings.retry_count < MAX_RETRY_COUNT) {
-        consider(Math.max(nowMs + 1000, settings.retry_after));
-      }
-
+      // Backoff is a floor on live reminders, not an independent alarm. A stale retry
+      // must not reschedule itself after the last due server was removed or renewed.
       const exhaustedToday =
         settings.retry_count >= MAX_RETRY_COUNT && settings.retry_day === todayIso;
-      if (exhaustedToday) {
-        const tomorrowIso = addDaysIso(todayIso, 1);
-        consider(localDateTimeToUtcMs(tomorrowIso, DEFAULT_REMINDER_HOUR, 0, tz));
-        continue;
-      }
+      const notBefore = exhaustedToday
+        ? localDateTimeToUtcMs(addDaysIso(todayIso, 1), DEFAULT_REMINDER_HOUR, 0, tz)
+        : settings.retry_after ?? 0;
 
       const rows = this.liveExpiryRows(settings.user_id);
       for (const row of rows) {
@@ -692,7 +688,7 @@ export class ExpiryStore {
         if (!targetExpiryDate) continue;
         const remindDateIso = addDaysIso(targetExpiryDate, -remindDays);
         const triggerMs = localDateTimeToUtcMs(remindDateIso, DEFAULT_REMINDER_HOUR, 0, tz);
-        consider(Math.max(nowMs + 1000, triggerMs));
+        consider(Math.max(nowMs + 1000, notBefore, triggerMs));
       }
     }
 

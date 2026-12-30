@@ -57,6 +57,9 @@ const githubBindings = { GITHUB_CLIENT_ID: 'client', GITHUB_CLIENT_SECRET: 'secr
 const githubSession = (id: number) => githubSessionCookie(id, githubBindings.GITHUB_CLIENT_SECRET).slice('session='.length);
 const sftpSession = 'session:1700000000000:571672ea-d71b-4b5f-a984-df361f49270a';
 const sftpToken = '685a28c7-3513-4e83-9f83-9c374e15c42c';
+const connectNonce = '0ddf781d-bf71-41f8-97ce-443b2a5a8675';
+const resumeToken = 'ad'.repeat(32);
+const resumePath = `/api/ssh?session=${sftpSession}&resume_token=${resumeToken}`;
 const sftpAttachPath = `/api/ssh/sftp?session=${sftpSession}&token=${sftpToken}`;
 
 function makeRequest(
@@ -129,6 +132,40 @@ describe('Cookie API 写请求的同源边界', () => {
   });
 });
 
+describe('敏感响应与公开请求体边界', () => {
+  it.each(['/api/servers/7/memory', '/api/credentials', '/api/auth/me', '/api/config'])(
+    '%s 返回 no-store', async path => {
+      const worker = await loadWorker();
+      const userDbStub = makeDOStub(() => Response.json({ id: 1, github_id: 42 }));
+      const response = await worker.fetch(makeRequest(path, { cookies: { session: githubSession(42) } }),
+        makeEnv({ ...githubBindings, userDbStub }));
+      expect(response.status).toBe(200);
+      expect(response.headers.get('Cache-Control')).toBe('no-store');
+    }
+  );
+
+  it.each(['/api/verify', '/api/share/claim'])('%s 无 Content-Length 时按流拒绝超限请求', async path => {
+    const worker = await loadWorker();
+    const share = makeDOStub(() => new Response(null, { status: 503 }));
+    const cancel = vi.fn();
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ token: 't'.repeat(43) })));
+        controller.enqueue(new TextEncoder().encode(' '.repeat(8192)));
+        controller.enqueue(new TextEncoder().encode(' '));
+        controller.close();
+      },
+      cancel,
+    });
+    const request = new Request(`https://cloudssh.test${path}`, { method: 'POST', body, duplex: 'half' } as RequestInit);
+    const response = await worker.fetch(request, makeEnv({ TURNSTILE_SECRET: 'secret', sshShareStub: share }));
+    expect(response.status).toBe(413);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(share.fetch).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe('Session 路由验证', () => {
   it.each([
     ['匿名模式忽略会话', {}, githubSession(42)],
@@ -187,8 +224,8 @@ describe('Session 路由验证', () => {
 describe('内部 SSH 头部只能由 Worker 权威注入', () => {
   it.each([
     '/api/ssh',
-    '/api/ssh?token=123:ticket',
-    '/api/ssh?session=session-1&resume_token=resume',
+    `/api/ssh?token=123:${connectNonce}`,
+    resumePath,
     sftpAttachPath,
   ])('清除 %s 上客户端传入的设备公钥', async path => {
     const worker = await loadWorker();
@@ -197,12 +234,12 @@ describe('内部 SSH 头部只能由 Worker 权威注入', () => {
       forwarded = request;
       return new Response('forwarded');
     });
-    const userDbStub = makeDOStub(() => Response.json({
-      host: 'ssh.example.com', port: 22, username: 'alice', githubId: '123',
-    }));
+    const userDbStub = makeDOStub(req => req.url.endsWith('/session/verify')
+      ? Response.json({ id: 1, github_id: 123 })
+      : Response.json({ host: 'ssh.example.com', port: 22, username: 'alice', githubId: '123' }));
     const result = await worker.fetch(makeRequest(path, { headers: {
       Upgrade: 'websocket', Origin: 'https://cloudssh.test', 'x-share-device-key': 'attacker-key',
-    } }), makeEnv({ sshSessionStub, userDbStub }));
+    }, cookies: { session: githubSession(123) } }), makeEnv({ ...githubBindings, sshSessionStub, userDbStub }));
     expect(result.status).toBe(200);
     expect(forwarded!.headers.get('x-share-device-key')).toBeNull();
   });
@@ -214,7 +251,7 @@ describe('内部 SSH 头部只能由 Worker 权威注入', () => {
       let forwarded: Request | undefined;
       const sshSessionStub = makeDOStub(request => {
         forwarded = request;
-        return new Response('forwarded');
+        return { status: 101, webSocket: {} } as Response;
       });
       const sshShareStub = makeDOStub(() => Response.json({
         config: { host: 'ssh.example.com', port: 22, username: 'alice', githubId: '123',
@@ -225,7 +262,8 @@ describe('内部 SSH 头部只能由 Worker 权威注入', () => {
           Upgrade: 'websocket', Origin: 'https://cloudssh.test', 'x-share-device-key': 'attacker-key',
         } }
       ), makeEnv({ sshSessionStub, sshShareStub }));
-      expect(result.status).toBe(200);
+      expect(result.status).toBe(101);
+      expect(sshShareStub.fetch).toHaveBeenCalledOnce();
       expect(forwarded!.headers.get('x-share-device-key')).toBe(devicePubKey);
     }
   );
@@ -801,12 +839,12 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
     });
     // DoH responses for validateBaseUrlWithDNS (api.example.com → public IP)
     fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ Answer: [{ type: 1, data: '93.184.216.34' }] }), {
+      new Response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '93.184.216.34' }] }), {
         headers: { 'Content-Type': 'application/dns-json' },
       })
     );
     fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ Answer: [] }), {
+      new Response(JSON.stringify({ Status: 0, Answer: [] }), {
         headers: { 'Content-Type': 'application/dns-json' },
       })
     );
@@ -873,7 +911,7 @@ describe('安全 — SSRF 接缝（AI base_url）', () => {
             ? input.toString()
             : (input as Request).url;
       if (urlStr.includes('cloudflare-dns.com')) {
-        return new Response(JSON.stringify({ Answer: [{ type: 1, data: '93.184.216.34' }] }), {
+        return new Response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '93.184.216.34' }] }), {
           headers: { 'Content-Type': 'application/dns-json' },
         });
       }
@@ -1134,7 +1172,7 @@ describe('安全 — 跨站 WebSocket 劫持（CSWSH）', () => {
   it.each([
     ['匿名 SSH 跨域', '/api/ssh', 'https://evil.attacker.com'],
     ['匿名 SSH 缺少 Origin', '/api/ssh', undefined],
-    ['一次性 token SSH 缺少 Origin', '/api/ssh?token=987:one-time-token', undefined],
+    ['一次性 token SSH 缺少 Origin', `/api/ssh?token=987:${connectNonce}`, undefined],
     ['SFTP attach 缺少 Origin', sftpAttachPath, undefined],
   ])('%s → 403 Forbidden', async (_name, path, origin) => {
     const worker = await loadWorker();
@@ -1152,11 +1190,43 @@ describe('安全 — 跨站 WebSocket 劫持（CSWSH）', () => {
 // =====================================================================
 
 describe('安全 — 一次性 token 与接缝鉴权', () => {
+  it.each([
+    [`?session=${sftpSession}`, 400],
+    [`?resume_token=${resumeToken}`, 400],
+    [`?session=invalid&resume_token=${resumeToken}`, 400],
+    [`?session=${sftpSession}&resume_token=${'g'.repeat(64)}`, 400],
+    [`?session=${sftpSession}&resume_token=${resumeToken.slice(1)}`, 400],
+    [`?session=${sftpSession}&resume_token=${resumeToken}&session=other`, 400],
+    [`?session=${sftpSession}&resume_token=${resumeToken}&token=123:${connectNonce}`, 400],
+    [`?session=${sftpSession}&resume_token=${resumeToken}`, 401],
+  ] as const)('拒绝无效或未授权的普通恢复请求 %s', async (query, status) => {
+    const worker = await loadWorker();
+    const env = makeEnv({ REQUIRE_AUTH: 'true' });
+    const req = makeRequest(`/api/ssh${query}`, {
+      headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
+    });
+    expect((await worker.fetch(req, env)).status).toBe(status);
+    expect(env.SSH_SESSION.idFromName).not.toHaveBeenCalled();
+  });
+
+  it.each([['GET', undefined], ['POST', 'websocket']] as const)(
+    '恢复入口必须使用 GET WebSocket 升级 (%s, %s)', async (method, upgrade) => {
+      const worker = await loadWorker();
+      const env = makeEnv();
+      const req = makeRequest(resumePath, {
+        method, headers: { Origin: 'https://cloudssh.test', ...(upgrade && { Upgrade: upgrade }) },
+      });
+      expect((await worker.fetch(req, env)).status).toBe(426);
+      expect(env.SSH_SESSION.idFromName).not.toHaveBeenCalled();
+    }
+  );
+
   it('connect token 使用 githubId 前缀定位 UserDBDO 分片', async () => {
     const worker = await loadWorker();
     const idFromName = vi.fn(() => 'do-userdb');
-    const userDbStub = makeDOStub(() =>
-      Response.json({
+    const userDbStub = makeDOStub(req => req.url.endsWith('/session/verify')
+      ? Response.json({ id: 12, github_id: 987 })
+      : Response.json({
         host: 'ssh.example.com',
         port: 22,
         username: 'alice',
@@ -1171,10 +1241,11 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
       forwardedConfig = header ? JSON.parse(decodeURIComponent(header)) : null;
       return new Response('forwarded');
     });
-    const env = makeEnv({ sshSessionStub });
+    const env = makeEnv({ ...githubBindings, sshSessionStub });
     env.USER_DB = { idFromName, get: () => userDbStub } as any;
 
-    const req = makeRequest('/api/ssh?token=987:one-time-token', {
+    const req = makeRequest(`/api/ssh?token=987:${connectNonce}`, {
+      cookies: { session: githubSession(987) },
       headers: {
         'CF-Connecting-IP': '203.0.113.20',
         Upgrade: 'websocket',
@@ -1193,50 +1264,24 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
     );
   });
 
-  it('白名单变更后拒绝尚未消费的一次性连接 token', async () => {
+  it.each([
+    ['强制登录', { ...githubBindings, REQUIRE_AUTH: 'true' }, undefined, 401],
+    ['可选登录', githubBindings, undefined, 401],
+    ['白名单变更', { ...githubBindings, GITHUB_ALLOWED_USER_IDS: '42' }, githubSession(987), 401],
+    ['匿名模式', {}, githubSession(987), 403],
+  ] as const)('%s 时无有效登录不能消费服务器票据', async (_, bindings, session, status) => {
     const worker = await loadWorker();
-    const userDbStub = makeDOStub(() =>
-      Response.json({
-        host: 'ssh.example.com',
-        port: 22,
-        username: 'alice',
-        password: 'secret',
-        userId: '12',
-        githubId: '987',
-      })
-    );
-    const sshSessionStub = makeDOStub(() => new Response('forwarded'));
-    const env = makeEnv({
-      GITHUB_ALLOWED_USER_IDS: '42',
-      userDbStub,
-      sshSessionStub,
-    });
-    const req = makeRequest('/api/ssh?token=987:one-time-token', {
+    const env = makeEnv(bindings);
+    const req = makeRequest(`/api/ssh?token=987:${connectNonce}`, {
       headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
+      cookies: session ? { session } : undefined,
     });
-
-    const res = await worker.fetch(req, env);
-
-    expect(res.status).toBe(403);
-    expect(sshSessionStub.fetch).not.toHaveBeenCalled();
+    expect((await worker.fetch(req, env)).status).toBe(status);
+    expect(env.USER_DB.idFromName).not.toHaveBeenCalled();
+    expect(env.SSH_SESSION.idFromName).not.toHaveBeenCalled();
   });
 
-  it('强制登录时一次性连接 token 仍要求有效 session', async () => {
-    const worker = await loadWorker();
-    const userDbStub = makeDOStub(() =>
-      Response.json({ error: 'not authenticated' }, { status: 401 })
-    );
-    const env = makeEnv({ REQUIRE_AUTH: 'true', userDbStub });
-    const req = makeRequest('/api/ssh?token=987:one-time-token', {
-      headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
-    });
-
-    const res = await worker.fetch(req, env);
-
-    expect(res.status).toBe(401);
-  });
-
-  it('强制登录时一次性连接 token 必须属于当前 GitHub 用户', async () => {
+  it.each(['true', 'false'])('REQUIRE_AUTH=%s 时票据必须属于当前 GitHub 用户', async required => {
     const worker = await loadWorker();
     const userDbStub = makeDOStub((request) => {
       if (request.url.includes('/internal/session/verify')) {
@@ -1262,11 +1307,11 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
     const sshSessionStub = makeDOStub(() => new Response('forwarded'));
     const env = makeEnv({
       ...githubBindings,
-      REQUIRE_AUTH: 'true',
+      REQUIRE_AUTH: required,
       userDbStub,
       sshSessionStub,
     });
-    const req = makeRequest('/api/ssh?token=987:one-time-token', {
+    const req = makeRequest(`/api/ssh?token=987:${connectNonce}`, {
       headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
       cookies: { session: githubSession(42) },
     });
@@ -1274,24 +1319,38 @@ describe('安全 — 一次性 token 与接缝鉴权', () => {
     const res = await worker.fetch(req, env);
 
     expect(res.status).toBe(403);
+    expect(userDbStub.fetch).toHaveBeenCalledTimes(1);
     expect(sshSessionStub.fetch).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['forged_token_xyz', 400],
-    ['123:forged_token_xyz', 403],
-  ])('伪造 connect token %s → %s；格式错误时不访问用户库', async (token, status) => {
+    '', 'forged_token_xyz', '123:forged_token_xyz', `123:ag1.short.${connectNonce}`,
+    `9007199254740992:${connectNonce}`, `123:${connectNonce}&token=other`,
+  ])('拒绝格式错误的 connect token %s 且不访问账号或会话对象', async token => {
     const worker = await loadWorker();
-    const userDbStub = makeDOStub(() => new Response('{"error":"invalid"}', { status: 403 }));
-    const env = makeEnv({ userDbStub });
+    const env = makeEnv(githubBindings);
     const req = makeRequest(`/api/ssh?token=${token}`, {
       headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
+      cookies: { session: githubSession(123) },
     });
-    const res = await worker.fetch(req, env);
-    expect(res.status).toBe(status);
-    const data = await res.json();
-    expect((data as { error?: string }).error).toMatch(/token|无效|expired/i);
-    expect(userDbStub.fetch).toHaveBeenCalledTimes(status === 400 ? 0 : 1);
+    expect((await worker.fetch(req, env)).status).toBe(400);
+    expect(env.USER_DB.idFromName).not.toHaveBeenCalled();
+    expect(env.SSH_SESSION.idFromName).not.toHaveBeenCalled();
+  });
+
+  it('同账号有效登录仍须成功消费一次性票据', async () => {
+    const worker = await loadWorker();
+    const userDbStub = makeDOStub(req => req.url.endsWith('/session/verify')
+      ? Response.json({ id: 12, github_id: 123 })
+      : new Response(null, { status: 403 }));
+    const env = makeEnv({ ...githubBindings, userDbStub });
+    const req = makeRequest(`/api/ssh?token=123:${connectNonce}`, {
+      headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
+      cookies: { session: githubSession(123) },
+    });
+    expect((await worker.fetch(req, env)).status).toBe(403);
+    expect(userDbStub.fetch).toHaveBeenCalledTimes(2);
+    expect(env.SSH_SESSION.idFromName).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1396,6 +1455,7 @@ describe('安全 — 一次性 SSH 分享边界', () => {
     const payload = (await response.json()) as { wsUrl: string };
 
     expect(response.status).toBe(200);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
     expect(payload.wsUrl).toContain('share_ticket=');
     expect(payload.wsUrl).toContain('share_ref=');
     expect(payload.wsUrl).not.toContain(token);
@@ -1495,9 +1555,10 @@ describe('安全 — 一次性 SSH 分享边界', () => {
       })
     );
     let forwardedConfig: any;
+    const upgraded = { status: 101, webSocket: {} } as Response;
     const sessionStub = makeDOStub((request) => {
       forwardedConfig = JSON.parse(decodeURIComponent(request.headers.get('x-ssh-config')!));
-      return new Response('forwarded');
+      return upgraded;
     });
     const env = makeEnv({
       REQUIRE_AUTH: 'true',
@@ -1519,7 +1580,8 @@ describe('安全 — 一次性 SSH 分享边界', () => {
       }),
       env
     );
-    expect(accepted.status).toBe(200);
+    expect(accepted).toBe(upgraded);
+    expect(shareStub.fetch).toHaveBeenCalledOnce();
     expect(forwardedConfig.sessionPolicy).toEqual(
       expect.objectContaining({
         source: 'share',
@@ -1527,6 +1589,40 @@ describe('安全 — 一次性 SSH 分享边界', () => {
         allowSftp: true,
       })
     );
+  });
+
+  it.each([
+    ['响应丢失', 500], ['响应无法解析', 500], ['策略不匹配', 500],
+    ['所有者准入失效', 403], ['转发异常', 500], ['升级被拒', 503],
+  ] as const)('分享消费后%s，仅按本次消费的会话名终结', async (failure, status) => {
+    const worker = await loadWorker();
+    const shareRef = 'r'.repeat(43);
+    const sshShareStub = makeDOStub(request => {
+      if (request.url.endsWith('/session/closed')) return Response.json({ success: true });
+      if (failure === '响应丢失') throw new Error('DO_NOT_LEAK');
+      if (failure === '响应无法解析') return new Response('{DO_NOT_LEAK');
+      return Response.json({ config: {
+        githubId: '123', password: 'DO_NOT_LEAK',
+        sessionPolicy: { source: 'share', shareRef: failure === '策略不匹配' ? 'wrong' : shareRef },
+      } });
+    });
+    const sshSessionStub = makeDOStub(() => {
+      if (failure === '转发异常') throw new Error('DO_NOT_LEAK');
+      return new Response(null, { status: 503 });
+    });
+    const result = await worker.fetch(makeRequest(
+      `/api/ssh?share_ref=${shareRef}&share_ticket=${'t'.repeat(43)}`,
+      { headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' } }
+    ), makeEnv({ sshShareStub, sshSessionStub,
+      GITHUB_ALLOWED_USER_IDS: failure === '所有者准入失效' ? '456' : '123' }));
+    expect(result.status).toBe(status);
+    expect(await result.text()).not.toContain('DO_NOT_LEAK');
+    expect(sshShareStub.fetch).toHaveBeenCalledTimes(2);
+    const [[consume], [close]] = sshShareStub.fetch.mock.calls;
+    const { sessionName } = await consume.json<{ sessionName: string }>();
+    expect(sessionName).toMatch(/^share-session:/);
+    expect(new URL(close.url).pathname).toBe('/internal/session/closed');
+    expect(await close.json()).toEqual({ normal: false, sessionName, phase: 'forward' });
   });
 
   it('分享常开仍须经 ShareDO 核验凭证，拒绝时不启动 SSH 会话', async () => {

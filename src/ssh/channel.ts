@@ -46,6 +46,7 @@ export const SSH_CHANNEL_MAX_PACKET_SIZE = SSH_CHANNEL_DEFAULT_MAX_PACKET_SIZE;
 export class SSHChannel {
   private localChannelID: number = 0;
   private remoteChannelID: number = 0;
+  private openConfirmed = false;
   private localWindowSize: number = 2097152;
   private remoteWindowSize: number = 0;
   private maxPacketSize: number = SSH_CHANNEL_DEFAULT_MAX_PACKET_SIZE;
@@ -67,6 +68,11 @@ export class SSHChannel {
 
   getRemoteChannelID(): number {
     return this.remoteChannelID;
+  }
+
+  // Zero is a valid remote ID. Only OPEN_CONFIRMATION assigns it.
+  isOpenConfirmed(): boolean {
+    return this.openConfirmed;
   }
 
   isClosed(): boolean {
@@ -126,6 +132,7 @@ export class SSHChannel {
     let offset = 1;
     offset += 4;
     this.remoteChannelID = readUint32(payload, offset);
+    this.openConfirmed = true;
     offset += 4;
     this.remoteWindowSize = readUint32(payload, offset);
     offset += 4;

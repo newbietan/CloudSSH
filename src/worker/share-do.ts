@@ -10,6 +10,7 @@ const MS_PER_DAY = 86_400_000;
 
 const TERMINAL_SHARE_STATUSES: ReadonlySet<ShareStatus> = new Set(['closed', 'revoked', 'expired']);
 const CONNECT_TICKET_TTL_MS = 60_000;
+const OWNER_SYNC_RETRY_MS = 30_000;
 
 type ShareStatus = 'unused' | 'claimed' | 'active' | 'closed' | 'revoked' | 'expired';
 
@@ -33,7 +34,32 @@ interface ShareStateRow {
   audit_bytes: number;
   device_pub_key: string | null;
   audit_purge_due: number | null;
+  owner_sync_due: number | null;
   audit_retention_days: number | null;
+}
+
+interface SessionClosedBody {
+  normal?: boolean;
+  sessionName?: string;
+  phase?: 'forward' | 'dial';
+}
+
+/** 目标 SSHSession 接管前的失败，只能终结本次消费的会话。 */
+export async function notifyShareConnectionFailure(
+  env: Env, shareRef: string, sessionName: string, phase: 'forward' | 'dial'
+): Promise<void> {
+  try {
+    const stub = env.SSH_SHARE.get(env.SSH_SHARE.idFromName(shareRef));
+    const response = await stub.fetch(new Request('http://internal/internal/session/closed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ normal: false, sessionName, phase }),
+    }));
+    if (response.ok) return;
+  } catch {
+    // 不记录凭据、分享引用或原始异常。
+  }
+  console.error('Share connection failure notification unavailable');
 }
 
 interface ShareAdminScope { authMode: AuthMode; adminOwner?: string; adminRevision?: string }
@@ -143,6 +169,11 @@ export class SSHShareDO {
     } catch {
       /* column already exists */
     }
+    try {
+      this.db.exec('ALTER TABLE share_state ADD COLUMN owner_sync_due INTEGER');
+    } catch {
+      /* column already exists */
+    }
     // 迁移：审计保留天数（创建时可自定义；NULL 表示使用默认 90 天）。
     try {
       this.db.exec('ALTER TABLE share_state ADD COLUMN audit_retention_days INTEGER');
@@ -172,7 +203,7 @@ export class SSHShareDO {
         return await this.revoke('revoked');
       }
       if (url.pathname === '/internal/session/closed' && request.method === 'POST') {
-        return await this.closeSession(await request.json<{ normal?: boolean }>());
+        return await this.closeSession(await request.json<SessionClosedBody>());
       }
       if (url.pathname === '/internal/owner-view' && request.method === 'GET') {
         const ownerUserId = Number(url.searchParams.get('owner_user_id'));
@@ -194,19 +225,21 @@ export class SSHShareDO {
     const share = this.getShare();
     if (!share) return;
     const now = Date.now();
-    // 审计保留期：终态满 90 天自动清除明细并写入自动清理墓碑
-    if (
-      TERMINAL_SHARE_STATUSES.has(share.status) &&
-      share.audit_purge_due !== null &&
-      now >= share.audit_purge_due
-    ) {
-      await this.purgeAuditContent(share, 'share.audit_auto_purged');
-      this.db.exec('UPDATE share_state SET audit_purge_due = NULL');
+    if (TERMINAL_SHARE_STATUSES.has(share.status)) {
+      if (share.audit_purge_due !== null && now >= share.audit_purge_due) {
+        await this.purgeAuditContent(share, 'share.audit_auto_purged');
+        this.db.exec('UPDATE share_state SET audit_purge_due = NULL');
+      }
+      if (share.owner_sync_due != null && now >= share.owner_sync_due) {
+        this.db.exec('UPDATE share_state SET owner_sync_due = ?', null);
+        await this.syncOwnerMetadata(share, false);
+      }
+      await this.scheduleNextAlarm();
       return;
     }
     if (share.status === 'unused' && now >= share.expires_at) {
       await this.updateStatus(share, 'expired', now);
-      await this.syncOwnerMetadata(share, 'expired', { closedAt: now });
+      await this.syncOwnerMetadata(share);
       return;
     }
     if (
@@ -280,17 +313,18 @@ export class SSHShareDO {
       typeof body.devicePubKey === 'string' && /^[A-Za-z0-9_-]{80,600}$/.test(body.devicePubKey)
         ? body.devicePubKey
         : null;
+    const ticket = randomToken();
+    const ticketHash = await shareTicketHash(ticket, body);
     const now = Date.now();
-    if (share.status !== 'unused')
+    // 校验和出票均会让出执行权，过期处理也必须基于最新状态。
+    if (this.getShare()?.status !== 'unused')
       return jsonError('This share link has already been used or revoked', 409);
     if (now >= share.expires_at) {
       await this.updateStatus(share, 'expired', now);
-      await this.syncOwnerMetadata(share, 'expired', { closedAt: now });
+      await this.syncOwnerMetadata(share);
       return jsonError('This share link has expired', 410);
     }
 
-    const ticket = randomToken();
-    const ticketHash = await shareTicketHash(ticket, body);
     const sessionExpiresAt = now + share.max_session_seconds * 1000;
     this.db.exec(
       `UPDATE share_state SET status = 'claimed', claimed_at = ?, session_expires_at = ?,
@@ -305,8 +339,8 @@ export class SSHShareDO {
     if (!updated || updated.status !== 'claimed' || updated.ticket_hash !== ticketHash) {
       return jsonError('This share link has already been used', 409);
     }
-    await this.appendAudit('share.claimed', { serverName: share.server_name }, now);
-    await this.syncOwnerMetadata(updated, 'claimed', { claimedAt: now });
+    this.appendAudit('share.claimed', { serverName: share.server_name }, now);
+    await this.syncOwnerMetadata(updated);
     await this.scheduleNextAlarm();
     return Response.json({
       ticket,
@@ -360,7 +394,7 @@ export class SSHShareDO {
         })
       );
       if (!configResponse.ok) {
-        await this.failConsumedConnection(active, { phase, status: configResponse.status });
+        await this.failConsumedConnection(body.sessionName, { phase, status: configResponse.status });
         // Do not reflect upstream bodies: they may contain credentials/diagnostics.
         return jsonError('Share connection setup failed', configResponse.status);
       }
@@ -381,8 +415,8 @@ export class SSHShareDO {
         beforeFinalize.session_name !== body.sessionName) {
         return jsonError('Share session is no longer active', 410);
       }
-      await this.appendAudit('session.connecting', {}, now);
-      await this.syncOwnerMetadata(active, 'active', { activeAt: now });
+      this.appendAudit('session.connecting', {}, now);
+      await this.syncOwnerMetadata(active);
       await this.scheduleNextAlarm();
       // A revocation/expiry can run while any cross-DO await above is pending.
       const current = this.getShare();
@@ -396,23 +430,27 @@ export class SSHShareDO {
       return Response.json({ config, serverName: active.server_name,
         devicePubKey: active.device_pub_key ?? null });
     } catch {
-      await this.failConsumedConnection(active, { phase });
+      await this.failConsumedConnection(body.sessionName, { phase });
       return jsonError('Share connection setup failed; create a new share link', 502);
     }
   }
 
   private async failConsumedConnection(
-    consumed: ShareStateRow, details: { phase: string; status?: number }
+    sessionName: string, details: { phase: string; status?: number }
   ): Promise<void> {
     const current = this.getShare();
-    if (!current || current.status !== 'active' || current.session_name !== consumed.session_name) return;
+    if (!current || current.status !== 'active' || current.session_name !== sessionName) return;
     const closedAt = Date.now();
+    if (closedAt >= (current.session_expires_at ?? 0)) {
+      await this.revoke('expired');
+      return;
+    }
     // Persist terminal state FIRST. Audit/owner-notification failures must never
     // leave a usable ticket or revert the capability to claimed/unused.
     await this.updateStatus(current, 'closed', closedAt);
-    try { await this.appendAudit('session.connection_failed', details, closedAt); }
+    try { this.appendAudit('session.connection_failed', details, closedAt); }
     catch { console.error('Share connection failure audit unavailable'); }
-    try { await this.syncOwnerMetadata(current, 'closed', { closedAt }); }
+    try { await this.syncOwnerMetadata(current); }
     catch { console.error('Share connection failure owner notification unavailable'); }
   }
 
@@ -437,31 +475,41 @@ export class SSHShareDO {
       await this.revoke('closed');
       return jsonError('Audit storage limit reached; the shared session was closed', 507);
     }
-    await this.appendAudit(eventType, details, occurredAt, byteSize);
+    this.appendAudit(eventType, details, occurredAt, byteSize);
     return Response.json({ success: true });
   }
 
-  private async closeSession(body: { normal?: boolean }): Promise<Response> {
+  private async closeSession(body: SessionClosedBody): Promise<Response> {
+    if (body.phase !== undefined || body.sessionName !== undefined) {
+      if ((body.phase !== 'forward' && body.phase !== 'dial') ||
+          typeof body.sessionName !== 'string' || !body.sessionName) {
+        return jsonError('Invalid connection failure', 400);
+      }
+      await this.failConsumedConnection(body.sessionName, { phase: body.phase });
+      return Response.json({ success: true });
+    }
     const share = this.getShare();
     if (!share) return jsonError('Share not found', 404);
-    if (share.status === 'closed' || share.status === 'revoked' || share.status === 'expired') {
+    if (TERMINAL_SHARE_STATUSES.has(share.status)) {
       return Response.json({ success: true });
     }
     const now = Date.now();
-    await this.appendAudit('session.closed', { normal: body.normal === true }, now);
+    this.appendAudit('session.closed', { normal: body.normal === true }, now);
     await this.updateStatus(share, 'closed', now);
-    await this.syncOwnerMetadata(share, 'closed', { closedAt: now });
+    await this.syncOwnerMetadata(share);
     return Response.json({ success: true });
   }
 
   private async revoke(status: 'revoked' | 'expired' | 'closed'): Promise<Response> {
     const share = this.getShare();
     if (!share) return jsonError('Share not found', 404);
-    if (share.status === 'closed' || share.status === 'revoked' || share.status === 'expired') {
+    if (TERMINAL_SHARE_STATUSES.has(share.status)) {
+      // 所有者仍能看到可撤销项时，补偿此前遗漏的终态通知，不重复终结会话。
+      await this.syncOwnerMetadata(share, false);
       return Response.json({ success: true });
     }
     const now = Date.now();
-    await this.appendAudit(`share.${status}`, {}, now);
+    this.appendAudit(`share.${status}`, {}, now);
     await this.updateStatus(share, status, now);
     if (share.session_name) {
       const sessionStub = this.env.SSH_SESSION.get(
@@ -477,7 +525,7 @@ export class SSHShareDO {
         )
         .catch(() => null);
     }
-    await this.syncOwnerMetadata(share, status, { closedAt: now });
+    await this.syncOwnerMetadata(share);
     return Response.json({ success: true });
   }
 
@@ -493,9 +541,9 @@ export class SSHShareDO {
     }
     await this.purgeAuditContent(share, 'share.audit_purged');
     this.db.exec('UPDATE share_state SET audit_purge_due = NULL');
-    // 手动清空即代表不再需要自动清理：取消已排期的唤醒，避免 90 天后一次无效唤起
+    // 手动清空仅取消自动清理，不取消待补偿的终态通知。
     try {
-      await this.state.storage.deleteAlarm();
+      if (this.getShare()?.owner_sync_due == null) await this.state.storage.deleteAlarm();
     } catch {
       /* 当前无闹钟时忽略 */
     }
@@ -507,7 +555,7 @@ export class SSHShareDO {
     const occurredAt = Date.now();
     this.db.exec('DELETE FROM audit_events');
     this.db.exec('UPDATE share_state SET audit_bytes = 0');
-    await this.appendAudit(eventType, {}, occurredAt);
+    this.appendAudit(eventType, {}, occurredAt);
     await this.notifyOwnerAuditPurged(
       share,
       eventType === 'share.audit_auto_purged' ? 'auto' : 'manual',
@@ -631,12 +679,12 @@ export class SSHShareDO {
     }
   }
 
-  private async appendAudit(
+  private appendAudit(
     eventType: string,
     details: unknown,
     occurredAt = Date.now(),
     knownByteSize?: number
-  ): Promise<void> {
+  ): void {
     const serialized = JSON.stringify(details ?? {});
     const byteSize = knownByteSize ?? new TextEncoder().encode(serialized).length;
     this.db.exec(
@@ -652,27 +700,35 @@ export class SSHShareDO {
     );
   }
 
-  private async syncOwnerMetadata(
-    share: ShareStateRow,
-    status: ShareStatus,
-    times: { claimedAt?: number; activeAt?: number; closedAt?: number }
-  ): Promise<void> {
-    const stub = this.env.USER_DB.get(this.env.USER_DB.idFromName(share.owner_github_id));
-    await stub
-      .fetch(
+  private async syncOwnerMetadata(share: ShareStateRow, allowRetry = true): Promise<void> {
+    try {
+      const stub = this.env.USER_DB.get(this.env.USER_DB.idFromName(share.owner_github_id));
+      const response = await stub.fetch(
         new Request(`http://internal/internal/shares/${share.share_id}/status`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             user_id: share.owner_user_id,
-            status,
-            claimed_at: times.claimedAt,
-            active_at: times.activeAt,
-            closed_at: times.closedAt,
+            status: share.status,
+            claimed_at: share.claimed_at,
+            active_at: share.active_at,
+            closed_at: share.closed_at,
           }),
         })
-      )
-      .catch(() => null);
+      );
+      if (response.ok) return;
+    } catch {
+      // 与非 2xx 响应走同一补偿路径。
+    }
+    if (!allowRetry || !TERMINAL_SHARE_STATUSES.has(share.status)) return;
+    // 终态丢失会阻止服务器删除。只自动补发一次，不延长保留期或覆盖会话到期闹钟。
+    this.db.exec('UPDATE share_state SET owner_sync_due = ?', Date.now() + OWNER_SYNC_RETRY_MS);
+    try {
+      await this.scheduleNextAlarm();
+    } catch {
+      this.db.exec('UPDATE share_state SET owner_sync_due = ?', null);
+      console.error('SSHShareDO: failed to schedule owner status retry');
+    }
   }
 
   private allowsShareOwner(share: ShareStateRow, scope: ShareAdminScope): boolean {
@@ -687,8 +743,11 @@ export class SSHShareDO {
     // A claim or consume can yield to a revoke while notifying the owner's DO.
     const share = this.getShare();
     if (!share) return;
-    const next = TERMINAL_SHARE_STATUSES.has(share.status) ? share.audit_purge_due
+    let next = TERMINAL_SHARE_STATUSES.has(share.status) ? share.audit_purge_due
       : share.status === 'unused' ? share.expires_at : share.session_expires_at;
+    if (share.owner_sync_due != null && (next === null || share.owner_sync_due < next)) {
+      next = share.owner_sync_due;
+    }
     if (next !== null) await this.state.storage.setAlarm(Math.max(Date.now(), next));
   }
 }

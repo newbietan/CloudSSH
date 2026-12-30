@@ -41,7 +41,6 @@ type bridge struct {
 	mu       sync.Mutex
 	sessions context.Context
 	pending  map[string]*ecdsa.PublicKey
-	frames   map[string]time.Time
 	trust    *siteTrust
 	network  func() []string
 	revoke   context.CancelFunc
@@ -55,9 +54,9 @@ type bridge struct {
 func newBridge(dir string, stop context.CancelFunc) *bridge {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &bridge{dir: dir, trust: newSiteTrust(dir), network: currentNetwork, stop: stop, sessions: ctx, revoke: cancel,
-		pending: make(map[string]*ecdsa.PublicKey), frames: make(map[string]time.Time),
-		lookup: (&net.Resolver{PreferGo: true, StrictErrors: true}).LookupNetIP,
-		slots:  make(chan struct{}, 8), dial: (&net.Dialer{Timeout: 10 * time.Second}).DialContext}
+		pending: make(map[string]*ecdsa.PublicKey),
+		lookup:  (&net.Resolver{PreferGo: true, StrictErrors: true}).LookupNetIP,
+		slots:   make(chan struct{}, 8), dial: (&net.Dialer{Timeout: 10 * time.Second}).DialContext}
 }
 
 func secret() string {

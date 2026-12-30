@@ -1,6 +1,6 @@
 /// <reference lib="es2022" />
 import { describe, expect, it, vi } from 'vitest';
-import { buildResumeChallengeMessage } from '../../src/share-resume-schema';
+import { buildResumeChallengeMessage, RESUME_CHALLENGE_MAX_CLOCK_SKEW_MS } from '../../src/share-resume-schema';
 import { SSHSessionDO } from '../../src/worker/durable-object';
 import { SSHSession } from '../../src/worker/ssh-session';
 import { withUnboundAdmin } from './fixtures/unbound-admin';
@@ -9,8 +9,9 @@ import { githubSessionCookie } from './github-session-fixture';
 
 installWebSocketUpgradeShim();
 
-const SESSION_ID = 'share-session:test-0001';
-const TOKEN = 'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6tokenA';
+// Use the real wire format so this exercises the authoritative DO policy, not just syntax rejection.
+const SESSION_ID = 'share-session:aa48a69b-c4ee-4a55-bae9-5ca8ef61da23';
+const TOKEN = 'a1b2c3d4'.repeat(8);
 const SHARE_ID = 'share-123';
 const SFTP_URL = 'wss://cloudssh.dev/api/ssh/sftp?session=s1&token=tok123';
 
@@ -340,7 +341,8 @@ describe('SSHSessionDO Share Resume Device-Binding Security', () => {
     await detachSession(doInstance, session, { devicePubKey: device.publicKeyB64 });
 
     // 第一周期：携带有效签名的恢复成功并轮换 token
-    const first = await doInstance.fetch(await signedResumeRequest(device));
+    const original = await signedResumeRequest(device);
+    const first = await doInstance.fetch(original);
     expect(first.status).toBe(101);
     const rotated = internal.sessionToResumeToken.get(session) as string;
     expect(rotated).not.toBe(TOKEN);
@@ -357,6 +359,12 @@ describe('SSHSessionDO Share Resume Device-Binding Security', () => {
       (await doInstance.fetch(resumeRequest({ resume_token: 'f'.repeat(32) }))).status
     ).toBe(403);
 
+    // 旧签名不能随上一代 token 重放，也不能换用本代 token 重放。
+    expect((await doInstance.fetch(original)).status).toBe(403);
+    const replay = new URL(original.url);
+    replay.searchParams.set('resume_token', rotated);
+    expect((await doInstance.fetch(new Request(replay, original))).status).toBe(403);
+
     // 客户端携上一代 token（T1）重试：被容忍并再次轮换（current=T2 → T3；
     // prev 保持为客户端实际持有的 T1，供下一轮再次丢帧时使用）
     const tolerated = await doInstance.fetch(await signedResumeRequest(device, TOKEN));
@@ -366,6 +374,38 @@ describe('SSHSessionDO Share Resume Device-Binding Security', () => {
     // 成功恢复即消费记录：此后任何请求均为 404（单次语义）
     const consumed = await doInstance.fetch(resumeRequest());
     expect(consumed.status).toBe(404);
+  });
+
+  it('keeps live nonces at capacity and recovers space only after their signature window', async () => {
+    const { doInstance, internal } = createDo();
+    const device = await makeDeviceKeyPair();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const { session } = createShareSession(now + 600_000);
+    try {
+      await detachSession(doInstance, session, { devicePubKey: device.publicKeyB64 });
+      const ts = now - RESUME_CHALLENGE_MAX_CLOCK_SKEW_MS + 1000;
+      const firstNonce = nextNonce();
+      for (let i = 0; i < 256; i++) {
+        const req = resumeRequest({
+          did_nonce: i === 0 ? firstNonce : nextNonce(), did_ts: String(ts), did_sig: 'a'.repeat(86),
+        });
+        expect((await doInstance.fetch(req)).status).toBe(403);
+      }
+      const fresh = await signedResumeRequest(device);
+      expect((await doInstance.fetch(fresh)).status).toBe(403);
+      clock.mockReturnValue(now + 1000);
+      const sig = await signChallenge(device.privateKey, SESSION_ID, firstNonce, ts);
+      expect((await doInstance.fetch(resumeRequest({
+        did_nonce: firstNonce, did_ts: String(ts), did_sig: sig,
+      }))).status).toBe(403);
+      clock.mockReturnValue(now + 1001);
+      expect((await doInstance.fetch(fresh)).status).toBe(101);
+    } finally {
+      clock.mockRestore();
+      internal.cleanupDetachedSession(SESSION_ID);
+      session.close(true);
+    }
   });
 
   it('rejects resume entirely for share sessions without device binding', async () => {

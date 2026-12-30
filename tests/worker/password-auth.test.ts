@@ -413,6 +413,18 @@ describe('密码认证 — 登录端点', () => {
     expect(res.status).toBe(400);
   });
 
+  it('按字节限制密码登录请求，超限不触发认证与登录节流', async () => {
+    const worker = await loadWorker();
+    const { hash, key } = await makeAdminHash('correct-password');
+    const stub = makeUserDbStub();
+    const response = await worker.fetch(makeRequest('/api/auth/password/login', {
+      method: 'POST', headers: { Origin: 'https://cloudssh.test' },
+      body: { key, padding: '界'.repeat(3000) },
+    }), makeEnv({ ADMIN_PASSWORD_HASH: hash, userDbStub: stub }));
+    expect(response.status).toBe(413);
+    expect(stub.calls).toEqual([]);
+  });
+
   it('密钥格式非法 → 400', async () => {
     const worker = await loadWorker();
     const { hash } = await makeAdminHash('correct-password');
@@ -444,6 +456,7 @@ describe('密码认证 — 登录端点', () => {
     );
 
     expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
     const user = (await res.json()) as { github_id: number; username: string };
     expect(user.github_id).toBe(-1);
     expect(user.username).toBe('admin');
@@ -665,7 +678,7 @@ describe('密码认证 — SSH 连接令牌模式门', () => {
     const env = makeEnv({ ADMIN_PASSWORD_HASH: hash, userDbStub: stub });
 
     const res = await worker.fetch(
-      makeRequest('/api/ssh?token=12345:some-uuid', {
+      makeRequest(`/api/ssh?token=12345:${crypto.randomUUID()}`, {
         headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
       }),
       env
@@ -682,7 +695,7 @@ describe('密码认证 — SSH 连接令牌模式门', () => {
     const env = makeEnv({ GITHUB_CLIENT_ID: 'cid', GITHUB_CLIENT_SECRET: 'csec', userDbStub: stub });
 
     const res = await worker.fetch(
-      makeRequest('/api/ssh?token=-1:some-uuid', {
+      makeRequest(`/api/ssh?token=-1:${crypto.randomUUID()}`, {
         headers: { Upgrade: 'websocket', Origin: 'https://cloudssh.test' },
       }),
       env

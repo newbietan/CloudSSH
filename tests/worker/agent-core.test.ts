@@ -488,7 +488,7 @@ describe('AgentCore task control & history editing', () => {
   });
 
   it('edits a user turn from its local starting history and refreshes environment', async () => {
-    const { agent, exec } = setup();
+    const { agent, exec, frames } = setup();
     const requests: any[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const body = JSON.parse(init?.body as string);
@@ -504,6 +504,9 @@ describe('AgentCore task control & history editing', () => {
     expect(exec).toHaveBeenCalledTimes(2);
     await agent.handleAgentStart('1', '修改第一轮', 'zh-CN', undefined, 0);
     expect(JSON.stringify(requests[3].input)).not.toContain('修改第二轮');
+    expect(frames.filter(frame => frame.subType === 'context_status').map(frame => frame.userIndex))
+      .toEqual([0, 1, 1, 0]);
+    expect(agent.getSessionState()).toMatchObject({ userIndex: 0, earliestEditableTurn: 0 });
   });
 
   it('rejects invalid historical indices and config/budget changes until reset', async () => {
@@ -518,6 +521,8 @@ describe('AgentCore task control & history editing', () => {
     await agent.handleAgentStart('1', '编辑', 'zh-CN', undefined, 999);
     expect(mock).toHaveBeenCalledTimes(1);
     expect(frames.find(frame => frame.code === 'responses_history')).toBeDefined();
+    expect(frames.filter(frame => frame.subType === 'context_status')).toHaveLength(1);
+    expect(agent.getSessionState().userIndex).toBeUndefined();
 
     config = { ...config, max_output_tokens: 1024 };
     await agent.handleAgentStart('1', '预算变更');
@@ -606,7 +611,9 @@ describe('AgentCore long-task compaction & recovery', () => {
     expect(compactions).toBe(1);
     expect(frames.at(-1)).toMatchObject({ subType: 'run_end', outcome: 'completed', usage: { checkpointCalls: 1 } });
     expect(frames.filter(frame => frame.subType === 'error')).toEqual([]);
-    expect(frames).toContainEqual(expect.objectContaining({ subType: 'context_status', compacted: true, checkpointSource: 'model' }));
+    expect(frames).toContainEqual(expect.objectContaining({ subType: 'context_status', compacted: true,
+      checkpointSource: 'model', earliestEditableTurn: 1 }));
+    expect(agent.getSessionState()).toMatchObject({ userIndex: 0, earliestEditableTurn: 1 });
     const commands = exec.mock.calls.map(([cmd]) => cmd).filter((cmd) => cmd.startsWith('inspect_'));
     expect(new Set(commands).size).toBe(86);
     const next = requests.at(-1);

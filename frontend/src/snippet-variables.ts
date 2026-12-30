@@ -1,42 +1,38 @@
-/**
- * 命令片段参数占位符（{{var}}）纯函数工具库。
- */
-
-/**
- * 提取命令片段中的所有参数占位符名称（保持出现顺序并去重）。
- * 语法支持 {{var}} 或 {{ var }}，变量名可包含字母、数字、下划线、短横线以及任意非花括号字符。
- *
- * 示例：
- *   'docker logs -f --tail 100 {{container}} && docker top {{container}}' -> ['container']
- *   'ping -c 4 {{host}} -p {{port}}' -> ['host', 'port']
- */
-export function extractSnippetVariables(command: string): string[] {
-  const regex = /\{\{\s*([^}]+?)\s*\}\}/g;
-  const seen = new Set<string>();
-  const vars: string[] = [];
-  for (const match of command.matchAll(regex)) {
-    const name = match[1]?.trim();
-    if (name && !seen.has(name)) {
-      seen.add(name);
-      vars.push(name);
-    }
+/** Visit each {{var}} once. The first closing brace must be followed by another. */
+function* placeholders(command: string) {
+  let cursor = 0;
+  for (;;) {
+    const start = command.indexOf('{{', cursor);
+    if (start < 0) return;
+    const close = command.indexOf('}', start + 2);
+    if (close < 0) return;
+    cursor = close + 1;
+    if (command[cursor] !== '}') continue;
+    cursor++;
+    const name = command.slice(start + 2, close).trim();
+    if (name) yield { start, end: cursor, name };
   }
-  return vars;
 }
 
-/**
- * 将命令片段中的 {{var}} 占位符安全替换为对应的值。
- * 若某个变量未在 values 中指定，则保持占位符原样。
- */
+/** 提取参数名，保持出现顺序并去重。 */
+export function extractSnippetVariables(command: string): string[] {
+  const names = new Set<string>();
+  for (const { name } of placeholders(command)) names.add(name);
+  return [...names];
+}
+
+/** 未指定的占位符保持原样；不对用户填入的值做二次替换。 */
 export function resolveSnippetVariables(
   command: string,
   values: Record<string, string>
 ): string {
-  return command.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (fullMatch, varName: string) => {
-    const key = varName.trim();
-    if (Object.hasOwn(values, key)) {
-      return values[key];
-    }
-    return fullMatch;
-  });
+  let cursor = 0;
+  const parts: string[] = [];
+  for (const { start, end, name } of placeholders(command)) {
+    if (!Object.hasOwn(values, name)) continue;
+    parts.push(command.slice(cursor, start), values[name]);
+    cursor = end;
+  }
+  parts.push(command.slice(cursor));
+  return parts.join('');
 }

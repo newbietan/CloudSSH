@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -16,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,6 +119,122 @@ func TestConnectorLeaseDeadline(t *testing.T) {
 	}, func(string) {})
 	if err == nil || err.Error() != "lease expired" || ctx.Err() != nil {
 		t.Fatal("expected independent lease expiry", err)
+	}
+}
+
+func TestResidentStandbyLifetime(t *testing.T) {
+	for _, scenario := range []string{"disconnect", "replaced", "device_unlinked", "challenge_gone"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx, end := context.WithTimeout(t.Context(), 6*time.Second)
+			defer end()
+			standby, attached := make(chan *websocket.Conn, 2), make(chan *websocket.Conn, 2)
+			var gone atomic.Bool
+			proof := strings.Repeat("a", 64)
+			site := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == machinePrefix+"challenge" {
+					if gone.Load() {
+						w.WriteHeader(http.StatusGone)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]string{"challenge": proof})
+					return
+				}
+				out, subprotocol := standby, standbyProtocol
+				if req.URL.Path == machinePrefix+"attach" {
+					out, subprotocol = attached, protocol
+				}
+				ws, err := websocket.Accept(w, req, &websocket.AcceptOptions{Subprotocols: []string{subprotocol}})
+				if err == nil {
+					select {
+					case out <- ws:
+					case <-ctx.Done():
+						ws.CloseNow()
+					}
+				}
+			}))
+			defer site.Close()
+			_, key, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			revoked := make(chan struct{})
+			r := resident{client: site.Client(), id: identity{Origin: site.URL, Private: key}, note: func(msg string) {
+				if strings.HasPrefix(msg, "Device identity was removed") {
+					close(revoked)
+				}
+			}}
+			service, stop := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() { defer close(done); r.loop(service) }()
+			defer func() {
+				stop()
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Error("service did not drain")
+				}
+			}()
+			await := func(ch <-chan *websocket.Conn) *websocket.Conn {
+				t.Helper()
+				select {
+				case ws := <-ch:
+					t.Cleanup(func() { ws.CloseNow() })
+					return ws
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for connector")
+					return nil
+				}
+			}
+			connect := func() *websocket.Conn {
+				s := await(standby)
+				if err := s.Write(ctx, websocket.MessageText, []byte(fmt.Sprintf(`{"type":"connect","proof":"%s"}`, proof))); err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			first := connect()
+			peer := await(attached)
+			peerClosed := peer.CloseRead(ctx)
+			if err := peer.Ping(ctx); err != nil {
+				t.Fatal(err)
+			}
+			gone.Store(scenario == "challenge_gone")
+			if scenario == "disconnect" || gone.Load() {
+				first.CloseNow()
+			} else {
+				_ = first.Close(websocket.StatusNormalClosure, scenario)
+			}
+			if scenario == "device_unlinked" || gone.Load() {
+				select {
+				case <-revoked:
+				case <-standby:
+					t.Fatal("reconnected after revocation")
+				case <-ctx.Done():
+					t.Fatal("revocation not observed")
+				}
+			} else {
+				second := connect()
+				second.CloseRead(ctx)
+				if err := second.Ping(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := peer.Ping(ctx); err != nil {
+					t.Fatal("standby loss ended the independent desktop", err)
+				}
+				select {
+				case duplicate := <-attached:
+					duplicate.CloseNow()
+					t.Fatal("second desktop attached while busy")
+				case <-time.After(100 * time.Millisecond):
+				}
+				stop()
+			}
+			<-peerClosed.Done()
+			if ctx.Err() != nil {
+				t.Fatal("desktop not canceled on unlink or service shutdown")
+			}
+		})
 	}
 }
 

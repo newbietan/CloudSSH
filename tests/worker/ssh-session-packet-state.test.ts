@@ -7,6 +7,10 @@ import { KEXInitBuilder, parseKEXInit } from '../../src/ssh/kex';
 import { SSHPacketBuilder } from '../../src/ssh/packet';
 import { concat, encodeString } from '../../src/ssh/utils';
 import { SSHSession } from '../../src/worker/ssh-session';
+import {
+  SSH_MSG_CHANNEL_CLOSE, SSH_MSG_CHANNEL_EOF, SSH_MSG_CHANNEL_OPEN_CONFIRMATION,
+  SSH_MSG_CHANNEL_OPEN_FAILURE,
+} from '../../src/types';
 
 function createSession() {
   const ws = {
@@ -24,6 +28,181 @@ function createSession() {
   });
   return { session, ws, socket };
 }
+
+describe('SSHSession channel lifecycle and input boundaries', () => {
+  const confirmation = (id: number, remote: number) => {
+    const bytes = new Uint8Array(17);
+    bytes[0] = SSH_MSG_CHANNEL_OPEN_CONFIRMATION;
+    const view = new DataView(bytes.buffer);
+    view.setUint32(1, id);
+    view.setUint32(5, remote);
+    return bytes;
+  };
+
+  it.each([0, 7])('closes only the confirmed remote SFTP channel (%i), even after reopening', async remote => {
+    const { session, socket } = createSession();
+    const state = session as any;
+    const send = vi.fn(async (_data: Uint8Array) => {});
+    state.sendEncrypted = state.sendPacketReply = send;
+    await state.openSFTPChannel();
+    send.mockClear();
+    state.closeSFTPChannel();
+    await Promise.resolve();
+    expect(send).not.toHaveBeenCalled();
+    await state.openSFTPChannel();
+    send.mockClear();
+    await state.handleSessionPacket(SSH_MSG_CHANNEL_OPEN_CONFIRMATION, confirmation(1, remote));
+    expect(send).toHaveBeenCalledExactlyOnceWith(Uint8Array.of(SSH_MSG_CHANNEL_CLOSE, 0, 0, 0, remote));
+    expect(state.sftpHandler.getChannelID()).toBe(2);
+    await state.handleSessionPacket(SSH_MSG_CHANNEL_OPEN_CONFIRMATION, confirmation(2, 8));
+    send.mockClear();
+    state.closeSFTPChannel();
+    await Promise.resolve();
+    expect(send.mock.calls.map(([frame]) => [frame[0], frame[4]])).toEqual([
+      [SSH_MSG_CHANNEL_EOF, 8], [SSH_MSG_CHANNEL_CLOSE, 8],
+    ]);
+    expect(socket.close).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('replies once on remote SFTP close (EOF first: %s)', async eof => {
+    const { session, socket } = createSession();
+    const state = session as any;
+    const send = vi.fn(async (_data: Uint8Array) => {});
+    state.sendEncrypted = state.sendPacketReply = send;
+    await state.openSFTPChannel();
+    await state.handleSessionPacket(SSH_MSG_CHANNEL_OPEN_CONFIRMATION, confirmation(1, 9));
+    send.mockClear();
+    for (const type of eof ? [SSH_MSG_CHANNEL_EOF, SSH_MSG_CHANNEL_CLOSE] : [SSH_MSG_CHANNEL_CLOSE]) {
+      await state.handleSessionPacket(type, Uint8Array.of(type, 0, 0, 0, 1));
+    }
+    expect(send).toHaveBeenCalledExactlyOnceWith(Uint8Array.of(SSH_MSG_CHANNEL_CLOSE, 0, 0, 0, 9));
+    expect(state.channels.has(1)).toBe(false);
+    expect(socket.close).not.toHaveBeenCalled();
+  });
+
+  it('replaces the SFTP channel and ignores late input and replies from the old attachment', async () => {
+    const { session } = createSession();
+    const state = session as any;
+    state.state = 'ready';
+    state.sendEncrypted = vi.fn(async () => {});
+    const client = () => ({ readyState: 1, send: vi.fn(), close: vi.fn() });
+    const first = client();
+    const second = client();
+    const init = JSON.stringify({ type: 'sftp_init' });
+    state.attachSFTPWebSocket(first);
+    await state.handleSFTPWebSocketMessage(init, first);
+    await state.sftpTaskQueue;
+    const stale = state.sftpHandler;
+    state.attachSFTPWebSocket(second);
+    state.detachSFTPWebSocket(first);
+    await state.handleSFTPWebSocketMessage(init, second);
+    await state.sftpTaskQueue;
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(state.sftpHandler.getChannelID()).toBe(2);
+    stale.sendJSON({ type: 'sftp_error', operation: 'upload' });
+    stale.sendBinary(Uint8Array.of(1));
+    await state.handleSFTPWebSocketMessage(JSON.stringify({ type: 'sftp_close' }), first);
+    await state.sftpTaskQueue;
+    expect(state.sftpHandler.getChannelID()).toBe(2);
+    expect(second.send).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ type: 'sftp_socket_ready' }));
+  });
+
+  it('does not interpret a cancelled SFTP open failure as a shell failure', async () => {
+    const { session, socket } = createSession();
+    const state = session as any;
+    state.sendEncrypted = vi.fn().mockResolvedValue(undefined);
+    await state.openSFTPChannel();
+    state.closeSFTPChannel();
+    await state.handleSessionPacket(SSH_MSG_CHANNEL_OPEN_FAILURE,
+      Uint8Array.of(SSH_MSG_CHANNEL_OPEN_FAILURE, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0));
+    expect(socket.close).not.toHaveBeenCalled();
+    expect(state.channels.has(1)).toBe(false);
+  });
+
+  it('rejects malformed paths before dispatch and bounds SSH string inputs', async () => {
+    const { session } = createSession();
+    const state = session as any;
+    const stat = vi.fn();
+    Object.assign(state, { state: 'ready', sftpHandler: { stat }, sendSFTPJSON: vi.fn() });
+    for (const path of [null, { length: 1 }, [], '', 'a\0b', '界'.repeat(1366)]) {
+      state.sendSFTPJSON.mockClear();
+      await state.handleSFTPMessage({ type: 'sftp_stat', path, requestId: 'stat-1' });
+      expect(state.sendSFTPJSON).toHaveBeenLastCalledWith(expect.objectContaining({
+        type: 'sftp_error', operation: 'stat', requestId: 'stat-1',
+      }));
+    }
+    expect(stat).not.toHaveBeenCalled();
+    expect(() => encodeString({ length: 1 } as any)).toThrow(TypeError);
+  });
+
+  it('only issues a remote checksum command for known POSIX targets', async () => {
+    const { session } = createSession();
+    const state = session as any;
+    state.state = 'ready';
+    state.executeAgentCommand = vi.fn().mockResolvedValue({ exitCode: 0, stdout: 'a'.repeat(64) });
+    for (const os of [undefined, 'unknown', 'windows', 'invalid']) {
+      state.config.os = os;
+      expect(await session.computeRemoteChecksum('/tmp/file')).toBeNull();
+    }
+    expect(state.executeAgentCommand).not.toHaveBeenCalled();
+    session.setDetectedOS('windows');
+    expect(await session.computeRemoteChecksum('/tmp/file')).toBeNull();
+    session.setDetectedOS('linux');
+    expect(await session.computeRemoteChecksum('/tmp/file')).toBe('a'.repeat(64));
+  });
+
+  it('detaches SFTP control queue/counters and aborts in-flight checksum on socket replacement', async () => {
+    const { session } = createSession();
+    const state = session as any;
+    state.state = 'ready';
+    state.config.os = 'linux';
+    state.sendEncrypted = vi.fn().mockResolvedValue(undefined);
+    let checksumSignal: AbortSignal | undefined;
+    let releaseChecksum!: () => void;
+    state.executeAgentCommand = vi.fn((_cmd: string, _timeout: number, signal?: AbortSignal) => {
+      checksumSignal = signal;
+      return new Promise(resolve => {
+        releaseChecksum = () => resolve({ exitCode: 0, stdout: '' });
+      });
+    });
+
+    const first = { readyState: 1, send: vi.fn(), close: vi.fn() };
+    const second = { readyState: 1, send: vi.fn(), close: vi.fn() };
+    session.attachSFTPWebSocket(first);
+    await state.handleSFTPWebSocketMessage(JSON.stringify({ type: 'sftp_init' }), first);
+    await state.sftpTaskQueue;
+    const oldHandler = state.sftpHandler;
+    oldHandler.ready = true;
+    oldHandler.uploadPath = '/tmp/slow.bin';
+    oldHandler.uploadHandle = Uint8Array.of(1);
+    oldHandler.uploadTotalSize = 0;
+    oldHandler.uploadBytesWritten = 0;
+    oldHandler.sftp.closeHandle = vi.fn().mockResolvedValue(undefined);
+
+    // 占满旧连接的控制队列，同时让队头阻塞在 30s 远端校验上。
+    await state.handleSFTPWebSocketMessage(JSON.stringify({ type: 'sftp_upload_end' }), first);
+    await vi.waitFor(() => expect(checksumSignal).toBeDefined());
+    state.sftpQueue.tasks = 1024;
+
+    // 新连接替换旧连接后应立即中断旧校验且拥有独立控制队列。
+    session.attachSFTPWebSocket(second);
+    expect(checksumSignal?.aborted).toBe(true);
+    await state.handleSFTPWebSocketMessage(JSON.stringify({ type: 'sftp_init' }), second);
+    await state.sftpTaskQueue;
+    expect(state.sftpHandler.getChannelID()).toBe(2);
+    expect(second.send).not.toHaveBeenCalledWith(expect.stringContaining('SFTP control queue full'));
+    releaseChecksum();
+  });
+
+  it('allows empty path on sftp_list to fall back to current directory', async () => {
+    const { session } = createSession();
+    const state = session as any;
+    const listDirectory = vi.fn().mockResolvedValue(undefined);
+    Object.assign(state, { state: 'ready', sftpHandler: { listDirectory }, sendSFTPJSON: vi.fn() });
+    await state.handleSFTPMessage({ type: 'sftp_list', path: '', requestId: 'list-1' });
+    expect(listDirectory).toHaveBeenCalledExactlyOnceWith('.', 'list-1');
+  });
+});
 
 describe('SSHSession packet encryption state', () => {
   it('drops data for a channel closed while its writer was paused by rekey', async () => {

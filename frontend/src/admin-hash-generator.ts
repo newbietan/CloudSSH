@@ -64,6 +64,7 @@ export function openAdminHashGeneratorDialog(): void {
   const description = document.createElement('div');
   description.className = 'auth-challenge-dialog__description';
   description.textContent = t('auth.adminHashGenHint');
+  form.append(header, description);
 
   const passwordInput = appendField(form, 'auth.adminHashGenPassword', 'admin-hash-password');
   const confirmInput = appendField(form, 'auth.adminHashGenConfirm', 'admin-hash-confirm');
@@ -117,17 +118,7 @@ export function openAdminHashGeneratorDialog(): void {
   generateButton.textContent = t('auth.adminHashGenGenerate');
   actions.append(cancelButton, generateButton);
 
-  form.append(
-    header,
-    description,
-    errorText,
-    resultLabel,
-    resultInput,
-    steps,
-    bindingNote,
-    copyButton,
-    actions
-  );
+  form.append(errorText, resultLabel, resultInput, steps, bindingNote, copyButton, actions);
   dialog.appendChild(form);
   document.body.appendChild(dialog);
 

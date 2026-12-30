@@ -54,7 +54,7 @@ export class AgentContext {
     }
   }
 
-  beginTurn(message: string, userIndex?: number, beforeUser?: () => void): void {
+  beginTurn(message: string, userIndex?: number, beforeUser?: () => void): number {
     this.validateTurn(userIndex);
     if (userIndex != null) {
       const point = this.turns.get(userIndex);
@@ -69,7 +69,8 @@ export class AgentContext {
     } else {
       this.pending = this.pending.filter(item => 'type' in item && item.type === 'function_call_output');
     }
-    this.turns.set(this.nextTurn++, { history: [...this.history], pending: [...this.pending],
+    const index = this.nextTurn++;
+    this.turns.set(index, { history: [...this.history], pending: [...this.pending],
       summary: this.summary, recent: [...this.recent], tokens: this.tokens });
     this.currentGoal = message;
     if (!this.history.length && this.summary) {
@@ -80,6 +81,7 @@ export class AgentContext {
       this.pending.push({ role: 'user', content: message });
     }
     this.pruneTurns();
+    return index;
   }
 
   observeEnvironment(environment: string): void {

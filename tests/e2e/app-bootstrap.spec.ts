@@ -174,7 +174,9 @@ test('HTTP 503, network failure, and timeout stay on a safe error page; retry is
 
   // 1. 503 with #password-setup still allows opening password setup dialog cleanly.
   await page.goto('/?lang=en-US#password-setup');
-  await expect(page.locator('#admin-hash-password')).toBeVisible();
+  await expect(
+    page.locator('header + .auth-challenge-dialog__description + label + #admin-hash-password')
+  ).toBeVisible();
   await expect(page.locator('#app-loading-error')).toBeVisible();
   expect(new URL(page.url()).hash).toBe('');
   expect(await formsCreated(page)).toBe(0);

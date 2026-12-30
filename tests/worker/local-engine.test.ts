@@ -56,11 +56,13 @@ it.each([
     if (output === 'rejected') throw Error('exec denied');
     return { stdout: output, stderr: 'Ubuntu private diagnostics', exitCode: 0 };
   });
+  const setDetectedOS = vi.fn();
   vi.doMock('../../src/worker/ssh-session', () => ({
     SSHSession: class {
       isReady() { return ready; }
       async startHandshake() {}
       executeCommand = execute;
+      setDetectedOS = setDetectedOS;
     },
   }));
   vi.stubGlobal('WebSocket', class {
@@ -89,6 +91,8 @@ it.each([
   await vi.waitFor(() => expect(events).toHaveLength(1));
   expect(execute).toHaveBeenCalledExactlyOnceWith(DETECT_OS_COMMAND, 5000);
   expect(events).toEqual([{ kind: 'os_detected', os: expected }]);
+  if (expected) expect(setDetectedOS).toHaveBeenCalledExactlyOnceWith(expected);
+  else expect(setDetectedOS).not.toHaveBeenCalled();
 });
 
 async function readyEngine() {

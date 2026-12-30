@@ -32,7 +32,9 @@ func save(dir, name string, data []byte) error {
 		return err
 	}
 	defer os.Remove(file.Name())
-	_, err = file.Write(data)
+	if _, err = file.Write(data); err == nil {
+		err = file.Sync()
+	}
 	closeErr := file.Close()
 	if err != nil {
 		return err
